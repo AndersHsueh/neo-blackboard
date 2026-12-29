@@ -4,3 +4,13 @@
 /neo/
 /.neo/
 .DS_Store
+
+# Local Neo project state, settings and credentials
+.neo-projects/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

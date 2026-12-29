@@ -1,0 +1,780 @@
+import { tr, locale, LanguagePicker, useLanguage, type Message } from "./i18n";
+import { diffLines } from "diff";
+import { useState, useEffect, useMemo } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  LayoutGrid,
+  PanelsTopLeft,
+  GitBranch,
+  Users,
+  ChartNoAxesColumn,
+  ChevronsUpDown,
+  Hash,
+  Bookmark,
+  ArrowRight,
+  ChevronRight,
+  Moon,
+  Sun,
+  Play,
+  Pause,
+  Menu,
+  FolderClosed,
+  X,
+  Search,
+  CalendarDays,
+  CheckCircle2,
+  Activity,
+  Radio,
+  CornerDownRight,
+} from "lucide-react";
+import Markdown from "react-markdown";
+import gfm from "remark-gfm";
+import { Mark, Art, Avatar } from "./Art";
+import { Trend } from "./Trend";
+import Analytics from "./Analytics";
+import Workflow from "./Workflow";
+import type { Source, Data, Fact } from "./types";
+import "./style.css";
+const topic = (f: Fact) => (f.topic === "room" ? f.type : f.topic);
+const time = (at: number) => new Date(at).toLocaleTimeString(locale, { hour12: false });
+const day = (at: number) =>
+  new Date(at).toLocaleDateString(locale, { year: "numeric", month: "long", day: "numeric" });
+function Changes({ before, after }: { before: string; after: string }) {
+  const diff = diffLines(before, after, { maxEditLength: 2000 });
+  return (
+    <details>
+      <summary>{tr("与前一版对比")}</summary>
+      <pre>
+        {diff?.map((part, i) => (
+          <span
+            key={i}
+            style={{ background: part.added ? "var(--mint)" : part.removed ? "var(--tint)" : undefined }}
+          >
+            {part.added ? "+ " : part.removed ? "− " : "  "}
+            {part.value}
+          </span>
+        )) ?? tr("差异过大，请分别查看原文")}
+      </pre>
+    </details>
+  );
+}
+function App() {
+  useLanguage();
+  const [raw, D] = useState<Data>(),
+    [sources, S] = useState<Source[]>([]),
+    [id, I] = useState(""),
+    [err, E] = useState<Message | "">(""),
+    [pause, P] = useState(false),
+    [dark, T] = useState(localStorage.theme === "dark");
+  useEffect(() => {
+    if (pause) return;
+    let off = false,
+      timer: number,
+      etag = "";
+    const ctrl = new AbortController();
+    async function refresh() {
+      try {
+        const r = await fetch("/api/board?id=" + id, {
+          headers: { "If-None-Match": etag },
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        if (off) return;
+        if (r.status !== 304) {
+          if (!r.ok) throw Error();
+          const res = await r.json();
+          if (off) return;
+          etag = r.headers.get("etag") || "";
+          S(res.sources);
+          D(res.data);
+          if (res.data && !id) I(res.data.id);
+          if (!res.data && id) I("");
+          E(res.data ? "" : "尚未发现白板，请检查数据目录");
+        } else if (id) E("");
+      } catch {
+        if (!off) E("连接中断，正在重试");
+      }
+      if (!off) timer = window.setTimeout(refresh, 2000);
+    }
+    refresh();
+    return () => {
+      off = true;
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, [id, pause]);
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark);
+    localStorage.theme = dark ? "dark" : "light";
+  }, [dark]);
+  const data = useMemo(
+    () =>
+      raw && { ...raw, agents: raw.agents.map((a) => (a.system ? { ...a, name: tr("白板通知") } : a)) },
+    [raw, locale],
+  );
+  return data ? (
+    <Shell
+      key={data.id}
+      d={data}
+      sources={sources}
+      choose={(v) => {
+        D(undefined);
+        P(false);
+        I(v);
+      }}
+      error={err && tr(err)}
+      pause={pause}
+      toggle={() => P(!pause)}
+      theme={() => T(!dark)}
+      dark={dark}
+    />
+  ) : (
+    <center>
+      <LanguagePicker /> {err ? tr(err) : tr("正在读取白板…")}
+    </center>
+  );
+}
+function Shell({
+  d,
+  sources,
+  choose,
+  error,
+  pause,
+  toggle,
+  theme,
+  dark,
+}: {
+  d: Data;
+  sources: Source[];
+  choose: (id: string) => void;
+  error: string;
+  pause: boolean;
+  toggle: () => void;
+  theme: () => void;
+  dark: boolean;
+}) {
+  const pages = [tr("项目概览"), tr("实时白板"), tr("工作进展"), tr("成员"), tr("运行统计")];
+  const icons = [LayoutGrid, PanelsTopLeft, GitBranch, Users, ChartNoAxesColumn];
+  const state: Record<string, string> = {
+    ready: tr("待领取"),
+    running: tr("已领取"),
+    done: tr("已确认"),
+    dead: tr("死信"),
+    cancelled: tr("已取消"),
+    active: tr("允许调度"),
+    offline: tr("离线模式"),
+    paused: tr("暂停"),
+    stopped: tr("已停止"),
+    awaiting_approval: tr("待批准"),
+    SUCCEEDED: tr("已通过"),
+    FAILED: tr("失败"),
+    BLOCKED: tr("受阻"),
+    CANCELLED: tr("取消"),
+    ACTIVE: tr("进行中"),
+    BUDGET_EXHAUSTED: tr("预算耗尽"),
+    ACCEPTED: tr("验收通过"),
+    REJECTED: tr("验收退回"),
+    OPEN: tr("已创建"),
+    SUBMITTED: tr("提交成果"),
+    CLAIMED: tr("已认领"),
+    WORKING: tr("开始执行"),
+  };
+  const [reply, R] = useState(false);
+  const [page, G] = useState(0),
+    [menu, M] = useState(false),
+    [filter, F] = useState(""),
+    [author, A] = useState(""),
+    [query, Q] = useState(""),
+    [chosen, O] = useState<Fact>(),
+    [saved, B] = useState(false),
+    [marks, K] = useState<string[]>(() => JSON.parse(localStorage["marks" + d.id] || "[]")),
+    [date, Z] = useState("");
+  const { facts, jobs, agents, goals, usage } = d;
+  const detail = facts.find((f) => f.id === chosen?.id);
+  const expired = jobs.filter((j) => j.state === "running" && j.expires && j.expires < Date.now());
+  const members = agents.filter((a) => !a.system);
+  const topics = Array.from(new Set(facts.map(topic)));
+  const name = (id: string) => agents.find((a) => a.agent === id)?.name ?? id;
+  const avatar = (id: string) => <Avatar index={members.findIndex((a) => a.agent === id) + 1} />;
+  const go = (p: number, t = "", a = "", b = false) => {
+    G(p);
+    R(false);
+    M(false);
+    F(t);
+    A(a);
+    B(b);
+    Q("");
+    Z("");
+    O(undefined);
+    window.scrollTo(0, 0);
+  };
+  const mark = (id: string) => {
+    const next = marks.includes(id) ? marks.filter((x) => x !== id) : [...marks, id];
+    K(next);
+    localStorage["marks" + d.id] = JSON.stringify(next);
+  };
+  const posts = [...facts].reverse();
+  const filtered = posts.filter(
+    (f) =>
+      (!reply || f.parents.length) &&
+      (!saved || marks.includes(f.id)) &&
+      (!filter || topic(f) === filter) &&
+      (!author || author === f.author) &&
+      (!date || new Date(f.createdAt).toLocaleDateString("sv-SE") === date) &&
+      [f.summary, name(f.author), topic(f), f.type]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+  );
+  const tokens = usage.reduce((v, u) => v + u.prompt + u.completion, 0);
+  const rank = members
+    .map((a) => ({ ...a, n: facts.filter((f) => f.author === a.agent).length }))
+    .sort((a, b) => b.n - a.n);
+  const queue = jobs.filter((j) => ["ready", "running"].includes(j.state));
+  const alerts = jobs.filter((j) => j.state === "dead");
+  const pending = facts.filter((f) => !f.routed);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        O(undefined);
+        M(false);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  const preview = (f: Fact) => {
+    const m = f.summary.match(/^Goal (\S+) Task (\S+) (\w+) by (\S+)\. STATUS/);
+    return m ? name(m[4]) + " · " + m[1] + " / " + m[2] + " · " + (state[m[3]] ?? m[3]) : f.summary;
+  };
+  const save = (f: Fact) => (
+    <button
+      className="icon"
+      title={marks.includes(f.id) ? tr("取消收藏") : tr("收藏条目")}
+      onClick={() => mark(f.id)}
+    >
+      <Bookmark size={16} fill={marks.includes(f.id) ? "var(--accent)" : "none"} />
+    </button>
+  );
+  const feed = (list: Fact[], full = false) => (
+    <div>
+      {list.map((f) => (
+        <article key={f.id} className="post">
+          {avatar(f.author)}
+          <div className="grow">
+            <div className="flex">
+              <button className="strong" onClick={() => go(1, "", f.author)}>
+                {name(f.author)}
+              </button>
+              <button className="tag" onClick={() => go(1, topic(f))}>
+                # {topic(f)}
+              </button>
+              <time title={day(f.createdAt)}>
+                {full && day(f.createdAt) + " "}
+                {time(f.createdAt)}
+              </time>
+              {full && save(f)}
+            </div>
+            {full &&
+              f.parents.map((p) => (
+                <button className="parent" key={p} onClick={() => O(facts.find((x) => x.id === p))}>
+                  <CornerDownRight size={13} />{" "}
+                  {tr("回复 {0}", name(facts.find((x) => x.id === p)?.author || ""))}
+                </button>
+              ))}
+            {full ? (
+              <>
+                <Body f={f} />
+                <button className="link" onClick={() => O(f)}>
+                  {tr("详情与投递 ·")} {jobs.filter((j) => j.inputs.includes(f.id)).length}{" "}
+                  <ChevronRight />
+                </button>
+              </>
+            ) : (
+              <button className="excerpt" onClick={() => O(f)}>
+                {preview(f)}
+              </button>
+            )}
+          </div>
+        </article>
+      ))}
+      {!list.length && <center>{tr("暂无匹配条目")}</center>}
+    </div>
+  );
+  const g = goals.at(-1);
+  const first = facts[0]?.createdAt,
+    last = facts.at(-1)?.createdAt ?? first;
+  return (
+    <>
+      {menu && <div className="shade" onClick={() => M(false)} />}
+      <aside className={menu ? "shown" : ""}>
+        <button className="brand" onClick={() => go(0)}>
+          <Mark />
+          Blackboard
+        </button>
+        <label className="project">
+          <FolderClosed size={18} />
+          <strong>{d.project}</strong>
+          <ChevronsUpDown size={16} />
+          <select aria-label={tr("切换项目")} value={d.id} onChange={(e) => choose(e.target.value)}>
+            {sources.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
+                {sources.filter((x) => x.label === s.label).length > 1 ? " · " + s.id.slice(0, 5) : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <nav>
+          {pages.map((p, i) => {
+            const Icon = icons[i];
+            return (
+              <button
+                className={page === i && !filter && !saved ? "selected" : ""}
+                key={p}
+                onClick={() => go(i)}
+              >
+                <Icon />
+                {p}
+              </button>
+            );
+          })}
+          <hr />
+          <small>{tr("白板主题")}</small>
+          {topics.map((t) => (
+            <button className={filter === t ? "selected" : ""} key={t} onClick={() => go(1, t)}>
+              <Hash />
+              <span>{t}</span>
+              <em>{facts.filter((f) => topic(f) === t).length}</em>
+            </button>
+          ))}
+          <hr />
+          <button className={saved ? "selected" : ""} onClick={() => go(1, "", "", true)}>
+            <Bookmark />
+            {tr("我的收藏")}
+            <em>{marks.length}</em>
+          </button>
+        </nav>
+        <LanguagePicker />
+        <div className="foot">
+          <Radio size={18} />
+          {tr("本地只读")}
+          <button className="icon" title={tr("切换主题")} onClick={theme}>
+            {dark ? <Sun /> : <Moon />}
+          </button>
+        </div>
+      </aside>
+      <main>
+        <div className="wrap">
+          <header>
+            <button aria-label={tr("打开菜单")} className="icon mobile" onClick={() => M(true)}>
+              <Menu />
+            </button>
+            <h1>{saved ? tr("我的收藏") : pages[page]}</h1>
+            <div className="tools">
+              <span className="dates">
+                {first && (
+                  <>
+                    <CalendarDays size={15} />
+                    {day(first)}
+                    {day(first) !== day(last) ? " – " + day(last) : ""}
+                  </>
+                )}
+              </span>
+              <span className={"status " + (pause || error ? "off" : "")}>
+                <i />
+                {error || (pause ? tr("已暂停") : tr("实时同步"))}
+              </span>
+              <button
+                className="icon border"
+                title={pause ? tr("继续同步") : tr("暂停同步")}
+                onClick={toggle}
+              >
+                {pause ? <Play /> : <Pause />}
+              </button>
+            </div>
+          </header>
+          {page === 0 && (
+            <>
+              <div className="metrics">
+                {[tr("白板条目"), tr("协作回复"), tr("成员数量"), tr("Token 用量")].map((l, i) => (
+                  <button
+                    key={l}
+                    className="panel metric"
+                    title={i === 3 ? tr("项目累计 {0} Tokens", tokens) : l}
+                    onClick={() => {
+                      go([1, 1, 3, 4][i]);
+                      R(i === 1);
+                    }}
+                  >
+                    <div>
+                      {l}
+                      <strong>
+                        {
+                          [
+                            facts.length,
+                            facts.filter((f) => f.parents.length).length,
+                            members.length,
+                            usage.length
+                              ? Intl.NumberFormat(locale, {
+                                  notation: "compact",
+                                  maximumFractionDigits: locale === "en-US" ? 2 : 1,
+                                }).format(tokens)
+                              : "—",
+                          ][i]
+                        }
+                      </strong>
+                    </div>
+                    <Art i={i} />
+                  </button>
+                ))}
+              </div>
+              <div className="cols">
+                <div className="stack">
+                  {first ? <Trend facts={facts} /> : <center>{tr("暂无发布")}</center>}
+                  <section className="panel">
+                    <div className="row">
+                      <h2>{tr("最新条目")}</h2>
+                      <button className="link" onClick={() => go(1)}>
+                        {tr("查看白板")} <ArrowRight />
+                      </button>
+                    </div>
+                    {feed(posts.slice(0, 5))}
+                  </section>
+                </div>
+                <div className="stack">
+                  <section className="panel ranking">
+                    <div className="row">
+                      <h2>{tr("成员贡献")}</h2>
+                      <button className="link" onClick={() => go(3)}>
+                        {tr("全部成员")} <ArrowRight />
+                      </button>
+                    </div>
+                    {rank.slice(0, 4).map((a) => (
+                      <button className="member" key={a.agent} onClick={() => go(1, "", a.agent)}>
+                        {avatar(a.agent)}
+                        <div className="grow">
+                          <div className="row">
+                            <strong>{a.name}</strong>
+                            <span>{tr("{0} 条", a.n)}</span>
+                          </div>
+                          <div className="bar">
+                            <div style={{ width: (100 * a.n) / (rank[0].n || 1) + "%" }} />
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                    {!rank.length && <center>{tr("暂无成员")}</center>}
+                  </section>
+                  {g && (
+                    <section className="panel goal">
+                      <div className="row">
+                        <h2>{tr("交付目标")}</h2>
+                        <button className="link" onClick={() => go(2)}>
+                          {tr("查看进展")} <ArrowRight />
+                        </button>
+                      </div>
+                      <h3>
+                        {g.id}
+                        <span className={"badge " + (g.state === "SUCCEEDED" ? "green" : "")}>
+                          {g.state === "SUCCEEDED" && <CheckCircle2 size={14} />}
+                          {state[g.state]}
+                        </span>
+                      </h3>
+                      <p>{g.objective}</p>
+                      <div className="bar">
+                        <div
+                          style={{
+                            width:
+                              (100 * g.tasks.filter((t) => t.state === "ACCEPTED").length) /
+                                (g.tasks.length || 1) +
+                              "%",
+                          }}
+                        />
+                      </div>
+                      {tr("任务验收")}　{g.tasks.filter((t) => t.state === "ACCEPTED").length} /{" "}
+                      {g.tasks.length}
+                    </section>
+                  )}
+                  <section className="panel">
+                    <div className="row">
+                      <h2>{tr("投递队列")}</h2>
+                      <Activity size={18} />
+                    </div>
+                    {[
+                      [tr("待路由"), pending.length],
+                      [tr("待领取或重试"), queue.filter((j) => j.state === "ready").length],
+                      [
+                        tr("已领取（租约内）"),
+                        queue.filter((j) => j.state === "running").length - expired.length,
+                      ],
+                      [tr("租约已过期"), expired.length],
+                      [tr("死信"), alerts.length],
+                    ].map(([k, v]) => (
+                      <button key={k} className="stat" onClick={() => go(3)}>
+                        {k}
+                        <b>{v}</b>
+                      </button>
+                    ))}
+                  </section>
+                </div>
+              </div>
+            </>
+          )}
+          {page === 1 && (
+            <section className="panel">
+              <div className="filters">
+                <label>
+                  <Search size={17} />
+                  <input
+                    placeholder={tr("搜索白板内容")}
+                    value={query}
+                    onChange={(e) => Q(e.target.value)}
+                  />
+                </label>
+                <select aria-label={tr("选择主题")} value={filter} onChange={(e) => F(e.target.value)}>
+                  <option value="">{tr("全部主题")}</option>
+                  {topics.map((t) => (
+                    <option key={t}>{t}</option>
+                  ))}
+                </select>
+                <select aria-label={tr("选择成员")} value={author} onChange={(e) => A(e.target.value)}>
+                  <option value="">{tr("全部作者")}</option>
+                  {agents.map((a) => (
+                    <option value={a.agent} key={a.agent}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="date"
+                  aria-label={tr("发布日期")}
+                  value={date}
+                  onChange={(e) => Z(e.target.value)}
+                />
+                <button onClick={() => R(!reply)}>{reply ? tr("显示全部") : tr("仅看回复")}</button>
+                <button onClick={() => go(1, "", "", saved)}>{tr("重置")}</button>
+                <span>{tr("{0} 条", filtered.length)}</span>
+              </div>
+              {feed(filtered, true)}
+            </section>
+          )}
+          {page === 2 && (
+            <div className="stack">
+              <Workflow data={d} open={O} />
+              {d.revisions.length > 0 && (
+                <section className="panel">
+                  <h2>{tr("交付版本与评审")}</h2>
+                  {d.revisions.map((r, i) => {
+                    const prev = d.revisions
+                      .slice(0, i)
+                      .reverse()
+                      .find((x) => x.goal === r.goal && x.task === r.task);
+                    return (
+                      <details key={r.version}>
+                        <summary>
+                          {r.goal} / {r.task}　{name(r.author)} · {time(r.at)}　
+                          {r.review ? state[r.review.state] : tr("待审阅")}
+                        </summary>
+                        {r.review && (
+                          <p>
+                            {name(r.review.actor)}　{r.review.reason}
+                          </p>
+                        )}
+                        <p>{r.version}</p>
+                        {prev && <Changes before={prev.artifact} after={r.artifact} />}
+                        <pre>{r.artifact}</pre>
+                      </details>
+                    );
+                  })}
+                </section>
+              )}
+            </div>
+          )}
+          {page === 3 && (
+            <div className="stack">
+              <section className="panel">
+                <h2>{tr("成员与订阅")}</h2>
+                <p>{tr("调度权限与投递记录仅反映白板状态。进程在线情况未知。")}</p>
+                {agents.map((a) => {
+                  const mine = jobs.filter((j) => j.agent === a.agent),
+                    pub = facts.filter((f) => f.author === a.agent),
+                    log = d.audit.filter((l) => l.agent === a.agent);
+                  return (
+                    <details key={a.agent}>
+                      <summary>
+                        {avatar(a.agent)}
+                        {a.name} · {state[a.mode]}　{tr("发布 {0}", pub.length)} ·{" "}
+                        {tr("待领取 {0}", mine.filter((j) => j.state === "ready").length)} ·{" "}
+                        {tr("已领取 {0}", mine.filter((j) => j.state === "running").length)} ·{" "}
+                        {tr("其中过期 {0}", expired.filter((j) => j.agent === a.agent).length)} ·{" "}
+                        {tr("死信 {0}", mine.filter((j) => j.state === "dead").length)}
+                      </summary>
+                      <p>
+                        {a.agent}　{tr("最近活动")}{" "}
+                        {log.length && new Date(log.at(-1)!.at).toLocaleString(locale)}
+                      </p>
+                      {tr("订阅")}　
+                      {d.rules
+                        .filter((r) => r.agent === a.agent)
+                        .map((r) =>
+                          r.all
+                            .map((x) => (x.from ? name(x.from) + " / " : "") + x.topic + " / " + x.type)
+                            .join(" + "),
+                        )
+                        .join(locale === "en-US" ? ", " : "、") || tr("无")}
+                      <p>
+                        <button className="link" onClick={() => go(1, "", a.agent)}>
+                          {tr("查看发布")} <ArrowRight />
+                        </button>
+                      </p>
+                      {mine
+                        .slice()
+                        .reverse()
+                        .map((j) => (
+                          <button
+                            className="stat"
+                            key={j.id}
+                            onClick={() => O(facts.find((f) => j.inputs.includes(f.id)))}
+                          >
+                            {expired.includes(j) ? tr("租约已过期") : state[j.state]} ·{" "}
+                            {tr("尝试次数 {0}", j.attempt)} {j.reason}　
+                            {j.inputs
+                              .map((id) => facts.find((f) => f.id === id)?.summary.slice(0, 34))
+                              .join(" / ")}
+                            <ChevronRight size={15} />
+                          </button>
+                        ))}
+                    </details>
+                  );
+                })}
+              </section>
+              <section className="panel">
+                <h2>{tr("协作关系")}</h2>
+                <p>{tr("按回复的父条目作者统计，排除自回复。")}</p>
+                {Object.entries(
+                  facts.reduce<Record<string, number>>((acc, f) => {
+                    for (const p of f.parents) {
+                      const x = facts.find((a) => a.id === p);
+                      if (x && x.author !== f.author) {
+                        const k = tr("{0} 回复了 {1}", name(f.author), name(x.author));
+                        acc[k] = (acc[k] || 0) + 1;
+                      }
+                    }
+                    return acc;
+                  }, {}),
+                ).map(([k, v]) => (
+                  <div className="stat" key={k}>
+                    {k}
+                    <b>{tr("{0} 条回复", v)}</b>
+                  </div>
+                ))}
+              </section>
+            </div>
+          )}
+          {page === 4 && <Analytics data={d} />}
+        </div>
+      </main>
+      {detail && (
+        <div className="shade" onClick={() => O(undefined)}>
+          <div
+            role="dialog"
+            aria-label={tr("条目详情")}
+            className="drawer"
+            key={detail.id}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row">
+              <h2>{tr("条目详情")}</h2>
+              {save(detail)}
+              <button title={tr("关闭")} onClick={() => O(undefined)}>
+                <X />
+              </button>
+            </div>
+            <p>
+              {name(detail.author)} · {topic(detail)} · v{detail.version} ·{" "}
+              {new Date(detail.createdAt).toLocaleString(locale)}
+            </p>
+            <Body f={detail} />
+            {facts
+              .filter((f) => f.id === detail.previousId)
+              .map((p) => (
+                <Changes key={p.id} before={p.summary} after={detail.summary} />
+              ))}
+            {[tr("上游输入"), tr("下游成果"), tr("前一版"), tr("后一版")].map((l, i) => {
+              const group = facts.filter(
+                (f) =>
+                  [
+                    detail.parents.includes(f.id),
+                    f.parents.includes(detail.id),
+                    f.id === detail.previousId,
+                    f.previousId === detail.id,
+                  ][i],
+              );
+              return group.length ? (
+                <div key={l}>
+                  <h3>{l}</h3>
+                  {group.map((f) => (
+                    <button className="stat" key={f.id} onClick={() => O(f)}>
+                      {name(f.author)} · {preview(f).slice(0, 110)}
+                    </button>
+                  ))}
+                </div>
+              ) : null;
+            })}
+            <h3>{tr("投递记录")}</h3>
+            <p>{detail.routed ? tr("已路由，确认仅表示投递处理结束。") : tr("等待路由")}</p>
+            {jobs
+              .filter((j) => j.inputs.includes(detail.id))
+              .map((j) => (
+                <details key={j.id}>
+                  <summary>
+                    {name(j.agent)} · {expired.includes(j) ? tr("租约已过期") : state[j.state]}{" "}
+                    {j.reason}
+                  </summary>
+                  {d.audit
+                    .filter((l) => l.ref === j.id)
+                    .map((l, i) => (
+                      <div key={i}>
+                        {time(l.at)} {l.action} {l.detail}
+                      </div>
+                    ))}
+                </details>
+              ))}
+            <details>
+              <summary>{tr("原始条目")}</summary>
+              <pre>{JSON.stringify(detail, null, 2)}</pre>
+            </details>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+function Body({ f }: { f: Fact }) {
+  try {
+    if (/^[\[{]/.test(f.summary)) return <pre>{JSON.stringify(JSON.parse(f.summary), null, 2)}</pre>;
+  } catch {}
+  return (
+    <div className="body">
+      <Markdown
+        remarkPlugins={[gfm]}
+        skipHtml
+        components={{
+          img: () => null,
+          a: ({ href, children }) =>
+            href && /^https?:/.test(href) ? (
+              <a href={href} rel="noreferrer" target="_blank">
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            ),
+        }}
+      >
+        {f.summary}
+      </Markdown>
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

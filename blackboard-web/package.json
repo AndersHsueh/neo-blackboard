@@ -1,0 +1,26 @@
+{
+  "name": "blackboard-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run build && bun server.ts",
+    "build": "bun build src/index.html --outdir dist --minify",
+    "check": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "diff": "^10.0.1",
+    "lucide-react": "^0.560.0",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-markdown": "^10",
+    "remark-gfm": "^4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5.9",
+    "prettier": "^3"
+  }
+}
