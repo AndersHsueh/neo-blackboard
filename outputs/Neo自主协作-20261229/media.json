@@ -1,0 +1,104 @@
+{
+  "project": "media",
+  "goal": "SUCCEEDED",
+  "participants": [
+    {
+      "session": "20261229-134102-pu5jb4",
+      "knowledgeCalls": 4,
+      "peerTeamReceipts": 3,
+      "noForeignMarker": true,
+      "usage": {
+        "calls": 21,
+        "prompt": 266915,
+        "completion": 4253,
+        "reasoning": 2409,
+        "cacheRead": 239232,
+        "cacheWrite": 0,
+        "unpricedCalls": 21,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    },
+    {
+      "session": "20261229-134102-89gsgp",
+      "knowledgeCalls": 4,
+      "peerTeamReceipts": 2,
+      "noForeignMarker": true,
+      "usage": {
+        "calls": 23,
+        "prompt": 276334,
+        "completion": 3973,
+        "reasoning": 1997,
+        "cacheRead": 240948,
+        "cacheWrite": 0,
+        "unpricedCalls": 23,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    }
+  ],
+  "usage": {
+    "calls": 44,
+    "prompt": 543249,
+    "completion": 8226,
+    "reasoning": 4406,
+    "cacheRead": 480180,
+    "cacheWrite": 0,
+    "unpricedCalls": 44,
+    "estimatedUSD": null,
+    "costUSD": null
+  },
+  "events": 11,
+  "replies": 3,
+  "tasks": [
+    {
+      "id": "work",
+      "state": "ACCEPTED",
+      "author": "20261229-134102-89gsgp",
+      "artifact": "{\"posts\":7,\"balance\":140}",
+      "version": "12c49b02-b64f-4202-befe-b7d5f6bcda4d",
+      "reviewer": "20261229-134102-pu5jb4",
+      "verification": "12c49b02-b64f-4202-befe-b7d5f6bcda4d PASS 7 posts, balance 140"
+    }
+  ],
+  "operatorFinish": false,
+  "finalVerifier": "20261229-134102-pu5jb4",
+  "finalEvidence": "12c49b02-b64f-4202-befe-b7d5f6bcda4d PASS 7 posts, balance 140",
+  "timeline": [
+    {
+      "at": 1798522927194,
+      "actor": "operator",
+      "action": "GOPEN"
+    },
+    {
+      "at": 1798522968451,
+      "actor": "20261229-134102-pu5jb4",
+      "action": "TASK"
+    },
+    {
+      "at": 1798522973869,
+      "actor": "20261229-134102-89gsgp",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798522979587,
+      "actor": "20261229-134102-89gsgp",
+      "action": "START"
+    },
+    {
+      "at": 1798522985607,
+      "actor": "20261229-134102-89gsgp",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798523003695,
+      "actor": "20261229-134102-pu5jb4",
+      "action": "ACCEPT"
+    },
+    {
+      "at": 1798523013026,
+      "actor": "20261229-134102-pu5jb4",
+      "action": "FINISH"
+    }
+  ]
+}

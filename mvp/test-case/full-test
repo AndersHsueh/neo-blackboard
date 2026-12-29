@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+checkout="${NEO_SOURCE_DIR:-$(dirname "$0")/../../../neo}"
+if [[ ! -f "$checkout/src/project.ts" || ! -d "$checkout/node_modules" ]]; then
+  printf 'Full integration tests require the paired Neo checkout and its dependencies. Set NEO_SOURCE_DIR.\n' >&2
+  exit 2
+fi
+NEO_SOURCE_DIR="$(cd "$checkout" && pwd -P)"
+export NEO_SOURCE_DIR
+cd "$(dirname "$0")"
+# Never direct an isolated test to a running user's registry or mailbox.
+unset NEO_PROJECTS_FILE NEO_MAILBOX_DIR NEO_SESSIONS_DIR
+results="$(mktemp -t neo-board-tests.XXXXXXXX)"
+trap 'rm -f "$results"' EXIT
+# Each suite has an executable entry point; a new suite without one breaks CI.
+failed=0
+suites=0
+for file in ./*.test.ts; do
+  entry="${file%.test.ts}"
+  printf '\n== %s ==\n' "${entry#./}"
+  if [[ ! -x "$entry" ]] || ! "$entry" 2>&1 | tee -a "$results"; then
+    printf 'FAILED: %s\n' "$entry" >&2
+    failed=$((failed + 1))
+  fi
+  suites=$((suites + 1))
+done
+printf '\n%d suites invoked, %d failed\n' "$suites" "$failed"
+awk '/^ [0-9]+ pass$/ {p+=$1} /^ [0-9]+ fail$/ {f+=$1} /^ [0-9]+ skip$/ {s+=$1} /^ [0-9]+ expect/ {e+=$1}
+ END{printf "%d tests passed, %d failed, %d skipped, %d assertions\n",p,f,s,e; if(f||s||!p) exit 1}' "$results"
+exit "$failed"

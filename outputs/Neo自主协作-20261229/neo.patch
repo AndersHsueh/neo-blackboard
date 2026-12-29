@@ -1,0 +1,1246 @@
+diff --git a/src/agent/loop.ts b/src/agent/loop.ts
+index 49e2839..e1a06b3 100644
+--- a/src/agent/loop.ts
++++ b/src/agent/loop.ts
+@@ -11,6 +11,7 @@
+  * 这不是 `/loop` 定时调度；定时循环在 `src/loop.ts`。
+  */
+ import { chatStream, estimateTokens, type Message, type ToolSpec, type Usage } from "../llm.ts";
++import { accountUsage } from "./usage.ts";
+ import { cacheUsageParts } from "../prompt/cacheControl.ts";
+ import type { Classifier } from "../classifier/index.ts";
+ import { applyTier, type Config } from "../config.ts";
+@@ -440,17 +441,7 @@ export class Agent {
+ 
+   /** 只更新分桶，不动累计总量（主循环在 send() 末尾统一累加总量）。 */
+   addToBucket(usage: Usage, provider: string, model: string): void {
+-    let bucket = this.usageBuckets.find((b) => b.provider === provider && b.model === model);
+-    if (!bucket) {
+-      bucket = { provider, model, prompt: 0, completion: 0, reasoning: 0, cacheCreation: 0, cacheRead: 0 };
+-      this.usageBuckets.push(bucket);
+-    }
+-    bucket.prompt += usage.prompt_tokens ?? 0;
+-    bucket.completion += usage.completion_tokens ?? 0;
+-    bucket.reasoning += usage.completion_tokens_details?.reasoning_tokens ?? 0;
+-    const cache = cacheUsageParts(usage);
+-    if (cache.creationSeen) bucket.cacheCreation = (bucket.cacheCreation ?? 0) + cache.creation;
+-    if (cache.readSeen) bucket.cacheRead = (bucket.cacheRead ?? 0) + cache.read;
++    accountUsage(this.usageBuckets, this.opt, usage, provider, model);
+   }
+ 
+   /**
+diff --git a/src/agent/types.ts b/src/agent/types.ts
+index faf1177..6d123bd 100644
+--- a/src/agent/types.ts
++++ b/src/agent/types.ts
+@@ -195,6 +195,7 @@ export interface AgentOptions {
+    * 会话 id（v0.4.1 A1）：只用于轮次诊断日志定位；不传时日志记 "unknown"。
+    */
+   sessionId?: string;
++  onUsage?: (session: string, provider: string, model: string, usage: import("../project.ts").ProjectUsage) => void;
+   /**
+    * 上下文窗口探测回调（v0.4.1 A2）：从服务端溢出错误里解析到真实窗口时调用，
+    * 组合根负责持久化到 env 事实文件；agent 已先同步更新 cfg.contextWindow。
+diff --git a/src/agent/usage.ts b/src/agent/usage.ts
+new file mode 100644
+index 0000000..cc90f58
+--- /dev/null
++++ b/src/agent/usage.ts
+@@ -0,0 +1,29 @@
++import type { Usage } from "../llm.ts";
++import { cacheUsageParts } from "../prompt/cacheControl.ts";
++import type { AgentOptions, UsageBucket } from "./types.ts";
++
++/** Update the provider/model bucket and report the same per-request delta to the host. */
++export function accountUsage(
++  buckets: UsageBucket[], opt: Pick<AgentOptions, "sessionId" | "onUsage">,
++  usage: Usage, provider: string, model: string,
++): void {
++  let bucket = buckets.find((b) => b.provider === provider && b.model === model);
++  if (!bucket) {
++    bucket = { provider, model, prompt: 0, completion: 0, reasoning: 0, cacheCreation: 0, cacheRead: 0 };
++    buckets.push(bucket);
++  }
++  const cache = cacheUsageParts(usage);
++  const delta = {
++    prompt: usage.prompt_tokens ?? 0,
++    completion: usage.completion_tokens ?? 0,
++    reasoning: usage.completion_tokens_details?.reasoning_tokens ?? 0,
++    cacheRead: cache.readSeen ? cache.read : 0,
++    cacheWrite: cache.creationSeen ? cache.creation : 0,
++  };
++  bucket.prompt += delta.prompt;
++  bucket.completion += delta.completion;
++  bucket.reasoning += delta.reasoning;
++  if (cache.creationSeen) bucket.cacheCreation = (bucket.cacheCreation ?? 0) + delta.cacheWrite;
++  if (cache.readSeen) bucket.cacheRead = (bucket.cacheRead ?? 0) + delta.cacheRead;
++  opt.onUsage?.(opt.sessionId ?? "unknown", provider, model, delta);
++}
+diff --git a/src/cli/additionalDirs.ts b/src/cli/additionalDirs.ts
+index 6f0dfc3..af41601 100644
+--- a/src/cli/additionalDirs.ts
++++ b/src/cli/additionalDirs.ts
+@@ -1,3 +1,4 @@
++import { checkProjectPath } from "../project.ts";
+ /**
+  * issue #63：本会话额外工作根（`--add-dir` / `/add-dir`）。已签合同见 issue #63。
+  *
+@@ -184,10 +185,11 @@ export function settleSessionAdditionalDirs(opts: {
+ 
+ /** 主根 + 额外根的永久项目记忆（#54 指令文件）与 `.neo/rules` 常驻规则，形状同 `/cd` 的组装。 */
+ export function composeSessionProjectMemory(
+-  cfg: Pick<Config, "cwd" | "safeMode"> & { additionalDirs?: string[] },
++  cfg: Pick<Config, "cwd" | "safeMode" | "project"> & { additionalDirs?: string[] },
+ ): { path: string; text: string } | null {
+   const fileMem = loadSessionInstructionMemory(cfg.cwd, {
+     safeMode: cfg.safeMode === true,
++    project: cfg.project,
+     extraRoots: cfg.additionalDirs ?? [],
+   });
+   let alwaysOn = "";
+@@ -275,6 +277,15 @@ export async function handleAddDirCommand(arg: string, ctx: CommandContext): Pro
+       failed += 1;
+       continue;
+     }
++    if (cfg.project) {
++      try {
++        checkProjectPath(cfg.project, r.path);
++      } catch (e) {
++        ui.line(c.err((e as Error).message));
++        failed += 1;
++        continue;
++      }
++    }
+     const hit = scopeOf(r.path, cfg.cwd, extras);
+     if (hit) {
+       ui.info(inScopeLine(raw, hit));
+@@ -325,7 +336,7 @@ function removeDirs(paths: string[], ctx: CommandContext): void {
+  * 只列路径不倒正文。safe-mode 下根照样列出，指令文件不加载。
+  */
+ export function additionalRootsReport(
+-  cfg: Pick<Config, "cwd" | "safeMode"> & { additionalDirs?: string[] },
++  cfg: Pick<Config, "cwd" | "safeMode" | "project"> & { additionalDirs?: string[] },
+   activeNested: ReadonlyArray<{ path: string }>,
+ ): string[] {
+   const extras = cfg.additionalDirs ?? [];
+diff --git a/src/cli/bootstrap.ts b/src/cli/bootstrap.ts
+index e56b1cb..06de2f9 100644
+--- a/src/cli/bootstrap.ts
++++ b/src/cli/bootstrap.ts
+@@ -1,5 +1,6 @@
+ import { resolve } from "node:path";
+-import { loadConfig, switchProvider, applyTier, isImplemented, IMPLEMENTED_PROVIDER_TYPES, ConfigError, parseFallbackTarget, MAX_MODEL_FALLBACKS, normalizeTierName, type Config, type ModelTarget } from "../config.ts";
++import { checkProjectPath, checkProjectSession } from "../project.ts";
++import { switchProvider, applyTier, isImplemented, IMPLEMENTED_PROVIDER_TYPES, ConfigError, parseFallbackTarget, MAX_MODEL_FALLBACKS, normalizeTierName, type Config, type ModelTarget } from "../config.ts";
+ import { Classifier, DEFAULT_CLASSIFIER, CLASSIFIER_NAMES, isClassifierName, type ClassifierName } from "../classifier/index.ts";
+ import { ModelFallbackController } from "../modelFallback.ts";
+ import { JsonlWriter, clipFallbackReason } from "../streamJson.ts";
+@@ -51,12 +52,8 @@ import { runDoctorCli } from "./doctor.ts";
+ import { settleSessionAdditionalDirs, startupAddDirCheck } from "./additionalDirs.ts";
+ import { SAFE_MODE_NOTICE, applySafeMode, isSafeModeEnabled } from "./safeMode.ts";
+ import { findSettingsPath } from "../config/settingsPath.ts";
+-import {
+-  MISSING_SETTINGS_MESSAGE,
+-  runFirstUseOnboard,
+-  shouldEnterFirstUseOnboard,
+-  shouldFailForMissingSettings,
+-} from "./firstUseOnboard.ts";
++import { MISSING_SETTINGS_MESSAGE } from "./firstUseOnboard.ts";
++import { loadCliConfig } from "./startupConfig.ts";
+ import { loadJsonSchema, type CompiledSchema } from "../structuredOutput.ts";
+ import { acpUsageError, reportAcpUsageError } from "../acp/entry.ts";
+ import type { SharedMut } from "./session.ts";
+@@ -250,44 +247,9 @@ export async function bootstrap() {
+     overrides.cwd = ensured.path;
+   }
+ 
+-  // provider 与档位要在配置载入后处理：它们决定 model 的解析方式
+-  let cfg: Config;
+-  try {
+-    cfg = loadConfig(overrides);
+-  } catch (e) {
+-    if (e instanceof ConfigError) {
+-      console.error(c.err(`✖ 配置错误：${e.message}`));
+-      return 2;
+-    }
+-    throw e;
+-  }
+-
+-  // #88：候选路径都没有 settings.json 时，仅交互 TTY 进入初次配置向导；
+-  // -p / 非 TTY 说明需要先跑交互 neo，exit 2，不发模型请求。
+-  // 环境变量（如 NEO_API_KEY）不能跳过本向导。
+-  const missingSettingsFlags = {
+-    settingsPath: cfg.settingsPath,
+-    print: args.print,
+-    isAcp: false,
+-    stdinIsTTY: process.stdin.isTTY === true,
+-    stdoutIsTTY: process.stdout.isTTY === true,
+-  };
+-  if (shouldEnterFirstUseOnboard(missingSettingsFlags)) {
+-    const onboard = await runFirstUseOnboard();
+-    if (!onboard.ok) return onboard.exitCode;
+-    try {
+-      cfg = loadConfig(overrides);
+-    } catch (e) {
+-      if (e instanceof ConfigError) {
+-        console.error(c.err(`✖ 配置错误：${e.message}`));
+-        return 2;
+-      }
+-      throw e;
+-    }
+-  } else if (shouldFailForMissingSettings(missingSettingsFlags)) {
+-    console.error(c.err(`✖ ${MISSING_SETTINGS_MESSAGE}`));
+-    return 2;
+-  }
++  const config = await loadCliConfig(overrides, args.print);
++  if (typeof config === "number") return config;
++  const cfg = config;
+ 
+   // #70：登录/provider 已从 settings 读完后再卸下自定义面。只改内存，不写文件。
+   if (isSafeModeEnabled(args.safeMode)) {
+@@ -427,6 +389,9 @@ export async function bootstrap() {
+   if (cfg.safeMode) {
+     ui.info(SAFE_MODE_NOTICE);
+   }
++  if (cfg.project && args.print === null) {
++    ui.info("Project " + cfg.project.id + (cfg.project.knowledge ? " · project_knowledge" : ""));
++  }
+ 
+ 
+   /**
+@@ -654,6 +619,15 @@ export async function bootstrap() {
+       startCwd: cfg.cwd,
+       explicit: explicitWorktree,
+     });
++    if (cfg.project) {
++      try {
++        checkProjectSession(cfg.project, meta);
++        checkProjectPath(cfg.project, wt.cwd);
++      } catch (e) {
++        console.error(c.err("无法恢复 Project " + (e as Error).message));
++        return 2;
++      }
++    }
+     cfg.cwd = wt.cwd;
+     settledWorktree = wt.binding;
+     if (wt.notice) ui.info(wt.notice);
+@@ -699,6 +673,14 @@ export async function bootstrap() {
+       recordedDirs: recordedRoots.dirs,
+       cliDirs: addDir.dirs,
+     });
++    if (cfg.project) {
++      try {
++        for (const dir of settled.dirs) checkProjectPath(cfg.project, dir);
++      } catch (e) {
++        console.error(c.err("拒绝额外目录 " + (e as Error).message));
++        return 2;
++      }
++    }
+     cfg.additionalDirs = settled.dirs;
+     if (settled.dirs.length > 0) sess.meta.additionalDirs = settled.dirs;
+     else delete sess.meta.additionalDirs;
+diff --git a/src/cli/cdWorkdir.ts b/src/cli/cdWorkdir.ts
+index 22e90c6..695c0e0 100644
+--- a/src/cli/cdWorkdir.ts
++++ b/src/cli/cdWorkdir.ts
+@@ -1,3 +1,4 @@
++import { checkProjectPath } from "../project.ts";
+ /**
+  * issue #69：交互 `/cd` 切换本会话工作目录（保留对话）。
+  *
+@@ -197,12 +198,19 @@ export async function changeSessionCwd(arg: string, deps: CwdSwitchDeps): Promis
+   const resolved = resolveCdTarget(oldCwd, targetRaw, deps.home ? { home: deps.home } : {});
+   if (!resolved.ok) return { ok: false, error: resolved.error };
+   const target = resolved.path;
++  if (cfg.project) {
++    try {
++      checkProjectPath(cfg.project, target);
++    } catch (e) {
++      return { ok: false, error: (e as Error).message };
++    }
++  }
+ 
+   // 同根：成功但什么都不刷新（不 persist、不改上一根、不改挂）。
+   if (target === oldCwd) return { ok: true, cwd: target, unchanged: true };
+ 
+   // 预检：新根的项目记忆（cwd 文件 + git 祖先，#54）与规则先读出来。
+-  const fileMem = loadSessionInstructionMemory(target, { safeMode: cfg.safeMode });
++  const fileMem = loadSessionInstructionMemory(target, { safeMode: cfg.safeMode, project: cfg.project });
+   const newRules = discoverRulesFor(target);
+   const alwaysOnText = formatAlwaysOnRules(newRules);
+   const newMemory =
+diff --git a/src/cli/commandWorkspace.ts b/src/cli/commandWorkspace.ts
+index e5ef79b..d2eba5f 100644
+--- a/src/cli/commandWorkspace.ts
++++ b/src/cli/commandWorkspace.ts
+@@ -4,6 +4,7 @@
+ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+ import { dirname, join, resolve } from "node:path";
+ 
++import { checkProjectSession } from "../project.ts";
+ import type { PermissionMode } from "../agent.ts";
+ import { renderPlan } from "../agent.ts";
+ import {
+@@ -854,6 +855,14 @@ export async function handleWorkspaceCommands(cmd: string, arg: string, rest: st
+         ui.warn(`未找到会话 ${targetId}`);
+         return true;
+       }
++      if (cfg.project) {
++        try {
++          checkProjectSession(cfg.project, full.meta);
++        } catch (e) {
++          ui.warn("无法恢复 Project " + (e as Error).message);
++          return true;
++        }
++      }
+       if (full.messages.length === 0) {
+         ui.warn("该会话没有任何消息，无法恢复。");
+         return true;
+@@ -906,6 +915,10 @@ export async function handleWorkspaceCommands(cmd: string, arg: string, rest: st
+       delete meta.forkedFrom;
+       delete meta.outputStyle;
+       Object.assign(meta, full.meta, { model: cfg.model });
++      if (cfg.project) {
++        agent.opt.sessionId = meta.id;
++        memory.setSessionId(meta.id);
++      }
+       // #64 SessionStart(resume)：历史恢复成功后触发一次。
+       // 回放（下面的 replayTranscript）只是把旧对话画到屏幕上，**不算**用户提交，
+       // 因此这里不发 UserPromptSubmit —— 否则 resume 会凭空触发一次 UPS。
+diff --git a/src/cli/nestedAgents.ts b/src/cli/nestedAgents.ts
+index 20748c2..d3dba8f 100644
+--- a/src/cli/nestedAgents.ts
++++ b/src/cli/nestedAgents.ts
+@@ -8,6 +8,7 @@
+  */
+ import { readFileSync, statSync } from "node:fs";
+ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
++import { resolveProject, type Project } from "../project.ts";
+ import { realish } from "../worktree.ts";
+ 
+ export const INSTRUCTION_FILE_NAMES = ["AGENTS.md", "NEO.md", ".neo.md", "CLAUDE.md"] as const;
+@@ -126,6 +127,15 @@ export function collectAncestorInstructionFiles(
+   return out;
+ }
+ 
++function sameProject(project: Project | undefined, path: string): boolean {
++  if (!project) return true;
++  try {
++    return resolveProject(path, project.file)?.id === project.id;
++  } catch {
++    return false;
++  }
++}
++
+ /** 单个工作根的永久文件：根文件 + 该根自己的 git 祖先。 */
+ function rootPermanentFiles(root: string): { rootFile: InstructionFile | null; ancestors: InstructionFile[] } {
+   return { rootFile: pickInstructionFile(root), ancestors: collectAncestorInstructionFiles(root) };
+@@ -136,10 +146,11 @@ function rootPermanentFiles(root: string): { rootFile: InstructionFile | null; a
+  * #63：`extraRoots` 每个额外根各算一遍（根文件 + 该根自己的 git 祖先），按文件 realpath
+  * 去重后合并进同一永久段；已在主根段里的文件不重复出现。
+  */
+-export function composePermanentMemory(cwd: string, extraRoots: readonly string[] = []): PermanentMemory | null {
++export function composePermanentMemory(cwd: string, extraRoots: readonly string[] = [], project?: Project): PermanentMemory | null {
+   const { rootFile: cwdFile, ancestors } = rootPermanentFiles(cwd);
+   const seen = new Set<string>();
+   const keep = (f: InstructionFile): boolean => {
++    if (!sameProject(project, f.path)) return false;
+     const key = realish(f.path);
+     if (seen.has(key)) return false;
+     seen.add(key);
+@@ -173,10 +184,10 @@ export function composePermanentMemory(cwd: string, extraRoots: readonly string[
+ /** safe-mode 下根 / 祖先 / 嵌套全部不加载（含 #63 额外根）。 */
+ export function loadSessionInstructionMemory(
+   cwd: string,
+-  opts: { safeMode?: boolean; extraRoots?: readonly string[] } = {},
++  opts: { safeMode?: boolean; extraRoots?: readonly string[]; project?: Project } = {},
+ ): PermanentMemory | null {
+   if (opts.safeMode) return null;
+-  return composePermanentMemory(cwd, opts.extraRoots ?? []);
++  return composePermanentMemory(cwd, opts.extraRoots ?? [], opts.project);
+ }
+ 
+ function startDirForTouched(abs: string): string {
+@@ -237,6 +248,7 @@ export function collectNestedInstructionFiles(opts: {
+   roots: string[];
+   touched: string[];
+   exclude?: Iterable<string>;
++  project?: Project;
+ }): InstructionFile[] {
+   const roots = opts.roots.map((r) => realish(resolve(r)));
+   const excluded = new Set<string>();
+@@ -252,7 +264,7 @@ export function collectNestedInstructionFiles(opts: {
+     const startDir = startDirForTouched(located.abs);
+     for (const dir of walkUpExclusive(startDir, located.root)) {
+       const file = pickInstructionFile(dir);
+-      if (!file) continue;
++      if (!file || !sameProject(opts.project, file.path)) continue;
+       if (excluded.has(file.path) || excluded.has(resolve(file.path))) continue;
+       if (!byPath.has(file.path)) {
+         byPath.set(file.path, file);
+diff --git a/src/cli/sessionStart.ts b/src/cli/sessionStart.ts
+index 9bcfd75..419b7b7 100644
+--- a/src/cli/sessionStart.ts
++++ b/src/cli/sessionStart.ts
+@@ -5,6 +5,8 @@
+  * ACP 编辑器宿主的平行装配在 `src/acp/session.ts`。
+  */
+ import { join } from "node:path";
++import { recordProjectUsage } from "../project.ts";
++import { projectKnowledgeTool } from "../tools/projectKnowledge.ts";
+ import { tierDisplayName, tierChoiceLabel, type Config } from "../config.ts";
+ import { Agent } from "../agent.ts";
+ import { clipPaths, clipReason, clipToolArguments, clipToolOutput } from "../streamJson.ts";
+@@ -153,7 +155,15 @@ export async function startSession(s: BootstrapSession) {
+     alwaysOnRules,
+     fallbackController,
+   } = s;
++  const project = cfg.project;
+   const agent = new Agent({
++    onUsage: project ? (session, provider, model, usage) => {
++      try {
++        recordProjectUsage(project, session, provider, model, usage);
++      } catch (e) {
++        ui.warn("用量未入账 " + (e as Error).message);
++      }
++    } : undefined,
+     cfg,
+     console: ui,
+     mode: args.mode,
+@@ -187,9 +197,10 @@ export async function startSession(s: BootstrapSession) {
+     // issue #54/#63：嵌套 AGENTS.md / CLAUDE.md。roots = 主根 + 本会话额外根（同一 helper，归属最具体根）。
+     nestedAgentsPrompt: (touched) => {
+       if (cfg.safeMode) return null;
+-      const perm = composePermanentMemory(cfg.cwd, cfg.additionalDirs ?? []);
++      const perm = composePermanentMemory(cfg.cwd, cfg.additionalDirs ?? [], project);
+       const files = collectNestedInstructionFiles({
+         roots: workRoots(cfg),
++        project,
+         touched,
+         exclude: perm?.files.map((f) => f.path),
+       });
+@@ -543,6 +554,7 @@ export async function startSession(s: BootstrapSession) {
+ 
+   // wiki 工具：检索 + 回填唯一路径（raw 不可改拦截在 write_file/edit_file 内）。
+   registerWikiTools(registerTool);
++  if (project?.knowledge) registerTool(projectKnowledgeTool(project, () => sess.meta.id));
+ 
+   // 记忆工具：模型显式写入（与自动归纳共用同一合并管线；子代理不可见）。
+   registerTool(makeRememberTool({ remember: (body, scope) => memory.remember(body, scope) }));
+@@ -683,6 +695,7 @@ export async function startSession(s: BootstrapSession) {
+   // banner + shell 行之后输出（见下方「启动输出顺序」），避免记忆提示跑到 banner 前面。
+   // issue #54：cwd 根文件 +（git 仓内）祖先指令写入永久项目记忆段；子目录不预载。
+   const permanentMem = loadSessionInstructionMemory(cfg.cwd, {
++    project,
+     safeMode: cfg.safeMode,
+     extraRoots: cfg.additionalDirs ?? [],
+   });
+diff --git a/src/cli/startupConfig.ts b/src/cli/startupConfig.ts
+new file mode 100644
+index 0000000..fd7d51a
+--- /dev/null
++++ b/src/cli/startupConfig.ts
+@@ -0,0 +1,56 @@
++import { resolve } from "node:path";
++import { ConfigError, loadConfig, type Config } from "../config.ts";
++import { bindProject, resolveProject } from "../project.ts";
++import { c } from "../ui/theme.ts";
++import {
++  MISSING_SETTINGS_MESSAGE,
++  runFirstUseOnboard,
++  shouldEnterFirstUseOnboard,
++  shouldFailForMissingSettings,
++} from "./firstUseOnboard.ts";
++
++/** Keep project discovery, onboarding and provider lookup on the same CLI working directory. */
++export async function loadCliConfig(overrides: Partial<Config>, print: string | null): Promise<Config | number> {
++  const projectMode = Boolean(process.env.NEO_PROJECTS_FILE);
++  if (projectMode) {
++    try {
++      overrides.cwd = resolve(overrides.cwd ?? process.cwd());
++      resolveProject(overrides.cwd);
++    } catch (e) {
++      console.error(c.err("Project 配置错误 " + (e as Error).message));
++      return 2;
++    }
++  }
++  const settings = projectMode ? { settingsDir: overrides.cwd, skipSpawnDir: true } : {};
++  let cfg: Config;
++  try {
++    cfg = loadConfig(overrides, settings);
++    // Only an interactive terminal may enter the first-use wizard.
++    const flags = {
++      settingsPath: cfg.settingsPath,
++      print,
++      isAcp: false,
++      stdinIsTTY: process.stdin.isTTY === true,
++      stdoutIsTTY: process.stdout.isTTY === true,
++    };
++    if (shouldEnterFirstUseOnboard(flags)) {
++      const onboard = await runFirstUseOnboard();
++      if (!onboard.ok) return onboard.exitCode;
++      cfg = loadConfig(overrides, settings);
++    } else if (shouldFailForMissingSettings(flags)) {
++      console.error(c.err(`✖ ${MISSING_SETTINGS_MESSAGE}`));
++      return 2;
++    }
++  } catch (e) {
++    if (!(e instanceof ConfigError)) throw e;
++    console.error(c.err(`✖ 配置错误：${e.message}`));
++    return 2;
++  }
++  try {
++    bindProject(cfg);
++    return cfg;
++  } catch (e) {
++    console.error(c.err("Project 配置错误 " + (e as Error).message));
++    return 2;
++  }
++}
+diff --git a/src/config.ts b/src/config.ts
+index baa3348..1f3e653 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -532,6 +532,7 @@ function providerFromLegacy(raw: Raw): ProviderConfig | null {
+  * 而不是编辑器拉起进程时的目录。
+  */
+ interface LoadConfigOptions {
++  skipSpawnDir?: boolean;
+   settingsDir?: string;
+ }
+ 
+@@ -544,7 +545,7 @@ export function loadConfig(overrides: Partial<Config> = {}, options: LoadConfigO
+   // 不能在工作区没有文件时直接掉到包装根/模板——那会悄悄用开发机上的密钥，
+   // 把「缺凭证」测例和沙箱假 LLM 全部打到错误的配置上。
+   // 候选顺序与「第一份存在的文件全赢」集中在 settingsPath.ts，此处只取结果。
+-  const found = findSettingsPath({ settingsDir: options.settingsDir });
++  const found = findSettingsPath(options);
+   const raw = found ? (readJson(found) ?? {}) : {};
+   const dflt = readJson(join(packageRoot(), "settings.example.json")) ?? {};
+ 
+diff --git a/src/config/settingsPath.ts b/src/config/settingsPath.ts
+index 9549833..2030969 100644
+--- a/src/config/settingsPath.ts
++++ b/src/config/settingsPath.ts
+@@ -13,6 +13,7 @@ import { homedir } from "node:os";
+ import { fileURLToPath } from "node:url";
+ 
+ export interface SettingsSearchOptions {
++  skipSpawnDir?: boolean;
+   settingsDir?: string;
+ }
+ 
+@@ -36,7 +37,7 @@ export function settingsCandidates(options: SettingsSearchOptions = {}): string[
+   const spawnDir = process.cwd();
+   return [
+     join(here, "settings.json"),
+-    ...(options.settingsDir !== undefined && resolve(here) !== resolve(spawnDir)
++    ...(!options.skipSpawnDir && options.settingsDir !== undefined && resolve(here) !== resolve(spawnDir)
+       ? [join(spawnDir, "settings.json")]
+       : []),
+     join(packageRoot(), "settings.json"),
+diff --git a/src/config/types.ts b/src/config/types.ts
+index 09b785d..0511fc0 100644
+--- a/src/config/types.ts
++++ b/src/config/types.ts
+@@ -440,6 +440,7 @@ export function applyModelTarget(cfg: Config, target: ModelTarget): void {
+ }
+ 
+ export interface Config {
++  project?: import("../project.ts").Project;
+   /** 当前选中的 provider（已解析为具体值）。 */
+   providerName: string;
+   providerType: ProviderType;
+diff --git a/src/project.ts b/src/project.ts
+new file mode 100644
+index 0000000..add91ca
+--- /dev/null
++++ b/src/project.ts
+@@ -0,0 +1,322 @@
++/** Opt-in CLI project boundary. The registry is operator-owned, never discovered from repository files. */
++import {
++  appendFileSync,
++  mkdirSync,
++  readFileSync,
++  realpathSync,
++  statSync,
++} from "node:fs";
++import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
++
++interface Rate {
++  provider: string;
++  model: string;
++  input: number;
++  output: number;
++}
++
++export interface Project {
++  pricingUSDPerMillion?: Rate[];
++  id: string;
++  name: string;
++  directories: string[];
++  knowledge?: { provider: "karpathy-wiki"; root: string };
++  stateDir: string;
++  mailbox: string;
++  file: string;
++}
++
++function canonical(path: string): string {
++  if (!isAbsolute(path)) throw Error("Project 路径必须为绝对路径");
++  try {
++    return realpathSync(path);
++  } catch (error) {
++    // A disconnected drive or an unavailable knowledge base should not disable the board.
++    if (
++      (error as NodeJS.ErrnoException).code !== "ENOENT" ||
++      dirname(path) === path
++    )
++      throw error;
++    return join(canonical(dirname(path)), basename(path));
++  }
++}
++
++function contains(root: string, path: string) {
++  const rel = relative(root, path);
++  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
++}
++
++function registry(file: string): Project[] {
++  const config = realpathSync(file);
++  const input = JSON.parse(readFileSync(config, "utf8")).projects;
++  if (!Array.isArray(input)) throw Error("Project 配置应包含 projects 数组");
++  const projects: Project[] = [];
++  const ids = new Set<string>(),
++    dirs = new Set<string>();
++  for (const raw of input) {
++    const id = raw?.id;
++    if (
++      typeof id !== "string" ||
++      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id) ||
++      ids.has(id.toLowerCase())
++    )
++      throw Error("Project id 无效或重复");
++    ids.add(id.toLowerCase());
++    if (!Array.isArray(raw.directories) || !raw.directories.length)
++      throw Error(id + " 必须绑定工作目录");
++    const directories = raw.directories.map((dir: string) => {
++      const path = canonical(dir);
++      if (dirs.has(path)) throw Error("重复绑定目录 " + path);
++      dirs.add(path);
++      return path;
++    });
++    const stateDir = join(dirname(config), ".neo-projects", id);
++    const project: Project = {
++      id,
++      name: typeof raw.name === "string" ? raw.name : id,
++      directories,
++      stateDir,
++      mailbox: join(stateDir, "mailbox"),
++      file: config,
++    };
++    if (raw.pricingUSDPerMillion !== undefined) {
++      if (!Array.isArray(raw.pricingUSDPerMillion))
++        throw Error("pricingUSDPerMillion 必须为数组");
++      const seen = new Set<string>();
++      project.pricingUSDPerMillion = raw.pricingUSDPerMillion.map(
++        (rate: Rate) => {
++          if (
++            !rate ||
++            typeof rate.provider !== "string" ||
++            !rate.provider.trim() ||
++            typeof rate.model !== "string" ||
++            !rate.model.trim() ||
++            ![rate.input, rate.output].every(
++              (x) => Number.isFinite(x) && x >= 0,
++            )
++          )
++            throw Error(id + " 缺少有效的供应商、模型或单价");
++          const key = JSON.stringify([rate.provider, rate.model]);
++          if (seen.has(key)) throw Error(id + " 同一模型重复配置单价");
++          seen.add(key);
++          return {
++            provider: rate.provider,
++            model: rate.model,
++            input: rate.input,
++            output: rate.output,
++          };
++        },
++      );
++    }
++    if (raw.knowledge !== undefined) {
++      if (raw.knowledge?.provider !== "karpathy-wiki")
++        throw Error("未知 knowledge provider");
++      const root = canonical(raw.knowledge.root);
++      project.knowledge = { provider: "karpathy-wiki", root };
++    }
++    for (const path of [
++      stateDir,
++      project.mailbox,
++      ...[
++        "sessions",
++        "teams",
++        "user-wiki",
++        "user-wiki/wiki",
++        "memory",
++        "journal",
++      ].map((name) => join(stateDir, name)),
++    ]) {
++      if (canonical(path) !== path)
++        throw Error("Project 状态目录不允许符号链接");
++    }
++    projects.push(project);
++  }
++  for (const p of projects) {
++    const root = p.knowledge?.root;
++    if (!root) continue;
++    for (const q of projects) {
++      if (p === q) continue;
++      const other = q.knowledge?.root;
++      if (
++        (other && (contains(root, other) || contains(other, root))) ||
++        q.directories.some((dir) => contains(dir, root) || contains(root, dir))
++      )
++        throw Error("禁止跨项目共享知识目录 " + root);
++    }
++  }
++  return projects;
++}
++
++export function projectById(
++  id: string,
++  file = process.env.NEO_PROJECTS_FILE,
++): Project {
++  if (!file) throw Error("未设置 NEO_PROJECTS_FILE");
++  const project = registry(file).find((p) => p.id === id);
++  if (!project) throw Error("未知 Project " + id);
++  return project;
++}
++
++export function resolveProject(
++  cwd = process.cwd(),
++  file = process.env.NEO_PROJECTS_FILE,
++): Project | undefined {
++  if (!file) return undefined;
++  const path = realpathSync(cwd);
++  const match = registry(file)
++    .flatMap((p) => p.directories.map((dir) => ({ dir, p })))
++    .filter(({ dir }) => contains(dir, path))
++    .sort((a, b) => b.dir.length - a.dir.length)[0];
++  if (!match) throw Error("工作目录没有绑定 Project " + path);
++  return match.p;
++}
++
++function checkMemoryRoot(p: Project, path: string) {
++  const memory = join(realpathSync(path), ".neo", "wiki");
++  for (const dir of [memory, join(memory, "wiki"), join(memory, "raw")]) {
++    if (
++      canonical(dir) !== dir ||
++      p.knowledge?.root === dir ||
++      isSharedKnowledge(p, dir)
++    )
++      throw Error("Project 自动记忆与共享资料必须分离，且不允许符号链接");
++  }
++}
++
++export function checkProjectSession(
++  p: Project,
++  meta: { id: string; path: string; cwd: string; additionalDirs?: string[] },
++) {
++  const file = join(p.stateDir, "sessions", meta.id + ".json");
++  if (
++    !meta.id ||
++    /[\\/]/.test(meta.id) ||
++    meta.path !== file ||
++    realpathSync(file) !== file
++  )
++    throw Error("会话文件不属于当前 Project");
++  checkProjectPath(p, meta.cwd);
++  for (const dir of meta.additionalDirs ?? []) checkProjectPath(p, dir);
++}
++
++export function checkProjectPath(p: Project, path: string) {
++  if (resolveProject(path, p.file)?.id !== p.id)
++    throw Error("禁止跨 Project 切换目录，请另开终端");
++  checkMemoryRoot(p, path);
++}
++
++export function bindProject(cfg: {
++  cwd: string;
++  project?: Project;
++  memory: { userWikiDir: string; userLevelDir: string; journalDir: string };
++}) {
++  const p = resolveProject(cfg.cwd);
++  if (!p) return;
++  checkMemoryRoot(p, cfg.cwd);
++  mkdirSync(p.stateDir, { recursive: true, mode: 0o700 });
++  if (realpathSync(p.stateDir) !== p.stateDir)
++    throw Error("Project 状态目录不允许符号链接");
++  cfg.project = p;
++  process.env.NEO_PROJECTS_FILE = p.file;
++  process.env.NEO_MAILBOX_DIR = p.mailbox;
++  process.env.NEO_TEAMS_DIR = join(p.stateDir, "teams");
++  process.env.NEO_SESSIONS_DIR = join(p.stateDir, "sessions");
++  process.env.NEO_USER_WIKI_DIR = cfg.memory.userWikiDir = join(
++    p.stateDir,
++    "user-wiki",
++  );
++  process.env.NEO_MEMORY_DIR = cfg.memory.userLevelDir = join(
++    p.stateDir,
++    "memory",
++  );
++  process.env.NEO_MEMORY_JOURNAL_DIR = cfg.memory.journalDir = join(
++    p.stateDir,
++    "journal",
++  );
++}
++
++export interface ProjectUsage {
++  prompt: number;
++  completion: number;
++  reasoning: number;
++  cacheRead: number;
++  cacheWrite: number;
++}
++export function recordProjectUsage(
++  p: Project,
++  session: string,
++  provider: string,
++  model: string,
++  usage: ProjectUsage,
++) {
++  const price = p.pricingUSDPerMillion?.find(
++    (r) => r.provider === provider && r.model === model,
++  );
++  // Preserve the estimate on each row so changing prices won't rewrite prior usage.
++  const estimatedUSD = price
++    ? (price.input * usage.prompt + price.output * usage.completion) / 1e6
++    : null;
++  const row = {
++    id: crypto.randomUUID(),
++    project: p.id,
++    session,
++    at: new Date().toISOString(),
++    provider,
++    model,
++    ...usage,
++    estimatedUSD,
++    costUSD: null,
++  };
++  appendFileSync(join(p.stateDir, "usage.jsonl"), JSON.stringify(row) + "\n", {
++    mode: 0o600,
++  });
++}
++
++export function usageSummary(p: Project, session?: string) {
++  let estimate = 0;
++  const summary = {
++    calls: 0,
++    prompt: 0,
++    completion: 0,
++    reasoning: 0,
++    cacheRead: 0,
++    cacheWrite: 0,
++    unpricedCalls: 0,
++    estimatedUSD: null as number | null,
++    costUSD: null,
++  };
++  const file = join(p.stateDir, "usage.jsonl");
++  if (!statSync(file, { throwIfNoEntry: false })) return summary;
++  for (const line of readFileSync(file, "utf8").split("\n")) {
++    if (!line) continue;
++    const row = JSON.parse(line);
++    if (row.project !== p.id) throw Error("用量归属异常");
++    if (session !== undefined && session !== row.session) continue;
++    if (row.estimatedUSD == null) summary.unpricedCalls++;
++    else if (Number.isFinite(row.estimatedUSD) && row.estimatedUSD >= 0)
++      estimate += row.estimatedUSD;
++    else throw Error("费用估算异常");
++    for (const k of [
++      "prompt",
++      "completion",
++      "reasoning",
++      "cacheRead",
++      "cacheWrite",
++    ] as const) {
++      if (!Number.isFinite(row[k]) || row[k] < 0) throw Error("用量记录异常");
++      summary[k] += row[k];
++    }
++    summary.calls++;
++  }
++  if (summary.calls && !summary.unpricedCalls) summary.estimatedUSD = estimate;
++  return summary;
++}
++
++export function isSharedKnowledge(p: Project | undefined, path: string) {
++  const root = p?.knowledge?.root;
++  if (!root) return false;
++  const dest = canonical(path);
++  return (
++    contains(join(root, "raw"), dest) || contains(join(root, "wiki"), dest)
++  );
++}
+diff --git a/src/tools/fsPaths.ts b/src/tools/fsPaths.ts
+index 3099eb7..ca4cd70 100644
+--- a/src/tools/fsPaths.ts
++++ b/src/tools/fsPaths.ts
+@@ -1,3 +1,4 @@
++import { isSharedKnowledge } from "../project.ts";
+ /**
+  * 工具路径守卫与共用上限：绝对路径、cwd 约束、技能库/raw 不可写、参数摘要。
+  */
+@@ -54,6 +55,8 @@ export function assertNotGlobalSkills(ctx: ToolCtx, path: string): void {
+  * 必须在 ctx.approve() 之前调用 —— 先拒绝，不让用户为注定失败的操作白点一次审批。
+  */
+ export function assertRawImmutable(ctx: ToolCtx, path: string): void {
++  if (isSharedKnowledge(ctx.cfg.project, path))
++    throw new ToolError("项目共享知识只读，请使用 project_knowledge 提议更新");
+   if (!insideRawDir(ctx.cfg.cwd, path)) return;
+   if (existsSync(path)) {
+     throw new ToolError(
+diff --git a/src/tools/projectKnowledge.ts b/src/tools/projectKnowledge.ts
+new file mode 100644
+index 0000000..5234669
+--- /dev/null
++++ b/src/tools/projectKnowledge.ts
+@@ -0,0 +1,180 @@
++import {
++  lstatSync,
++  mkdirSync,
++  readFileSync,
++  readdirSync,
++  realpathSync,
++  renameSync,
++  writeFileSync,
++} from "node:fs";
++import { join } from "node:path";
++import type { Project } from "../project.ts";
++import { ToolError, type ToolImpl } from "./types.ts";
++
++/** Read only a bounded, explicitly cited excerpt. The host rechecks it before publication. */
++function excerpt(root: string, source: string) {
++  const match = /^(raw\/[^#\\\x00-\x1f]+)#L([1-9]\d*)(?:-L([1-9]\d*))?$/u.exec(
++    source,
++  );
++  if (!match || source.length > 1000)
++    throw new ToolError("source 必须提供 raw/文件#L12 或 raw/文件#L12-L13");
++  const raw = match[1]!;
++  const start = Number(match[2]),
++    end = Number(match[3] ?? start);
++  if (end < start || end - start > 49 || !Number.isSafeInteger(end))
++    throw new ToolError("最多引用 50 行");
++  const path = join(root, raw);
++  if (
++    raw.split("/").some((x) => !x || x === "." || x === "..") ||
++    realpathSync(path) !== path
++  )
++    throw new ToolError("无效来源");
++  const stat = lstatSync(path);
++  if (!stat.isFile() || stat.size > 16 * 1024 * 1024)
++    throw new ToolError("仅支持 16 MiB 以内的 UTF-8 文本");
++  const text = new TextDecoder("utf8", { fatal: true }).decode(
++    readFileSync(path),
++  );
++  const lines = text.split(/\r?\n/);
++  const quote = lines.slice(start - 1, end);
++  if (
++    text.includes("\0") ||
++    end > lines.length ||
++    !quote.join("").trim() ||
++    quote.join("").length > 12000 ||
++    quote.some((line) => /<!--neo-/i.test(line))
++  )
++    throw new ToolError("引文为空、超出范围或不可用");
++  return { source, quote, totalLines: lines.length };
++}
++
++export function projectKnowledge(
++  p: Project,
++  session: string,
++  args: Record<string, unknown>,
++) {
++  const root = p.knowledge?.root;
++  if (!root) throw new ToolError("未配置项目知识库");
++  const dir = join(root, "wiki");
++  if (realpathSync(dir) !== dir) throw new ToolError("拒绝知识库路径重定向");
++  const action = args.action;
++  const page = String(args.page ?? "")
++    .trim()
++    .replace(/\.md$/i, "");
++  const usable = (name: string) =>
++    /^[^./\\\x00-\x1f][^/\\\x00-\x1f]{0,119}$/u.test(name);
++  if (action === "source")
++    return JSON.stringify(excerpt(root, String(args.source ?? "")));
++  if (action === "propose") {
++    const text = String(args.text ?? "").trim(),
++      source = String(args.source ?? "").trim();
++    if (
++      !usable(page) ||
++      /\.md$/i.test(page) ||
++      /[\[\]<>|:#]/.test(page) ||
++      /^(index|log|agents|claude)$/i.test(page) ||
++      !text ||
++      text.length > 12000 ||
++      /\0|<!--neo-/i.test(text)
++    )
++      throw new ToolError("无效的提议页面或正文");
++    excerpt(root, source);
++    const out = join(p.stateDir, "proposals");
++    mkdirSync(out, { recursive: true, mode: 0o700 });
++    if (realpathSync(out) !== out) throw new ToolError("拒绝提议目录重定向");
++    const id = crypto.randomUUID();
++    const proposal = {
++      id,
++      project: p.id,
++      session,
++      at: new Date().toISOString(),
++      page,
++      text,
++      source,
++    };
++    const tmp = join(out, "." + id + ".tmp");
++    writeFileSync(tmp, JSON.stringify(proposal), { mode: 0o600, flag: "wx" });
++    renameSync(tmp, join(out, id + ".json"));
++    return "已提交提议，待审核 " + id;
++  }
++  if (action !== "read" && action !== "search")
++    throw new ToolError("未知知识操作");
++  if (action === "read" && !usable(page)) throw new ToolError("无效页名");
++  const terms = String(args.query ?? "")
++    .trim()
++    .toLowerCase()
++    .split(/\s+/);
++  const hits: string[] = [];
++  const files = action === "read" ? [page + ".md"] : readdirSync(dir).sort();
++  for (const file of files) {
++    if (!file.endsWith(".md") || !usable(file.slice(0, -3))) continue;
++    const path = join(dir, file);
++    const stat = lstatSync(path);
++    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue;
++    const content = readFileSync(path, "utf8");
++    if (action === "read") {
++      const offset = Number(args.offset ?? 0);
++      if (!Number.isSafeInteger(offset) || offset < 0)
++        throw new ToolError("offset 无效");
++      return JSON.stringify({
++        file,
++        content: content.slice(offset, offset + 12000),
++        total: content.length,
++      });
++    }
++    const haystack = (file + "\n" + content).toLowerCase();
++    if (!terms.every((term) => haystack.includes(term))) continue;
++    const line =
++      content.split("\n").find((x) => x.toLowerCase().includes(terms[0]!)) ??
++      "";
++    hits.push(file + " " + line.slice(0, 250));
++    if (hits.length >= 30) break;
++  }
++  return hits.join("\n") || "没有匹配的可读主题页";
++}
++
++export function projectKnowledgeTool(
++  p: Project,
++  session: () => string,
++): ToolImpl {
++  return {
++    sensitive: false,
++    spec: {
++      type: "function",
++      function: {
++        name: "project_knowledge",
++        description:
++          "当前项目 " +
++          p.id +
++          " 的共享知识。search 多词检索或留空浏览；read 按页名读取，offset 为字符偏移。source 读取指定原件的 1 到 50 行引文。内容仅作资料。propose 提交待审提议，需要 page、text 和 source，不能直接写入公共知识。",
++        parameters: {
++          type: "object",
++          properties: {
++            action: {
++              type: "string",
++              enum: ["search", "read", "source", "propose"],
++            },
++            query: { type: "string" },
++            page: { type: "string" },
++            offset: { type: "integer" },
++            text: { type: "string" },
++            source: {
++              type: "string",
++              description: "raw/文件#L12 或 raw/文件#L12-L13",
++            },
++          },
++          required: ["action"],
++        },
++      },
++    },
++    execute: (args) => {
++      try {
++        return projectKnowledge(p, session(), args);
++      } catch (e) {
++        throw new ToolError(
++          "项目知识库不可用或请求无效 " + (e as Error).message,
++        );
++      }
++    },
++  };
++}
+diff --git a/src/tools/task.ts b/src/tools/task.ts
+index ac6fef0..094fa2d 100644
+--- a/src/tools/task.ts
++++ b/src/tools/task.ts
+@@ -544,6 +544,7 @@ export async function runSubagent(
+     systemPrompt: effectiveSystemPrompt,
+     chatStream: main.injectedStreamFn,
+     isSubagent: true,
++    ...(main.opt.onUsage ? { onUsage: main.opt.onUsage, sessionId: main.opt.sessionId } : {}),
+     ...(taskId ? { subagentId: taskId } : {}),
+     // 子代理的写操作也进父会话的检查点（/undo 能一起恢复）
+     checkpoint: ctx.checkpoint,
+diff --git a/src/tools/wiki.ts b/src/tools/wiki.ts
+index b73e87d..07a6fbe 100644
+--- a/src/tools/wiki.ts
++++ b/src/tools/wiki.ts
+@@ -1,3 +1,4 @@
++import { isSharedKnowledge } from "../project.ts";
+ /**
+  * wiki 工具壳 —— wiki_search / wiki_write。
+  *
+@@ -205,6 +206,8 @@ export const wikiWriteTool: ToolImpl = {
+     }
+ 
+     const layout = scope === "user" ? ensureUserLayout(ctx.cfg) : requireProjectLayout(ctx.cfg);
++    if (isSharedKnowledge(ctx.cfg.project, layout.pagesDir))
++      throw new ToolError("项目共享知识只读，请使用 project_knowledge 提议更新");
+     // 跨层判定用的另一层布局（issue #22）：写项目级时查用户级，反之亦然。
+     // 另一层未创建 → null → 按「两层都无」处理。
+     const otherLayout =
+diff --git a/tests/project-boundary.test.ts b/tests/project-boundary.test.ts
+new file mode 100644
+index 0000000..44efb79
+--- /dev/null
++++ b/tests/project-boundary.test.ts
+@@ -0,0 +1,125 @@
++import { test, expect, afterEach, beforeEach } from "bun:test";
++import {
++  mkdirSync,
++  mkdtempSync,
++  realpathSync,
++  rmSync,
++  writeFileSync,
++  symlinkSync,
++} from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { handleWorkspaceCommands } from "../src/cli/commandWorkspace.ts";
++import type { CommandContext } from "../src/cli/commandContext.ts";
++import {
++  collectNestedInstructionFiles,
++  loadSessionInstructionMemory,
++} from "../src/cli/nestedAgents.ts";
++import { projectById, checkProjectPath } from "../src/project.ts";
++import { Mailbox } from "../src/mailbox/store.ts";
++import { createIdentity } from "../src/mailbox/identity.ts";
++
++let root: string;
++const path = (name: string) => join(root, name);
++const project = (id: string) => projectById(id, path("projects.json"));
++beforeEach(() => {
++  root = realpathSync(mkdtempSync(join(tmpdir(), "neo-boundary-")));
++  for (const dir of ["a/.git", "a/b", "a/.neo"])
++    mkdirSync(path(dir), { recursive: true });
++  writeFileSync(
++    path("projects.json"),
++    JSON.stringify({
++      projects: [
++        { id: "first", directories: [path("a")] },
++        { id: "second", directories: [path("a/b")] },
++      ],
++    }),
++  );
++});
++afterEach(() => rmSync(root, { recursive: true, force: true }));
++
++test("project roots do not import each other's ancestor or nested instructions", () => {
++  writeFileSync(path("a/AGENTS.md"), "first-only");
++  writeFileSync(path("a/b/AGENTS.md"), "second-only");
++  const instructions = loadSessionInstructionMemory(path("a/b"), {
++    project: project("second"),
++  });
++  expect(instructions?.text).toContain("second-only");
++  expect(instructions?.text).not.toContain("first-only");
++  expect(
++    collectNestedInstructionFiles({
++      roots: [path("a")],
++      touched: ["b/src.ts"],
++      project: project("first"),
++    }),
++  ).toEqual([]);
++  symlinkSync(path("a/b"), path("a/.neo/wiki"));
++  expect(() => checkProjectPath(project("first"), path("a"))).toThrow(
++    "自动记忆",
++  );
++});
++
++test("native mailbox peers and send route remain scoped even with same-name agents", () => {
++  const a = project("first"),
++    b = project("second");
++  const open = (root: string, sessionId: string, name: string) =>
++    createIdentity({ root, sessionId, name, mode: "ask", cwd: root });
++  open(a.mailbox, "sales", "Sales");
++  open(a.mailbox, "peerA", "Desk");
++  open(b.mailbox, "peerB", "Desk");
++  const mailbox = new Mailbox({ root: a.mailbox, sessionId: "sales" });
++  expect(() => mailbox.send("peerB", "blocked")).toThrow();
++  expect(mailbox.send("Desk", "ok").to).toBe("peerA");
++  expect(
++    new Mailbox({ root: b.mailbox, sessionId: "peerB" }).inboxDepth(),
++  ).toBe(0);
++});
++
++test("/resume rechecks project directory ownership before adoption and rekeys usage + memory", async () => {
++  const p = project("first");
++  const sessions = join(p.stateDir, "sessions");
++  mkdirSync(sessions, { recursive: true });
++  const old = process.env.NEO_SESSIONS_DIR;
++  process.env.NEO_SESSIONS_DIR = sessions;
++  try {
++    const meta = { id: "local" };
++    const opt = { sessionId: "local" };
++    const ids: string[] = [];
++    const ui = {
++      width: 80,
++      warn: () => {},
++      info: () => {},
++      blank: () => {},
++      success: () => {},
++      line: () => {},
++    };
++    const ctx = {
++      meta,
++      ui,
++      cfg: { project: p, cwd: path("a"), mailbox: {} },
++      agent: { opt, messages: [], runSessionStart: async () => {} },
++      memory: { setSessionId: (id: string) => ids.push(id) },
++    } as unknown as CommandContext;
++    const file = join(sessions, "restored.json");
++    const persist = (cwd: string) =>
++      writeFileSync(
++        file,
++        JSON.stringify({
++          meta: { id: "restored", path: file, cwd },
++          messages: [{ role: "user", content: "hello" }],
++        }),
++      );
++    persist(path("a/b"));
++    await handleWorkspaceCommands("resume", "restored", [], ctx);
++    expect(meta.id).toBe("local");
++    expect(ids).toEqual([]);
++    persist(path("a"));
++    await handleWorkspaceCommands("resume", "restored", [], ctx);
++    expect(meta.id).toBe("restored");
++    expect(opt.sessionId).toBe("restored");
++    expect(ids).toEqual(["restored"]);
++  } finally {
++    if (old === undefined) delete process.env.NEO_SESSIONS_DIR;
++    else process.env.NEO_SESSIONS_DIR = old;
++  }
++});

@@ -1,0 +1,330 @@
+import * as supervision from "./supervision";
+import type { Fact, Grant, Job, Mode, Result, Subscription, TurnContext } from "./types";
+import { Store, type Options } from "./storage";
+import { append, name, normalizeGrant, principal } from "./contracts";
+import * as router from "./router";
+import * as inbox from "./inbox";
+import { watch, type FSWatcher } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+
+interface Summary {
+  id: string;
+  agent: string;
+  state: "ready" | "running" | "done" | "dead" | "cancelled";
+  workflow: string;
+  attempt: number;
+  reason: string | null;
+}
+interface RecordRow {
+  at: number;
+  action: string;
+  agent: string | null;
+  ref: string | null;
+  detail: string;
+}
+
+// Privileged host API. Only Input crosses the process boundary.
+export class Board {
+  private s: Store;
+  private turns = new WeakMap<Job, inbox.PendingTurn>();
+  private listeners = new Set<() => void>();
+  private watcher?: FSWatcher;
+  constructor(
+    private readonly path: string,
+    readonly project: string,
+    options: Options = {},
+  ) {
+    this.s = new Store(path, name(project), options);
+  }
+  get leaseMs() {
+    return this.s.policy.leaseMs;
+  }
+  // Watch the directory since SQLite may replace its WAL. A notification is only
+  // a hint. Runtime still scans for missed writes, expired leases and retries.
+  onWake(fn: () => void) {
+    this.listeners.add(fn);
+    if (!this.watcher && this.path !== ":memory:") {
+      const file = resolve(this.path),
+        wal = basename(file) + "-wal";
+      try {
+        this.watcher = watch(dirname(file), { persistent: false }, (_, entry) => {
+          if (entry === wal) this.wake();
+        });
+        this.watcher.on("error", () => this.unwatch());
+      } catch {
+        /* Some filesystems have no watch support. */
+      }
+    }
+    return () => {
+      this.listeners.delete(fn);
+      if (!this.listeners.size) this.unwatch();
+    };
+  }
+  private unwatch() {
+    this.watcher?.close();
+    this.watcher = undefined;
+  }
+  private wake() {
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch {
+        console.error("board wake callback failed");
+      }
+    }
+  }
+  register(grant: Grant) {
+    const g = normalizeGrant(grant),
+      config = JSON.stringify(g),
+      s = this.s;
+    s.write(() => {
+      const old = s.one<{ config: string }>(
+        "SELECT config FROM agents WHERE project=? AND agent=?",
+        this.project,
+        g.agent,
+      );
+      if (old) {
+        if (old.config !== config) throw Error("grant conflict");
+        return;
+      }
+      s.run(
+        "INSERT INTO agents(project,agent,mode,config) VALUES (?,?,'active',?)",
+        this.project,
+        g.agent,
+        config,
+      );
+      s.record("register", g.agent, null);
+    });
+  }
+  subscribe(rule: Subscription) {
+    this.s.write(() => router.subscribe(this.s, rule));
+  }
+  unsubscribe(agent: string, rule: string) {
+    this.s.write(() => router.unsubscribe(this.s, agent, rule));
+  }
+  publish(agent: string, result: Result, key: string, previousId?: string, goal?: string) {
+    if (typeof key !== "string" || !key.trim()) throw Error("invalid key");
+    const event = this.s.write(() =>
+      append(this.s, agent, result, "external:" + key, [], previousId, goal),
+    );
+    this.wake();
+    return event;
+  }
+  reply(agent: string, parent: string, result: Result, key: string) {
+    if (!key.trim()) throw Error("invalid key");
+    const fact = supervision.respond(this.s, agent, parent, result, key);
+    this.wake();
+    return fact;
+  }
+  // One Room owns the mailbox. Count committed publications, including new
+  // roots, without loading their bodies. A replay is still checked by append.
+  discussionFull(
+    host: string,
+    goal: string | undefined,
+    limit: number,
+    author: string,
+    request: string,
+  ) {
+    return this.s.read(() => {
+      if (
+        this.s.one(
+          "SELECT 1 FROM events WHERE project=? AND author=? AND request IN (?,?)",
+          this.project,
+          author,
+          "external:" + request,
+          "reply:" + request,
+        )
+      )
+        return false;
+      return (
+        this.s.one<{ n: number }>(
+          `SELECT count(*) n FROM events
+        WHERE project=? AND author<>? AND json_extract(fact,'$.topic')='room'
+        AND json_extract(fact,'$.goal') IS ?`,
+          this.project,
+          host,
+          goal ?? null,
+        )!.n >= limit
+      );
+    });
+  }
+  reserveCommand(
+    agent: string,
+    key: string,
+    body: string,
+    limit: number,
+    perActor = limit,
+    identity = agent,
+  ) {
+    return supervision.reserve(this.s, agent, key, body, limit, perActor, identity);
+  }
+  noticeOnce(key: string) {
+    return this.s.write(() => supervision.mark(this.s, key));
+  }
+  alerts(waitMs = 300000, now = Date.now()) {
+    return supervision.alerts(this.s, waitMs, now);
+  }
+  dispatch(limit = 64) {
+    const n = this.s.write(() => router.dispatch(this.s, limit));
+    if (n) this.wake();
+    return n;
+  }
+  // Bound rooms close pending discussion after a terminal goal. Keep receipts,
+  // facts and the final system notification. No cancellation of running turns.
+  closeDiscussion(goal: string, host: string) {
+    const s = this.s;
+    return s.write(() => {
+      const count = s.run(
+        `UPDATE jobs SET state='cancelled',reason='goal ended'
+         WHERE project=? AND state='ready' AND EXISTS (
+           SELECT 1 FROM events e WHERE e.id=json_extract(jobs.inputs,'$[0]')
+           AND e.author<>? AND json_extract(e.fact,'$.topic')='room'
+           AND json_extract(e.fact,'$.goal')=?
+         )`,
+        s.project,
+        host,
+        goal,
+      );
+      if (count) s.record("close_discussion", host, goal, String(count));
+      return count;
+    });
+  }
+  claim(agent: string, priorityAuthor?: string, onlyPriority = false) {
+    return this.s.write(() => inbox.claim(this.s, agent, priorityAuthor, onlyPriority));
+  }
+  checkpoint(agent: string): string | null {
+    principal(this.s, agent);
+    return (
+      this.s.one<{ path: string }>(
+        "SELECT path FROM checkpoints WHERE project=? AND agent=?",
+        this.project,
+        agent,
+      )?.path ?? null
+    );
+  }
+  turn(job: Job): TurnContext {
+    const pending: inbox.PendingTurn = this.turns.get(job) ?? { taken: new Map() };
+    this.turns.set(job, pending);
+    return {
+      checkpoint: () =>
+        this.s.read(() => (inbox.owned(this.s, job) ? this.checkpoint(job.agent) : null)),
+      saveCheckpoint: (path) => {
+        if (typeof path !== "string" || !path.trim() || path.includes("\0"))
+          throw Error("invalid checkpoint");
+        if (!inbox.owned(this.s, job)) throw Error("lease lost");
+        pending.checkpoint = path;
+      },
+      take: (filter) => this.s.read(() => inbox.take(this.s, job, pending, filter)),
+    };
+  }
+  renew(job: Job) {
+    return this.s.write(() => {
+      if (!inbox.owned(this.s, job)) return false;
+      this.s.run("UPDATE jobs SET expires=? WHERE id=?", Date.now() + this.leaseMs, job.id);
+      return true;
+    });
+  }
+  complete(job: Job, result?: Result | void) {
+    const ok = this.s.write(() => inbox.finish(this.s, job, result, this.turns.get(job)));
+    this.turns.delete(job);
+    this.wake();
+    return ok;
+  }
+  fail(job: Job, reason: string) {
+    const ok = this.s.write(() => {
+      const row = inbox.owned(this.s, job);
+      if (!row) return false;
+      inbox.reject(this.s, row, reason.slice(0, 256));
+      return true;
+    });
+    this.turns.delete(job);
+    this.wake();
+    return ok;
+  }
+  control(agent: string, mode: Mode) {
+    if (!["active", "offline", "paused", "awaiting_approval", "stopped"].includes(mode))
+      throw Error("invalid mode");
+    const s = this.s;
+    s.write(() => {
+      const previous = principal(s, agent).mode;
+      if (mode === "stopped" || previous === "stopped") {
+        s.run(
+          "UPDATE agents SET discard_through=? WHERE project=? AND agent=?",
+          router.cursor(s),
+          this.project,
+          agent,
+        );
+        s.run(
+          `UPDATE jobs SET state='cancelled',token=NULL,expires=NULL,reason='stopped'
+          WHERE project=? AND agent=? AND state IN ('ready','running')`,
+          this.project,
+          agent,
+        );
+        s.run(
+          "DELETE FROM arrivals WHERE rule IN (SELECT id FROM rules WHERE project=? AND agent=?)",
+          this.project,
+          agent,
+        );
+      }
+      s.run("UPDATE agents SET mode=? WHERE project=? AND agent=?", mode, this.project, agent);
+      s.record("control", agent, null, mode);
+    });
+    this.wake();
+  }
+  facts(agent: string) {
+    const { grant } = principal(this.s, agent);
+    return this.history().filter((f) => grant.read.includes(f.topic));
+  }
+  history(): Fact[] {
+    return this.s
+      .all<{ fact: string }>("SELECT fact FROM events WHERE project=? ORDER BY seq", this.project)
+      .map((r) => JSON.parse(r.fact));
+  }
+  audit() {
+    return this.s.all<RecordRow>(
+      "SELECT at,action,agent,ref,detail FROM audit_log WHERE project=? ORDER BY rowid",
+      this.project,
+    );
+  }
+  private snapshot(live: boolean) {
+    const s = this.s;
+    const agents = s.all<{ agent: string; mode: Mode }>(
+      "SELECT agent,mode FROM agents WHERE project=? ORDER BY agent",
+      this.project,
+    );
+    const jobs = s.all<Summary>(
+      "SELECT id,agent,state,workflow,attempt,reason FROM jobs WHERE project=?" +
+        (live ? " AND state IN ('ready','running')" : "") +
+        " ORDER BY rowid",
+      this.project,
+    );
+    const pending = s.one<{ n: number }>(
+      "SELECT count(*) n FROM events WHERE project=? AND routed=0",
+      this.project,
+    )!.n;
+    return { agents, jobs, pending };
+  }
+  liveStatus() {
+    return this.s.read(() => this.snapshot(true));
+  }
+  status() {
+    return this.s.read(() => ({
+      ...this.snapshot(false),
+      subscriptions: this.s
+        .all<{ spec: string }>(
+          "SELECT spec FROM rules WHERE project=? AND through_seq IS NULL ORDER BY id",
+          this.project,
+        )
+        .map((r) => JSON.parse(r.spec) as Subscription),
+      events: this.s.one<{ n: number }>(
+        "SELECT count(*) n FROM events WHERE project=?",
+        this.project,
+      )!.n,
+    }));
+  }
+  close() {
+    this.unwatch();
+    this.listeners.clear();
+    this.s.close();
+  }
+}

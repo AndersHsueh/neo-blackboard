@@ -1,0 +1,174 @@
+{
+  "project": "timer",
+  "goal": "SUCCEEDED",
+  "participants": [
+    {
+      "session": "20261229-145806-puru4j",
+      "knowledgeCalls": 2,
+      "peerTeamReceipts": 27,
+      "usage": {
+        "calls": 48,
+        "prompt": 2523959,
+        "completion": 62873,
+        "reasoning": 51168,
+        "cacheRead": 2407732,
+        "cacheWrite": 0,
+        "unpricedCalls": 48,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    },
+    {
+      "session": "20261229-145806-jgilth",
+      "knowledgeCalls": 1,
+      "peerTeamReceipts": 26,
+      "usage": {
+        "calls": 55,
+        "prompt": 2385104,
+        "completion": 41987,
+        "reasoning": 33624,
+        "cacheRead": 2288640,
+        "cacheWrite": 0,
+        "unpricedCalls": 55,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    },
+    {
+      "session": "20261229-145806-zdfqsj",
+      "knowledgeCalls": 2,
+      "peerTeamReceipts": 26,
+      "usage": {
+        "calls": 47,
+        "prompt": 1966747,
+        "completion": 44314,
+        "reasoning": 37857,
+        "cacheRead": 1866420,
+        "cacheWrite": 0,
+        "unpricedCalls": 47,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    },
+    {
+      "session": "20261229-145806-6n3zk3",
+      "knowledgeCalls": 3,
+      "peerTeamReceipts": 32,
+      "usage": {
+        "calls": 56,
+        "prompt": 2573506,
+        "completion": 48454,
+        "reasoning": 35873,
+        "cacheRead": 2471936,
+        "cacheWrite": 0,
+        "unpricedCalls": 56,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    }
+  ],
+  "usage": {
+    "calls": 206,
+    "prompt": 9449316,
+    "completion": 197628,
+    "reasoning": 158522,
+    "cacheRead": 9034728,
+    "cacheWrite": 0,
+    "unpricedCalls": 206,
+    "estimatedUSD": null,
+    "costUSD": null
+  },
+  "events": 55,
+  "replies": 32,
+  "tasks": [
+    {
+      "id": "app",
+      "state": "ACCEPTED",
+      "author": "20261229-145806-puru4j",
+      "artifact": "#!/usr/bin/env python3\n\"\"\"Pomodoro timer for the terminal.\n\nUsage: python3 timer.py [focus_seconds] [rest_seconds]\nCommands, one per line on stdin: start, pause, resume, status, history, quit.\n\"\"\"\nimport os\nimport select\nimport sys\nimport time\n\nIDLE = \"idle\"\nFOCUS = \"focus\"\nREST = \"rest\"\nPAUSED = \"paused\"\nKNOWN = (\"start\", \"pause\", \"resume\", \"status\", \"history\", \"quit\")\nEOF_MAX_SWITCHES = 2\nEOF_WALL_LIMIT = 10.0\n\n\ndef emit(text):\n    try:\n        sys.stdout.write(text + \"\\n\")\n        sys.stdout.flush()\n    except (BrokenPipeError, OSError):\n        raise SystemExit(0)\n\n\nclass Pomodoro(object):\n    def __init__(self, focus_seconds, rest_seconds):\n        self.focus_seconds = focus_seconds\n        self.rest_seconds = rest_seconds\n        self.phase = IDLE\n        self.paused = False\n        self.frozen = 0.0\n        self.deadline = None\n        self.completed = 0\n\n    def state(self):\n        return PAUSED if self.paused else self.phase\n\n    def remaining(self):\n        if self.paused:\n            return max(0.0, self.frozen)\n        if self.phase == IDLE or self.deadline is None:\n            return 0.0\n        return max(0.0, self.deadline - time.monotonic())\n\n    def status_line(self):\n        text = \"state=%s remaining=%.2f\" % (self.phase, self.remaining())\n        if self.paused:\n            text += \" paused=true\"\n        return text\n\n    def until_next(self):\n        if self.paused or self.phase == IDLE or self.deadline is None:\n            return None\n        return max(0.0, self.deadline - time.monotonic())\n\n    def start(self):\n        if self.phase == IDLE:\n            self.phase = FOCUS\n            self.paused = False\n            self.frozen = 0.0\n            self.deadline = time.monotonic() + self.focus_seconds\n        return [self.state()]\n\n    def pause(self):\n        if self.phase == IDLE:\n            return [IDLE]\n        if not self.paused:\n            self.frozen = self.remaining()\n            self.paused = True\n            self.deadline = None\n        return [PAUSED]\n\n    def resume(self):\n        if self.paused and self.phase in (FOCUS, REST):\n            self.paused = False\n            self.deadline = time.monotonic() + self.frozen\n            self.frozen = 0.0\n        return []\n\n    def tick(self):\n        lines = []\n        guard = 0\n        while (not self.paused and self.phase != IDLE\n               and self.deadline is not None\n               and time.monotonic() >= self.deadline and guard < 64):\n            guard += 1\n            if self.phase == FOCUS:\n                self.completed += 1\n                self.phase = REST\n                self.deadline += self.rest_seconds\n            else:\n                self.phase = FOCUS\n                self.deadline += self.focus_seconds\n            lines.append(self.phase)\n        return lines\n\n\ndef parse_seconds(argv):\n    focus = 1500.0\n    rest = 300.0\n    if len(argv) > 1:\n        try:\n            focus = float(argv[1])\n        except ValueError:\n            pass\n    if len(argv) > 2:\n        try:\n            rest = float(argv[2])\n        except ValueError:\n            pass\n    if not focus > 0.0:\n        focus = 0.001\n    if not rest > 0.0:\n        rest = 0.001\n    return focus, rest\n\n\ndef main(argv):\n    focus_seconds, rest_seconds = parse_seconds(argv)\n    timer = Pomodoro(focus_seconds, rest_seconds)\n    try:\n        fd = sys.stdin.fileno()\n    except Exception:\n        fd = None\n\n    def handle(command):\n        if command == \"start\":\n            for line in timer.start():\n                emit(line)\n        elif command == \"pause\":\n            for line in timer.pause():\n                emit(line)\n        elif command == \"resume\":\n            timer.resume()\n        elif command == \"status\":\n            emit(timer.status_line())\n        elif command == \"history\":\n            emit(\"completed=%d\" % timer.completed)\n        elif command == \"quit\":\n            return True\n        return False\n\n    buffer = b\"\"\n    eof = fd is None\n    eof_switches = 0\n    eof_started = time.monotonic()\n\n    while True:\n        for text in timer.tick():\n            emit(text)\n            if eof:\n                eof_switches += 1\n        if eof:\n            if timer.phase == IDLE or timer.paused or timer.deadline is None:\n                return 0\n            if eof_switches >= EOF_MAX_SWITCHES:\n                return 0\n            if time.monotonic() - eof_started >= EOF_WALL_LIMIT:\n                return 0\n            wait = timer.until_next()\n            time.sleep(0.2 if wait is None else max(0.001, min(wait, 0.2)))\n            continue\n\n        wait = timer.until_next()\n        timeout = 0.2 if wait is None else max(0.001, min(wait, 1.0))\n        try:\n            ready, _, _ = select.select([fd], [], [], timeout)\n        except (OSError, ValueError):\n            ready = []\n        if not ready:\n            if buffer and b\"\\n\" not in buffer:\n                word = buffer.decode(\"utf-8\", \"replace\").strip().lower()\n                if word in KNOWN:\n                    buffer = b\"\"\n                    if handle(word):\n                        return 0\n            continue\n        try:\n            chunk = os.read(fd, 65536)\n        except InterruptedError:\n            continue\n        except OSError:\n            chunk = b\"\"\n        if not chunk:\n            eof = True\n            eof_started = time.monotonic()\n            tail = buffer.decode(\"utf-8\", \"replace\").strip().lower()\n            buffer = b\"\"\n            if tail and handle(tail.split()[0]):\n                return 0\n            continue\n        buffer += chunk\n        while b\"\\n\" in buffer:\n            for text in timer.tick():\n                emit(text)\n            raw, buffer = buffer.split(b\"\\n\", 1)\n            text = raw.decode(\"utf-8\", \"replace\").strip().lower()\n            if not text:\n                continue\n            if handle(text.split()[0]):\n                return 0\n\n\nif __name__ == \"__main__\":\n    try:\n        code = main(sys.argv)\n    except KeyboardInterrupt:\n        code = 0\n    except SystemExit as exc:\n        code = exc.code if isinstance(exc.code, int) else 0\n    sys.exit(code)",
+      "version": "9bddb903-f04d-4ec9-8342-ae88e5e4fa1a",
+      "reviewer": "20261229-145806-jgilth",
+      "verification": "9bddb903-f04d-4ec9-8342-ae88e5e4fa1a PASS start, pause, resume, auto rest, next focus, history, quit"
+    }
+  ],
+  "operatorFinish": true,
+  "finalVerifier": "operator",
+  "finalEvidence": "9bddb903-f04d-4ec9-8342-ae88e5e4fa1a PASS start, pause, resume, auto rest, next focus, history, quit",
+  "timeline": [
+    {
+      "at": 1798527500369,
+      "actor": "operator",
+      "action": "GOPEN"
+    },
+    {
+      "at": 1798527547635,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "TASK"
+    },
+    {
+      "at": 1798527550042,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798527657514,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "START"
+    },
+    {
+      "at": 1798527687026,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798527817952,
+      "actor": "20261229-145806-jgilth",
+      "action": "REJECT"
+    },
+    {
+      "at": 1798527850753,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798527891980,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "START"
+    },
+    {
+      "at": 1798527908827,
+      "actor": "20261229-145806-6n3zk3",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798528064263,
+      "actor": "20261229-145806-puru4j",
+      "action": "REJECT"
+    },
+    {
+      "at": 1798528090748,
+      "actor": "20261229-145806-puru4j",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798528133796,
+      "actor": "20261229-145806-puru4j",
+      "action": "START"
+    },
+    {
+      "at": 1798528162381,
+      "actor": "20261229-145806-puru4j",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798528208332,
+      "actor": "20261229-145806-jgilth",
+      "action": "ACCEPT"
+    },
+    {
+      "at": 1798528280562,
+      "actor": "operator",
+      "action": "FINISH"
+    }
+  ]
+}

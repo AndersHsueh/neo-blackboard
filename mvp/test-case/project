@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export NEO_SOURCE_DIR="$(cd "${NEO_SOURCE_DIR:-$(dirname "$0")/../../../neo}" && pwd -P)"
+exec bun test "$(dirname "$0")/project.test.ts" "$@"

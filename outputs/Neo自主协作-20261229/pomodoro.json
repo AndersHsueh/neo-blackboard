@@ -1,0 +1,124 @@
+{
+  "project": "pomodoro",
+  "goal": "SUCCEEDED",
+  "participants": [
+    {
+      "session": "20261229-134102-a91ine",
+      "knowledgeCalls": 3,
+      "peerTeamReceipts": 4,
+      "noForeignMarker": true,
+      "usage": {
+        "calls": 32,
+        "prompt": 519105,
+        "completion": 10197,
+        "reasoning": 6351,
+        "cacheRead": 473012,
+        "cacheWrite": 0,
+        "unpricedCalls": 32,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    },
+    {
+      "session": "20261229-134102-ek0py3",
+      "knowledgeCalls": 5,
+      "peerTeamReceipts": 3,
+      "noForeignMarker": true,
+      "usage": {
+        "calls": 34,
+        "prompt": 637962,
+        "completion": 12173,
+        "reasoning": 8729,
+        "cacheRead": 597172,
+        "cacheWrite": 0,
+        "unpricedCalls": 34,
+        "estimatedUSD": null,
+        "costUSD": null
+      }
+    }
+  ],
+  "usage": {
+    "calls": 66,
+    "prompt": 1157067,
+    "completion": 22370,
+    "reasoning": 15080,
+    "cacheRead": 1070184,
+    "cacheWrite": 0,
+    "unpricedCalls": 66,
+    "estimatedUSD": null,
+    "costUSD": null
+  },
+  "events": 17,
+  "replies": 4,
+  "tasks": [
+    {
+      "id": "work",
+      "state": "ACCEPTED",
+      "author": "20261229-134102-ek0py3",
+      "artifact": "function phase(t){return ((t%1800)+1800)%1800<1500?\"focus\":\"rest\";}",
+      "version": "9a4498db-ec2a-46a4-aae7-924e1ce6a7f0",
+      "reviewer": "20261229-134102-a91ine",
+      "verification": "9a4498db-ec2a-46a4-aae7-924e1ce6a7f0 PASS 7201 integer seconds, 4 cycles including boundaries"
+    }
+  ],
+  "operatorFinish": false,
+  "finalVerifier": "20261229-134102-a91ine",
+  "finalEvidence": "9a4498db-ec2a-46a4-aae7-924e1ce6a7f0 PASS 7201 integer seconds, 4 cycles including boundaries",
+  "timeline": [
+    {
+      "at": 1798522927059,
+      "actor": "operator",
+      "action": "GOPEN"
+    },
+    {
+      "at": 1798522967725,
+      "actor": "20261229-134102-a91ine",
+      "action": "TASK"
+    },
+    {
+      "at": 1798522981872,
+      "actor": "20261229-134102-ek0py3",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798522987893,
+      "actor": "20261229-134102-ek0py3",
+      "action": "START"
+    },
+    {
+      "at": 1798522992711,
+      "actor": "20261229-134102-ek0py3",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798523008389,
+      "actor": "20261229-134102-a91ine",
+      "action": "ACCEPT"
+    },
+    {
+      "at": 1798523048721,
+      "actor": "20261229-134102-ek0py3",
+      "action": "CLAIM"
+    },
+    {
+      "at": 1798523054445,
+      "actor": "20261229-134102-ek0py3",
+      "action": "START"
+    },
+    {
+      "at": 1798523071012,
+      "actor": "20261229-134102-ek0py3",
+      "action": "SUBMIT"
+    },
+    {
+      "at": 1798523087924,
+      "actor": "20261229-134102-a91ine",
+      "action": "ACCEPT"
+    },
+    {
+      "at": 1798523098163,
+      "actor": "20261229-134102-a91ine",
+      "action": "FINISH"
+    }
+  ]
+}

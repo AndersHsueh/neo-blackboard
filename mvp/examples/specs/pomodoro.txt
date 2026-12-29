@@ -1,0 +1,1 @@
+试验编号 POM-472。交付一个 JavaScript 纯函数 phase(t)，t 是从 0 开始的整数秒。循环专注 1500 秒、休息 300 秒，返回字符串 focus 或 rest。仅交付单行 function phase(t){...}，不带 Markdown。

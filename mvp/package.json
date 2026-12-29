@@ -1,0 +1,15 @@
+{
+  "name": "neo-blackboard-mvp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "bun cli.ts demo",
+    "test": "./test-case/full-test",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.3",
+    "prettier": "3.10.3",
+    "typescript": "7.0.2"
+  }
+}

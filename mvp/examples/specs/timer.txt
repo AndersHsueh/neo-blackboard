@@ -1,0 +1,2 @@
+交付可直接 python3 timer.py 运行的命令行番茄钟，仅 Python 3.9 标准库，无文件写入、无网络。可选命令行参数为专注秒数和休息秒数，默认 1500 300，验收以 2 1 运行。读取 stdin 每行一命令，stdout 立即刷新。开始时空闲，start 开始专注，pause 冻结剩余并输出 paused，resume 继续，自动转入 rest，再自动回到 focus，输出每次切换的状态，status 查询当前状态和剩余时间。history 输出本次进程已完成专注次数 completed=N，quit 正常退出。暂停时不计时。启动时不要打印含 rest 的帮助。可使用 time.monotonic 和 select.select。验收会实测暂停超过一轮、恢复、休息、下一轮和历史。
+验收交付物为完整多行 Python 源码，不带代码围栏，保留真实换行。唯一产物任务 ID app。可在 team 共同设计接口、分工编码、审查和测试，最终由一人整合提交，其他人独立验收。禁止发布私有 token，勿用无关工具。
