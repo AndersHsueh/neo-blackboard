@@ -132,6 +132,21 @@ const migrations: string[] = [
     currency TEXT NOT NULL, evidence TEXT NOT NULL, recorded_by TEXT NOT NULL, recorded_role TEXT NOT NULL,
     recorded_generation INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(project, org, action)
   );
+  CREATE TABLE IF NOT EXISTS member_bindings(
+    project TEXT NOT NULL, org TEXT NOT NULL, agent TEXT NOT NULL,
+    session TEXT, display_name TEXT NOT NULL, scope TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org, agent)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS member_active_session
+    ON member_bindings(project, org, session) WHERE session IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS member_handovers(
+    id INTEGER PRIMARY KEY, project TEXT NOT NULL, org TEXT NOT NULL, role TEXT NOT NULL,
+    from_agent TEXT NOT NULL, to_agent TEXT NOT NULL, to_generation INTEGER NOT NULL,
+    title TEXT NOT NULL, summary TEXT NOT NULL, artifact TEXT,
+    authorized_by TEXT NOT NULL, at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS member_handover_target
+    ON member_handovers(project, org, to_agent, to_generation);
 `,
 ];
 

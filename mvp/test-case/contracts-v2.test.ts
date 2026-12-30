@@ -1906,3 +1906,43 @@ test("standalone contract rollback validates snapshots and replaces files atomic
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Goals cached write replays reject stale lease/submission generation even after reappointment", async () => {
+  const f = await reviewFixture();
+  try {
+    f.cmd("alice", "GOPEN rep1 replay generation check");
+    f.cmd("alice", "TASK rep1 t-lease active lease task");
+    f.cmd("alice", "TASK rep1 t-sub submitted task");
+
+    const claim1 = f.cmd("bob", "CLAIM rep1 t-lease", "req-claim-1");
+    const tok1 = f.token(claim1);
+    const start1 = f.cmd("bob", "START rep1 t-lease " + tok1, "req-start-1");
+    const renew1 = f.cmd("bob", "RENEW rep1 t-lease " + tok1, "req-renew-1");
+
+    // While still on generation 1, cached replays return idempotently
+    expect(f.cmd("bob", "CLAIM rep1 t-lease", "req-claim-1")).toBe(claim1);
+    expect(f.cmd("bob", "START rep1 t-lease " + tok1, "req-start-1")).toBe(start1);
+    expect(f.cmd("bob", "RENEW rep1 t-lease " + tok1, "req-renew-1")).toBe(renew1);
+
+    const claimSub = f.cmd("bob", "CLAIM rep1 t-sub", "req-claim-sub");
+    const tokSub = f.token(claimSub);
+    f.cmd("bob", "START rep1 t-sub " + tokSub, "req-start-sub");
+    const sub1 = f.cmd("bob", "SUBMIT rep1 t-sub " + tokSub + " artifact-gen1", "req-sub-1");
+    expect(f.cmd("bob", "SUBMIT rep1 t-sub " + tokSub + " artifact-gen1", "req-sub-1")).toBe(sub1);
+
+    // Revoke bob (gen 1) and reappoint bob as gen 2: bob has submit capability again,
+    // but cached replays of gen-1 lease/submission commands must fail with STALE_GENERATION.
+    f.revoke("maker", 1);
+    const maker2 = f.c.appoint({ ...f.base, by: "founder", role: "maker", agent: "bob" });
+    expect(maker2.generation).toBe(2);
+
+    expect(() => f.cmd("bob", "CLAIM rep1 t-lease", "req-claim-1")).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "START rep1 t-lease " + tok1, "req-start-1")).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "RENEW rep1 t-lease " + tok1, "req-renew-1")).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "SUBMIT rep1 t-sub " + tokSub + " artifact-gen1", "req-sub-1")).toThrow(
+      "STALE_GENERATION",
+    );
+  } finally {
+    f.close();
+  }
+});

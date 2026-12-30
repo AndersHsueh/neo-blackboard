@@ -280,6 +280,146 @@ export class Board {
     this.wake();
     return ok;
   }
+  /** Host-only membership update: replace a grant and close subscriptions outside its read scope. */
+  setGrant(grant: Grant) {
+    const g = normalizeGrant(grant),
+      config = JSON.stringify(g),
+      s = this.s;
+    let changed = false;
+    s.write(() => {
+      const old = s.one<{ config: string }>(
+        "SELECT config FROM agents WHERE project=? AND agent=?",
+        this.project,
+        g.agent,
+      );
+      if (old) {
+        if (old.config !== config) {
+          s.run(
+            "UPDATE agents SET config=? WHERE project=? AND agent=?",
+            config,
+            this.project,
+            g.agent,
+          );
+          s.record("grant", g.agent, null);
+          changed = true;
+        }
+      } else {
+        s.run(
+          "INSERT INTO agents(project,agent,mode,config) VALUES (?,?,'active',?)",
+          this.project,
+          g.agent,
+          config,
+        );
+        s.record("register", g.agent, null);
+        changed = true;
+      }
+      const active = s.all<{ id: number; spec: string }>(
+        "SELECT id,spec FROM rules WHERE project=? AND agent=? AND through_seq IS NULL",
+        this.project,
+        g.agent,
+      );
+      for (const rule of active) {
+        const spec = JSON.parse(rule.spec) as Subscription;
+        if (spec.all.every((f) => g.read.includes(f.topic))) continue;
+        s.run("UPDATE rules SET through_seq=? WHERE id=?", router.cursor(s), rule.id);
+        s.record("unsubscribe", g.agent, spec.name, "grant");
+        changed = true;
+      }
+    });
+    if (changed) this.wake();
+  }
+  /** Host-only: return unfinished jobs to the ready queue and invalidate running tokens. */
+  releaseJobs(agent: string, reason = "off post"): number {
+    const who = name(agent);
+    const s = this.s;
+    const n = s.write(() => {
+      const rows = s.all<{ id: string; state: string }>(
+        "SELECT id,state FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running')",
+        this.project,
+        who,
+      );
+      const now = Date.now(),
+        detail = reason.slice(0, 200);
+      for (const row of rows) {
+        if (row.state === "running") {
+          s.run(
+            "UPDATE jobs SET state='ready',token=NULL,expires=NULL,due=?,reason=? WHERE id=? AND state='running'",
+            now,
+            detail,
+            row.id,
+          );
+          s.record("requeue", who, row.id, detail);
+        } else {
+          s.run("UPDATE jobs SET due=?,reason=? WHERE id=? AND state='ready'", now, detail, row.id);
+        }
+      }
+      return rows.length;
+    });
+    if (n) this.wake();
+    return n;
+  }
+  /** Host-only: hand queued work from a former appointee to a successor within the successor's read scope. */
+  handoverJobs(from: string, to: string, reason = "post handover"): number {
+    const source = name(from),
+      target = name(to);
+    if (source === target) return 0;
+    const s = this.s;
+    const n = s.write(() => {
+      const next = principal(s, target);
+      if (next.mode !== "active") return 0;
+      const rows = s.all<{ id: string; dedup: string; inputs: string }>(
+        "SELECT id,dedup,inputs FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running') ORDER BY rowid",
+        this.project,
+        source,
+      );
+      const now = Date.now(),
+        detail = reason.slice(0, 200);
+      let moved = 0;
+      for (const row of rows) {
+        const ids = JSON.parse(row.inputs) as string[];
+        const inputs = ids.flatMap((id) => {
+          const event = s.one<{ fact: string }>(
+            "SELECT fact FROM events WHERE project=? AND id=?",
+            this.project,
+            id,
+          );
+          return event ? [JSON.parse(event.fact) as Fact] : [];
+        });
+        if (inputs.length !== ids.length || inputs.some((f) => !next.grant.read.includes(f.topic)))
+          continue;
+        const duplicate = s.one<{ id: string }>(
+          "SELECT id FROM jobs WHERE project=? AND agent=? AND dedup=?",
+          this.project,
+          target,
+          row.dedup,
+        );
+        if (duplicate) {
+          s.run(
+            "UPDATE jobs SET state='cancelled',token=NULL,expires=NULL,reason=? WHERE id=?",
+            detail + " duplicate",
+            row.id,
+          );
+          continue;
+        }
+        s.run(
+          "UPDATE jobs SET agent=?,state='ready',token=NULL,expires=NULL,due=?,reason=? WHERE id=?",
+          target,
+          now,
+          detail,
+          row.id,
+        );
+        s.record("handover", target, row.id, source);
+        moved++;
+      }
+      return moved;
+    });
+    if (n) this.wake();
+    return n;
+  }
+  /** Internal Store handle for co-located host modules (e.g. Membership). */
+  storeHandle(): Store {
+    return this.s;
+  }
   control(agent: string, mode: Mode) {
     if (!["active", "offline", "paused", "awaiting_approval", "stopped"].includes(mode))
       throw Error("invalid mode");

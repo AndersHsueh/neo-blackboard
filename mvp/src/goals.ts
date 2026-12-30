@@ -410,7 +410,7 @@ export class Goals {
       if (row && row.command !== text) throw Error("idempotency conflict");
       return row?.result;
     };
-    this.authorizeContractWrite(actor, cmd, false);
+    this.authorizeContractWrite(actor, cmd, true);
     const previous = cached();
     if (previous !== undefined) return previous;
 
@@ -442,7 +442,7 @@ export class Goals {
     return this.db
       .transaction(() => {
         const replay = cached();
-        this.authorizeContractWrite(actor, cmd, replay === undefined);
+        this.authorizeContractWrite(actor, cmd, true);
         if (replay !== undefined) return replay;
         const now = this.clock();
         let g = this.read(cmd.goal);
@@ -549,26 +549,30 @@ export class Goals {
     }
     if (["CLAIM", "START", "RENEW", "RELEASE", "SUBMIT"].includes(op)) {
       need("submit");
-      if (checkLease && op !== "CLAIM") {
-        const lease = this.read(cmd.goal)?.tasks.find((t) => t.id === cmd.task)?.lease;
+      if (checkLease) {
+        const taskRow = this.read(cmd.goal)?.tasks.find((t) => t.id === cmd.task);
+        const lease = taskRow?.lease;
         if (lease && lease.owner === actor) this.requireLeaseAppointment(lease);
+        // On cached replays of SUBMIT (after lease was cleared), still verify the submission's generation.
+        if (op === "SUBMIT" && !lease && taskRow?.submission?.author === actor) {
+          this.requireAppointmentGeneration(actor, taskRow.submission.role, taskRow.submission.generation);
+        }
       }
       return;
     }
     throw new ContractError("FORBIDDEN", "unsupported contract command " + op);
   }
-  private requireLeaseAppointment(lease: NonNullable<Task["lease"]>) {
+  private requireAppointmentGeneration(actor: string, role?: string, generation?: number) {
     if (!this.options.contracts) return;
     const { ledger, project, org } = this.options.contracts;
-    if (lease.role !== undefined || lease.generation !== undefined) {
-      const appt = lease.role ? ledger.activeAppointment(project, org, lease.role) : null;
-      if (
-        !appt ||
-        appt.agent !== lease.owner ||
-        appt.generation !== lease.generation
-      )
+    if (role !== undefined || generation !== undefined) {
+      const appt = role ? ledger.activeAppointment(project, org, role) : null;
+      if (!appt || appt.agent !== actor || appt.generation !== generation)
         throw new ContractError("STALE_GENERATION", "task lease appointment is no longer current");
     }
+  }
+  private requireLeaseAppointment(lease: NonNullable<Task["lease"]>) {
+    this.requireAppointmentGeneration(lease.owner, lease.role, lease.generation);
   }
 
   private reviewable(g: Goal, actor: string, cmd: ReturnType<typeof parse>) {
@@ -744,7 +748,7 @@ export class Goals {
     } else if (op === "SUBMIT") {
       if (t.state !== "WORKING") throw Error("START required");
       let contractMeta:
-        | { contractVersion: number; action: string; attemptId: string; role: string; generation: number }
+        | { contractVersion?: number; action?: string; attemptId?: string; role: string; generation: number }
         | undefined;
       if (this.options.contracts) {
         const { ledger, project, org } = this.options.contracts;
@@ -773,6 +777,10 @@ export class Goals {
               throw new ContractError("STALE_GENERATION", "actor " + actor + " appointment has been revoked");
             throw new ContractError("FORBIDDEN", "actor " + actor + " lacks active submit appointment");
           }
+          contractMeta = {
+            role: l.role ?? appt.role,
+            generation: l.generation ?? appt.generation,
+          };
         }
       }
       delete t.lease;

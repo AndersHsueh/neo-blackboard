@@ -1,0 +1,613 @@
+import { name } from "../contracts";
+import { ContractError, type Appointment } from "../contracts-v2";
+import type { Board } from "../board";
+import type { Store } from "../storage";
+
+export interface MemberScope {
+  read: string[];
+  publish: string[];
+}
+
+export interface MemberRecord {
+  project: string;
+  org: string;
+  employee: string;
+  role: string;
+  generation: number;
+  session: string | null;
+  name: string;
+  read: string[];
+  publish: string[];
+  status: "active" | "revoked";
+}
+
+export interface ActivePeer {
+  employee: string;
+  role: string;
+  generation: number;
+  session: string;
+  name: string;
+  read: string[];
+  publish: string[];
+}
+
+export interface JoinInput {
+  employee: string;
+  role: string;
+  session?: string;
+  name?: string;
+  read?: string[];
+  publish?: string[];
+}
+
+export interface ReconnectInput {
+  employee: string;
+  session: string;
+  name?: string;
+}
+
+export interface HandoverItemInput {
+  title: string;
+  summary: string;
+  artifact?: string;
+}
+
+export interface HandoverEntry {
+  id: number;
+  project: string;
+  org: string;
+  role: string;
+  from: string;
+  to: string;
+  generation: number;
+  title: string;
+  summary: string;
+  artifact: string | null;
+  authorizedBy: string;
+  at: number;
+}
+
+export interface TransferInput {
+  from: string;
+  to: string;
+  role: string;
+  session?: string;
+  name?: string;
+  read?: string[];
+  publish?: string[];
+  handover?: HandoverItemInput[];
+  /** Explicitly authorize moving queued jobs in successor's read scope. Defaults to false. */
+  handoverJobs?: boolean;
+}
+
+export interface TransferResult {
+  revoked: Appointment;
+  appointed: MemberRecord;
+  handover: HandoverEntry[];
+  movedJobs: number;
+}
+
+export interface DeactivateInput {
+  employee: string;
+  role?: string;
+  reason?: string;
+}
+
+export interface MembershipOptions {
+  /** Org creator identity used when issuing contract appoint/revoke. Defaults to host. */
+  creator?: string;
+  now?: () => number;
+}
+
+interface BindingRow {
+  project: string;
+  org: string;
+  agent: string;
+  session: string | null;
+  display_name: string;
+  scope: string;
+  updated_at: number;
+}
+
+interface HandoverRow {
+  id: number;
+  project: string;
+  org: string;
+  role: string;
+  from_agent: string;
+  to_agent: string;
+  to_generation: number;
+  title: string;
+  summary: string;
+  artifact: string | null;
+  authorized_by: string;
+  at: number;
+}
+
+function normalizeTopics(list: string[] | undefined, fallback: string[]): string[] {
+  const src = list ?? fallback;
+  return [...new Set(src.map((t) => name(t)))].sort();
+}
+
+function normalizeText(value: string, max: number, label: string): string {
+  if (typeof value !== "string") throw new ContractError("INVALID_CONTRACT", label + " must be a string");
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max || trimmed.includes("\0"))
+    throw new ContractError("INVALID_CONTRACT", "invalid " + label);
+  return trimmed;
+}
+
+function parseScope(raw: string): MemberScope {
+  const parsed = JSON.parse(raw) as Partial<MemberScope>;
+  return {
+    read: Array.isArray(parsed.read) ? parsed.read : ["room"],
+    publish: Array.isArray(parsed.publish) ? parsed.publish : ["room"],
+  };
+}
+
+function toHandoverEntry(r: HandoverRow): HandoverEntry {
+  return {
+    id: r.id,
+    project: r.project,
+    org: r.org,
+    role: r.role,
+    from: r.from_agent,
+    to: r.to_agent,
+    generation: r.to_generation,
+    title: r.title,
+    summary: r.summary,
+    artifact: r.artifact,
+    authorizedBy: r.authorized_by,
+    at: r.at,
+  };
+}
+
+/**
+ * Host-owned cross-session membership manager backed by contracts-v2 appointments.
+ *
+ * Identity, post, generation and revocation live exclusively in contract_appointments
+ * (no duplicate identity table). This layer stores only ephemeral session bindings and
+ * host-authorized handover notes in board schema v5.
+ */
+export class Membership {
+  readonly project: string;
+  readonly org: string;
+  readonly host: string;
+  private readonly creator: string;
+  private readonly store: Store;
+  private readonly clock: () => number;
+
+  constructor(
+    readonly board: Board,
+    org: string,
+    host: string,
+    options: MembershipOptions = {},
+  ) {
+    // Fail fast with SCHEMA_UPGRADE_REQUIRED on v4 boards without implicit migration.
+    void board.contracts;
+    this.project = board.project;
+    this.org = name(org);
+    this.host = name(host);
+    this.creator = name(options.creator ?? host);
+    this.store = board.storeHandle();
+    this.clock = options.now ?? Date.now;
+  }
+
+  private requireHost(actor: string) {
+    if (actor !== this.host)
+      throw new ContractError("FORBIDDEN", "only host " + this.host + " may modify membership");
+  }
+
+  private assertSessionAvailable(session: string, forAgent: string) {
+    name(session);
+    if (session === this.host)
+      throw new ContractError("FORBIDDEN", "session cannot impersonate host");
+    const holder = this.store.one<BindingRow>(
+      "SELECT * FROM member_bindings WHERE project=? AND org=? AND session=?",
+      this.project,
+      this.org,
+      session,
+    );
+    if (holder && holder.agent !== forAgent)
+      throw new ContractError("STATE_CONFLICT", "session " + session + " is already bound to " + holder.agent);
+  }
+
+  private upsertBinding(
+    employee: string,
+    session: string | null,
+    displayName: string,
+    scope: MemberScope,
+  ) {
+    const now = this.clock();
+    this.store.run(
+      `INSERT INTO member_bindings(project,org,agent,session,display_name,scope,updated_at)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(project,org,agent) DO UPDATE SET
+         session=excluded.session,
+         display_name=excluded.display_name,
+         scope=excluded.scope,
+         updated_at=excluded.updated_at`,
+      this.project,
+      this.org,
+      employee,
+      session,
+      displayName,
+      JSON.stringify(scope),
+      now,
+    );
+  }
+
+  private bindingRow(employee: string): BindingRow | null {
+    return this.store.one<BindingRow>(
+      "SELECT * FROM member_bindings WHERE project=? AND org=? AND agent=?",
+      this.project,
+      this.org,
+      employee,
+    );
+  }
+
+  private liveAppointmentsFor(employee: string): Appointment[] {
+    return this.board.contracts
+      .listAppointments(this.project, this.org)
+      .filter((a) => a.agent === employee && a.revokedAt === null);
+  }
+
+  /** Atomically appoint an employee to a role and bind an optional live session. */
+  join(host: string, input: JoinInput): MemberRecord {
+    this.requireHost(host);
+    const employee = name(input.employee);
+    if (employee === this.host || employee === "operator")
+      throw new ContractError("FORBIDDEN", "reserved employee id: " + employee);
+    const role = name(input.role);
+    const session = input.session !== undefined ? name(input.session) : null;
+    const displayName = normalizeText(input.name ?? employee, 120, "name");
+    const scope: MemberScope = {
+      read: normalizeTopics(input.read, ["room"]),
+      publish: normalizeTopics(input.publish, ["room"]),
+    };
+
+    const appt = this.store.write(() => {
+      if (session !== null) this.assertSessionAvailable(session, employee);
+      const appointed = this.board.contracts.appoint({
+        v: 2,
+        project: this.project,
+        org: this.org,
+        by: this.creator,
+        role,
+        agent: employee,
+      });
+      this.upsertBinding(employee, session, displayName, scope);
+      this.store.record("member.join", employee, role, "gen=" + appointed.generation);
+      return appointed;
+    });
+
+    this.board.setGrant({ agent: employee, read: scope.read, publish: scope.publish });
+    this.board.control(employee, "active");
+
+    return {
+      project: this.project,
+      org: this.org,
+      employee,
+      role: appt.role,
+      generation: appt.generation,
+      session,
+      name: displayName,
+      read: scope.read,
+      publish: scope.publish,
+      status: "active",
+    };
+  }
+
+  /** Atomically rebind an active employee to a new process session, preserving subscriptions and generation. */
+  reconnect(host: string, input: ReconnectInput): MemberRecord {
+    this.requireHost(host);
+    const employee = name(input.employee);
+    const session = name(input.session);
+
+    const { appt, scope, displayName } = this.store.write(() => {
+      const live = this.board.contracts.activeAppointmentForAgent(this.project, this.org, employee);
+      if (!live) {
+        if (this.board.contracts.hasRevokedOnly(this.project, this.org, employee))
+          throw new ContractError("STALE_GENERATION", "employee " + employee + " appointment has been revoked");
+        throw new ContractError("FORBIDDEN", "employee " + employee + " has no active appointment");
+      }
+      this.assertSessionAvailable(session, employee);
+      const prev = this.bindingRow(employee);
+      const nextScope = prev ? parseScope(prev.scope) : { read: ["room"], publish: ["room"] };
+      const nextName =
+        input.name !== undefined
+          ? normalizeText(input.name, 120, "name")
+          : (prev?.display_name ?? employee);
+      this.upsertBinding(employee, session, nextName, nextScope);
+      this.store.record("member.reconnect", employee, session, "gen=" + live.generation);
+      return { appt: live, scope: nextScope, displayName: nextName };
+    });
+
+    this.board.setGrant({ agent: employee, read: scope.read, publish: scope.publish });
+    this.board.control(employee, "active");
+    // Return any in-flight delivery held by the old process so the new session receives it.
+    this.board.releaseJobs(employee, "session reconnected");
+
+    return {
+      project: this.project,
+      org: this.org,
+      employee,
+      role: appt.role,
+      generation: appt.generation,
+      session,
+      name: displayName,
+      read: scope.read,
+      publish: scope.publish,
+      status: "active",
+    };
+  }
+
+  /**
+   * Atomically hand over a role from one employee to another:
+   * - revokes predecessor's generation;
+   * - appoints successor at generation + 1 with its own explicit scope;
+   * - persists only host-authorized handover entries for the successor's new generation.
+   */
+  transfer(host: string, input: TransferInput): TransferResult {
+    this.requireHost(host);
+    const from = name(input.from);
+    const to = name(input.to);
+    if (from === to) throw new ContractError("INVALID_CONTRACT", "transfer requires a different successor");
+    if (to === this.host || to === "operator")
+      throw new ContractError("FORBIDDEN", "reserved employee id: " + to);
+    const role = name(input.role);
+    const session = input.session !== undefined ? name(input.session) : null;
+    const displayName = normalizeText(input.name ?? to, 120, "name");
+    const scope: MemberScope = {
+      read: normalizeTopics(input.read, ["room"]),
+      publish: normalizeTopics(input.publish, ["room"]),
+    };
+    const handoverItems = (input.handover ?? []).map((item) => ({
+      title: normalizeText(item.title, 200, "handover title"),
+      summary: normalizeText(item.summary, 4096, "handover summary"),
+      artifact: item.artifact !== undefined ? normalizeText(item.artifact, 2048, "handover artifact") : null,
+    }));
+
+    const { revoked, appointed, fromStillActive } = this.store.write(() => {
+      const current = this.board.contracts.activeAppointment(this.project, this.org, role);
+      if (!current || current.agent !== from)
+        throw new ContractError(
+          "STALE_GENERATION",
+          "employee " + from + " does not hold live appointment for role " + role,
+        );
+      if (session !== null) this.assertSessionAvailable(session, to);
+
+      const rev = this.board.contracts.revoke({
+        v: 2,
+        project: this.project,
+        org: this.org,
+        by: this.creator,
+        role,
+        generation: current.generation,
+      });
+
+      const remaining = this.liveAppointmentsFor(from);
+      if (!remaining.length) {
+        this.store.run(
+          "UPDATE member_bindings SET session=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
+          this.clock(),
+          this.project,
+          this.org,
+          from,
+        );
+      }
+
+      const next = this.board.contracts.appoint({
+        v: 2,
+        project: this.project,
+        org: this.org,
+        by: this.creator,
+        role,
+        agent: to,
+      });
+      this.upsertBinding(to, session, displayName, scope);
+
+      const at = this.clock();
+      for (const h of handoverItems) {
+        this.store.run(
+          `INSERT INTO member_handovers(
+             project,org,role,from_agent,to_agent,to_generation,title,summary,artifact,authorized_by,at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          this.project,
+          this.org,
+          role,
+          from,
+          to,
+          next.generation,
+          h.title,
+          h.summary,
+          h.artifact,
+          host,
+          at,
+        );
+      }
+      this.store.record(
+        "member.transfer",
+        to,
+        role,
+        from + "#" + rev.generation + "->" + to + "#" + next.generation,
+      );
+      return { revoked: rev, appointed: next, fromStillActive: remaining.length > 0 };
+    });
+
+    this.board.setGrant({ agent: to, read: scope.read, publish: scope.publish });
+    this.board.control(to, "active");
+
+    let movedJobs = 0;
+    if (input.handoverJobs === true) {
+      movedJobs = this.board.handoverJobs(from, to, "post handover");
+    }
+    this.board.releaseJobs(from, "post handover");
+    if (!fromStillActive) {
+      this.board.control(from, "offline");
+    }
+
+    return {
+      revoked,
+      appointed: {
+        project: this.project,
+        org: this.org,
+        employee: to,
+        role: appointed.role,
+        generation: appointed.generation,
+        session,
+        name: displayName,
+        read: scope.read,
+        publish: scope.publish,
+        status: "active",
+      },
+      handover: this.handoverFor(to),
+      movedJobs,
+    };
+  }
+
+  /** Atomically revoke an employee's role(s), unbind session when off-post, and return queued work. */
+  deactivate(host: string, input: DeactivateInput): Appointment[] {
+    this.requireHost(host);
+    const employee = name(input.employee);
+    const roleFilter = input.role !== undefined ? name(input.role) : undefined;
+    const reason = input.reason ? normalizeText(input.reason, 200, "reason") : "deactivated";
+
+    const { revoked, stillActive } = this.store.write(() => {
+      const targets = this.liveAppointmentsFor(employee).filter(
+        (a) => roleFilter === undefined || a.role === roleFilter,
+      );
+      if (!targets.length) {
+        if (this.board.contracts.hasRevokedOnly(this.project, this.org, employee))
+          throw new ContractError("STALE_GENERATION", "employee " + employee + " is already revoked");
+        throw new ContractError("UNKNOWN_AGENT", "employee " + employee + " has no active appointment");
+      }
+      const list: Appointment[] = [];
+      for (const appt of targets) {
+        list.push(
+          this.board.contracts.revoke({
+            v: 2,
+            project: this.project,
+            org: this.org,
+            by: this.creator,
+            role: appt.role,
+            generation: appt.generation,
+          }),
+        );
+      }
+      const remaining = this.liveAppointmentsFor(employee);
+      if (!remaining.length) {
+        this.store.run(
+          "UPDATE member_bindings SET session=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
+          this.clock(),
+          this.project,
+          this.org,
+          employee,
+        );
+      }
+      this.store.record("member.deactivate", employee, roleFilter ?? "*", reason);
+      return { revoked: list, stillActive: remaining.length > 0 };
+    });
+
+    this.board.releaseJobs(employee, reason);
+    if (!stillActive) {
+      this.board.control(employee, "offline");
+    }
+    return revoked;
+  }
+
+  /**
+   * Authenticate a session strictly by (project, org, session) binding AND live contract appointment.
+   * Never matches by display name (blocks same-name impersonation) and never crosses projects.
+   */
+  authenticate(session: string): ActivePeer {
+    this.board.contracts.requireSchema();
+    const s = name(session);
+    const binding = this.store.one<BindingRow>(
+      "SELECT * FROM member_bindings WHERE project=? AND org=? AND session=?",
+      this.project,
+      this.org,
+      s,
+    );
+    if (!binding)
+      throw new ContractError("FORBIDDEN", "session " + s + " is not bound in project " + this.project);
+    const live = this.board.contracts.activeAppointmentForAgent(this.project, this.org, binding.agent);
+    if (!live)
+      throw new ContractError(
+        "STALE_GENERATION",
+        "employee " + binding.agent + " appointment has been revoked",
+      );
+    const scope = parseScope(binding.scope);
+    return {
+      employee: binding.agent,
+      role: live.role,
+      generation: live.generation,
+      session: s,
+      name: binding.display_name,
+      read: scope.read,
+      publish: scope.publish,
+    };
+  }
+
+  assertRead(peer: ActivePeer, topics: string[]) {
+    for (const t of topics) {
+      if (!peer.read.includes(t))
+        throw new ContractError("FORBIDDEN", "employee " + peer.employee + " cannot read topic " + t);
+    }
+  }
+
+  assertPublish(peer: ActivePeer, topic: string) {
+    if (!peer.publish.includes(topic))
+      throw new ContractError("FORBIDDEN", "employee " + peer.employee + " cannot publish topic " + topic);
+  }
+
+  /** Return only host-authorized handover entries matching the employee's current live generation(s). */
+  handoverFor(employee: string): HandoverEntry[] {
+    this.board.contracts.requireSchema();
+    const who = name(employee);
+    const live = this.liveAppointmentsFor(who);
+    if (!live.length) return [];
+    const allowed = new Set(live.map((a) => a.role + "#" + a.generation));
+    return this.store
+      .all<HandoverRow>(
+        "SELECT * FROM member_handovers WHERE project=? AND org=? AND to_agent=? ORDER BY id ASC",
+        this.project,
+        this.org,
+        who,
+      )
+      .filter((r) => allowed.has(r.role + "#" + r.to_generation))
+      .map(toHandoverEntry);
+  }
+
+  /** All currently active session-bound peers in this project and org. */
+  activePeers(): ActivePeer[] {
+    this.board.contracts.requireSchema();
+    const bindings = this.store.all<BindingRow>(
+      "SELECT * FROM member_bindings WHERE project=? AND org=? AND session IS NOT NULL ORDER BY agent",
+      this.project,
+      this.org,
+    );
+    const out: ActivePeer[] = [];
+    for (const b of bindings) {
+      if (!b.session) continue;
+      const live = this.board.contracts.activeAppointmentForAgent(this.project, this.org, b.agent);
+      if (!live) continue;
+      const scope = parseScope(b.scope);
+      out.push({
+        employee: b.agent,
+        role: live.role,
+        generation: live.generation,
+        session: b.session,
+        name: b.display_name,
+        read: scope.read,
+        publish: scope.publish,
+      });
+    }
+    return out;
+  }
+
+  /** Full appointment history from contracts-v2 for this org. */
+  appointments(): Appointment[] {
+    return this.board.contracts.listAppointments(this.project, this.org);
+  }
+}

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { isGoalCommand, goalProtocol, type Goals } from "../goals";
 import { Board } from "../board";
 import { ContractError } from "../contracts-v2";
+import type { ActivePeer, Membership } from "./membership";
 import type { Job } from "../types";
 
 export async function neoMailbox() {
@@ -45,6 +46,8 @@ export interface RoomOptions {
   exhausted?: () => boolean;
   /** Optional contracts-v2 org name; enforces revocation and records delivery ACK. */
   contractOrg?: string;
+  /** Host-owned cross-session membership backed by contracts-v2 appointments. */
+  membership?: Membership;
 }
 export class Room {
   private box;
@@ -52,7 +55,12 @@ export class Room {
   private lastCheck = 0;
   private heartbeat = 0;
   private nextScan = 0;
+  // session -> Board agent (session in legacy mode, stable employee ID with membership)
   private members = new Map<string, string>();
+  private names = new Map<string, string>();
+  private employees = new Map<string, string>();
+  private membership?: Membership;
+  private deliveredHandovers = new Set<string>();
   constructor(
     private m: Modules,
     private root: string,
@@ -64,16 +72,28 @@ export class Room {
     private limit = 60,
     private options: RoomOptions = {},
   ) {
-    if (options.contractOrg !== undefined || options.goals?.usesContracts) void board.contracts;
-    if (new Set(peers.map((p) => this.actor(p.session))).size !== peers.length)
+    this.membership = options.membership;
+    if (
+      this.membership !== undefined ||
+      options.contractOrg !== undefined ||
+      options.goals?.usesContracts
+    )
+      void board.contracts;
+    if (this.membership) {
+      if (this.membership.host !== id) throw Error("membership host mismatch");
+      if (this.membership.project !== board.project) throw Error("membership project mismatch");
+    } else if (new Set(peers.map((p) => this.actor(p.session))).size !== peers.length)
       throw Error("duplicate actor");
     if (options.goals) board.register({ agent: id, read: ["room"], publish: ["room"] });
     this.box = new m.Mailbox({ sessionId: id, root });
-    for (const p of peers) {
-      if (p.session === id || this.actor(p.session) === "operator" || p.mode === "auto-all")
-        throw Error("请选择 ask、plan 或 auto-edit 下的 Neo 会话");
-      this.members.set(p.session, p.name ?? p.session);
-      board.register({ agent: p.session, read: ["room"], publish: ["room"] });
+    if (!this.membership) {
+      for (const p of peers) {
+        if (p.session === id || this.actor(p.session) === "operator" || p.mode === "auto-all")
+          throw Error("请选择 ask、plan 或 auto-edit 下的 Neo 会话");
+        this.members.set(p.session, p.session);
+        this.names.set(p.session, p.name ?? p.session);
+        board.register({ agent: p.session, read: ["room"], publish: ["room"] });
+      }
     }
     m.identity.createIdentity({
       root,
@@ -83,9 +103,87 @@ export class Room {
       cwd: process.cwd(),
       applyUniqueSuffix: false,
     });
+    if (this.membership) this.syncMembership();
   }
   private actor(s: string) {
-    return this.options.identities?.get(s) ?? s;
+    return this.employees.get(s) ?? this.options.identities?.get(s) ?? s;
+  }
+  /** Stable Board agent identity: employee ID when membership is enabled, else session ID. */
+  private boardAgent(s: string) {
+    return this.members.get(s) ?? s;
+  }
+  private effectiveContractOrg(): string | undefined {
+    return this.options.contractOrg ?? this.membership?.org;
+  }
+  private requireActive(s: string): ActivePeer {
+    const peer = this.membership!.authenticate(s);
+    const expected = this.employees.get(s);
+    if (expected && expected !== peer.employee) throw new ContractError("FORBIDDEN", "session mismatch");
+    return peer;
+  }
+  private dropMember(s: string) {
+    const agent = this.members.get(s);
+    this.members.delete(s);
+    this.employees.delete(s);
+    this.inflight.delete(s);
+    if (agent && ![...this.members.values()].includes(agent)) this.names.delete(agent);
+  }
+  /** Synchronize live session bindings from Membership without restarting the Room. */
+  private syncMembership() {
+    const ms = this.membership!;
+    const active = ms.activePeers();
+    const activeSessions = new Set(active.map((p) => p.session));
+    const activeEmployees = new Set<string>();
+    for (const p of active) {
+      if (p.session === this.id || p.employee === "operator") continue;
+      activeEmployees.add(p.employee);
+      const known = this.employees.get(p.session);
+      if (known && known !== p.employee) this.dropMember(p.session);
+      const fresh = !this.members.has(p.session);
+      this.members.set(p.session, p.employee);
+      this.employees.set(p.session, p.employee);
+      this.names.set(p.employee, p.name);
+      this.board.setGrant({ agent: p.employee, read: p.read, publish: p.publish });
+      if (fresh) {
+        this.board.control(p.employee, "active");
+        this.log("成员上线", p.employee, p.role + "#" + p.generation, p.session);
+      }
+      const handoverKey = p.employee + ":" + p.role + "#" + p.generation;
+      if (!this.deliveredHandovers.has(handoverKey)) {
+        this.deliveredHandovers.add(handoverKey);
+        const handover = ms.handoverFor(p.employee);
+        if (handover.length) {
+          const body = handover
+            .map(
+              (h) =>
+                "[" +
+                h.role +
+                "] " +
+                h.title +
+                "：" +
+                h.summary +
+                (h.artifact ? " (" + h.artifact + ")" : ""),
+            )
+            .join("\n");
+          this.notify(
+            p.session,
+            "岗位 " + p.role + " 授权交接内容（仅限本岗位授权范围）\n" + body,
+          );
+        }
+      }
+    }
+    for (const s of [...this.members.keys()]) {
+      if (activeSessions.has(s)) continue;
+      const agent = this.members.get(s)!;
+      this.dropMember(s);
+      if (activeEmployees.has(agent)) {
+        this.board.releaseJobs(agent, "session switched");
+        this.log("成员会话切换", agent, s);
+      } else {
+        this.board.releaseJobs(agent, "off post");
+        this.log("成员下线", agent, s);
+      }
+    }
   }
   private notify(s: string, text: string) {
     try {
@@ -98,7 +196,7 @@ export class Room {
     if (
       !this.options.exhausted?.() &&
       this.board.reserveCommand(
-        s,
+        this.boardAgent(s),
         env.id,
         Bun.hash(env.body).toString(16),
         this.limit,
@@ -114,7 +212,7 @@ export class Room {
     return false;
   }
   private label(s: string) {
-    return this.members.get(s) ?? s;
+    return this.names.get(s) ?? this.names.get(this.members.get(s) ?? "") ?? s;
   }
   private tell(s: string, text: string) {
     return this.box.send(s, text, { expect_reply: false }).id as string;
@@ -125,14 +223,27 @@ export class Room {
       this.log("DENY", s);
       return;
     }
+    let activePeer: ActivePeer | undefined;
+    if (this.membership) {
+      try {
+        activePeer = this.requireActive(s);
+      } catch (err) {
+        this.dropMember(s);
+        throw err;
+      }
+    }
     const text = env.body.trim();
-    const { goals, goal, quiet, discussionLimit, contractOrg } = this.options;
+    const { goals, goal, quiet, discussionLimit } = this.options;
+    const contractOrg = this.effectiveContractOrg();
     if (
       contractOrg &&
       !/^(LIST|READ|STATUS|HISTORY)(?:\s|$)/i.test(text) &&
       this.board.contracts.hasRevokedOnly(this.board.project, contractOrg, this.actor(s))
     ) {
-      throw new ContractError("STALE_GENERATION", "actor " + this.actor(s) + " appointment has been revoked");
+      throw new ContractError(
+        "STALE_GENERATION",
+        "actor " + this.actor(s) + " appointment has been revoked",
+      );
     }
     // Reject excess discussion before reserving a command so handoff, review
     // and terminal operations can still use the remaining budget.
@@ -140,7 +251,7 @@ export class Room {
       /^(PUB|REPLY)(?:\s|$)/i.test(text) &&
       (quiet ||
         (discussionLimit !== undefined &&
-          this.board.discussionFull(this.id, goal, discussionLimit, s, env.id)))
+          this.board.discussionFull(this.id, goal, discussionLimit, this.boardAgent(s), env.id)))
     ) {
       this.log("暂停讨论", this.label(s));
       if (this.board.noticeOnce("quiet:" + goal + ":" + s + ":" + discussionLimit))
@@ -189,6 +300,11 @@ ${protocol}
     if ((op === "PUB" || op === "REPLY") && goal && !goals?.active(goal))
       throw Error("goal inactive");
     const name = this.label(s);
+    const agent = this.boardAgent(s);
+    if (activePeer) {
+      if (op === "PUB" || op === "REPLY") this.membership!.assertPublish(activePeer, "room");
+      else this.membership!.assertRead(activePeer, ["room"]);
+    }
     if (
       contractOrg &&
       ["PUB", "REPLY", "SUB", "UNSUB"].includes(op) &&
@@ -202,34 +318,34 @@ ${protocol}
       );
     }
     if (op === "REPLY") {
-      const parent = this.board.facts(s).find((f) => f.id === topic);
+      const parent = this.board.facts(agent).find((f) => f.id === topic);
       if (!parent || parent.author === this.id || parent.goal !== goal)
         throw Error("invalid parent");
-      this.board.reply(s, parent.id, { topic: "room", type: parent.type, summary: body! }, env.id);
+      this.board.reply(agent, parent.id, { topic: "room", type: parent.type, summary: body! }, env.id);
     } else if (op === "PUB") {
       if (topic.startsWith("goal.") || topic === "knowledge.updated" || topic === "supervisor")
         throw Error("reserved topic");
       this.board.publish(
-        s,
+        agent,
         { topic: "room", type: topic, summary: body! },
         env.id,
         undefined,
         goal,
       );
     } else if (op === "SUB") {
-      this.board.subscribe({ agent: s, name: topic, all: [{ topic: "room", type: topic }] });
+      this.board.subscribe({ agent, name: topic, all: [{ topic: "room", type: topic }] });
     } else if (op === "UNSUB") {
-      this.board.unsubscribe(s, topic);
+      this.board.unsubscribe(agent, topic);
     } else {
       const result =
         op === "LIST"
           ? this.board
               .status()
-              .subscriptions.filter((r) => this.members.has(r.agent))
+              .subscriptions.filter((r) => this.names.has(r.agent))
               .map((r) => this.label(r.agent) + "=" + r.name)
               .join("，")
           : this.board
-              .facts(s)
+              .facts(agent)
               .filter((f) => f.type === topic)
               .slice(-3)
               .map((f) => f.id + " " + this.label(f.author) + " " + f.summary)
@@ -249,6 +365,7 @@ ${protocol}
     this.log(name, op, topic ?? "", body ?? "");
   }
   tick() {
+    if (this.membership) this.syncMembership();
     const { identity, state, types } = this.m;
     const now = Date.now();
     if (now >= this.heartbeat) {
@@ -274,9 +391,22 @@ ${protocol}
     for (const [s, item] of this.inflight) {
       const { job, mid } = item;
       if (state.findReceipt(this.root, s, mid)) {
+        if (this.membership) {
+          try {
+            const active = this.requireActive(s);
+            if (job.inputs.some((f) => !active.read.includes(f.topic)))
+              throw new ContractError("FORBIDDEN", "read denied");
+          } catch {
+            this.log("DENY", s);
+            this.inflight.delete(s);
+            this.board.fail(job, "membership revoked");
+            this.dropMember(s);
+            continue;
+          }
+        }
         if (this.board.complete(job)) {
           this.log("收件", this.label(s), job.inputs[0].type, mid);
-          const contractOrg = this.options.contractOrg;
+          const contractOrg = this.effectiveContractOrg();
           if (contractOrg) {
             const fact = job.inputs[0];
             const leased = this.board.contracts.findLeasedAttempt(
@@ -344,10 +474,22 @@ ${protocol}
     }
     for (const s of this.members.keys()) {
       if (this.inflight.has(s) || identity.sessionLiveness(this.root, s) !== "running") continue;
-      const job = this.board.claim(s, this.id, this.options.quiet);
+      if (this.membership) {
+        try {
+          this.requireActive(s);
+        } catch {
+          this.dropMember(s);
+          continue;
+        }
+      }
+      // 重要：领取任务（board.claim）与自回声判断必须使用稳定员工身份 agent，而非临时会话 s。
+      // 启用 membership 后，订阅与事件 author 均以稳定员工身份入库，换进程重连后会话 s 会变化；
+      // 后续 #10 在此处修改自回声判断（如 facts.every）时，同样必须基于 agent 而非 s。
+      const agent = this.boardAgent(s);
+      const job = this.board.claim(agent, this.id, this.options.quiet);
       if (!job) continue;
       const fact = job.inputs[0];
-      if (fact.author === s) {
+      if (fact.author === agent) {
         this.board.complete(job);
         continue;
       }

@@ -231,6 +231,13 @@ flowchart LR
 
 两条路径的完整演练见 [contracts-v2.test.ts](../mvp/test-case/contracts-v2.test.ts)。在线验证（真实模型/远端服务）不纳入离线套件；如需进行须单独记录版本、输入、结果与人工介入，不公开凭证与原始私有会话。
 
+## 跨会话员工身份、在线增员与撤权（Membership）
+
+[membership.ts](../mvp/src/neo/membership.ts) 直接复用 contracts-v2 的 `contract_appointments` 作为员工身份、岗位、任命代次与撤权的唯一事实来源（不另建身份表），仅在白板 schema v5 的显式迁移中附加临时会话绑定表 `member_bindings` 与宿主授权交接表 `member_handovers`（未显式迁移的 v4 库保持原状，启用时抛 `SCHEMA_UPGRADE_REQUIRED`）。
+
+- **原子宿主操作**：`join`（在线增员，不重启房间）、`reconnect`（合法换进程，保留原代次与员工订阅）、`transfer`（换人接岗，撤销前任代次、签发继任者 `generation + 1`、仅写入宿主授权的交接条目）、`deactivate`（撤权停用，解绑会话并调用 `board.releaseJobs` 退回未完成任务）。所有变更操作仅限宿主发起。
+- **鉴权与隔离**：`Room` 启用 `membership` 时按 `(project, org, session)` 实时校验绑定与 `contract_appointments` 中的活跃任命，绝不按显示名匹配（防同名冒用），严格按项目隔离（防跨项目读取）；领取任务（`board.claim`）与自回声判断统一使用稳定员工身份 `agent` 而非临时会话 `s`。
+
 ## 升级与排障
 
 - 增加角色只需注册授权、声明订阅并绑定 Handler。增加模型后端只实现 Handler。业务事件和调度器相互独立。新增触发语义须先写出任务去重键、输入顺序、重放范围和失败行为。
