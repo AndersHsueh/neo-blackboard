@@ -12,15 +12,27 @@
 // otherwise a plain child labelled 未沙箱.
 // Evidence written under evidence/ is redacted; raw runtime state stays in the
 // isolated run directory.
+import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Goals } from "../src/goals";
+import { redactSecrets } from "../test-case/helpers/baseline";
 import { selectMiniMaxProvider, type MiniMaxSelection } from "./baseline/config";
 import { redact, sleep, NeoTerminal, type TerminalEvent } from "./baseline/pty";
 import { startBudgetProxy, type ProxyRecord } from "./baseline/proxy";
 import { bwrapArgv, chooseSandbox, SANDBOX_EXEC, type SandboxChoice } from "./sandbox";
+import { hostCheck } from "../src/host";
+import {
+  BASELINE_SOURCES,
+  evaluateOnlineProject,
+  publicSummary,
+  readJournalLines,
+  sourceFingerprint,
+  type BaselineParams,
+  type OnlineProjectEvaluation,
+} from "../test-case/helpers/baseline";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const MVP = join(ROOT, "mvp");
@@ -298,6 +310,37 @@ function prepareRound(round: RoundDef, runRoot: string): {
   return { dir, projectsFile, projects: map };
 }
 
+// Fixed baseline parameters for a project, taken from the serve arguments the
+// runner itself passes (terminal.ts defaults otherwise). These are the values
+// the final evaluation compares the persisted policy and bridge starts against.
+function fixedParams(def: ProjectDef): BaselineParams {
+  const arg = (name: string) => {
+    const i = def.serveArgs.indexOf(name);
+    return i >= 0 ? def.serveArgs[i + 1] : undefined;
+  };
+  const limit = Number(arg("--limit") ?? 60);
+  return {
+    limit,
+    perAgent: Number(arg("--per-agent") ?? limit),
+    discussionLimit: Number(arg("--discussion-limit") ?? 6),
+    goalMaxCommands: 200,
+    goalMaxDurationMs: Number(arg("--duration") ?? 3600) * 1000,
+    leaseMs: 600_000,
+    queuePeakCap: Math.max(48, limit),
+  };
+}
+
+function gitVersion() {
+  const run = (args: string[]) =>
+    Bun.spawnSync(["git", ...args], { cwd: ROOT, stdout: "pipe", stderr: "ignore" });
+  const head = run(["rev-parse", "HEAD"]);
+  const status = run(["status", "--porcelain", "--untracked-files=no"]);
+  return {
+    sha: head.exitCode === 0 ? head.stdout.toString().trim() : null,
+    dirty: status.exitCode === 0 ? status.stdout.toString().trim().length > 0 : null,
+  };
+}
+
 function sandboxProfile(proxyPort: number, writableRoot: string): string {
   const esc = (p: string) => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   return [
@@ -502,6 +545,19 @@ async function runRound(
   mkdirSync(roundEvidence, { recursive: true, mode: 0o700 });
   const eventsPath = join(roundEvidence, "events.jsonl");
   const requestsPath = join(roundEvidence, "requests.jsonl");
+  const roundStartedMs = Date.now();
+  const codeFingerprint = sourceFingerprint(MVP, BASELINE_SOURCES);
+  const gitAtStart = gitVersion();
+  appendJsonl(eventsPath, {
+    at: roundStartedMs,
+    kind: "start",
+    round: round.id,
+    codeFingerprint,
+    git: gitAtStart,
+  });
+  const queuePeaks = new Map<string, number>();
+  const hostExitBeforeStop = new Set<string>();
+  let stoppingHosts = false;
   const prepared = prepareRound(round, runRoot);
   const participants = round.projects.flatMap((p) => Array.from(p.members));
   const records: ProxyRecord[] = [];
@@ -592,6 +648,29 @@ async function runRound(
     for (const p of prepared.projects.values()) {
       const host = startHost(p, prepared.projectsFile);
       hostByProject.set(p.def.id, host);
+      const fixed = fixedParams(p.def);
+      appendJsonl(eventsPath, {
+        at: Date.now(),
+        kind: "bridge.start",
+        project: p.def.id,
+        initial: true,
+        params: { limit: fixed.limit, perAgent: fixed.perAgent, discussionLimit: fixed.discussionLimit },
+      });
+      void host.exited.then(() => {
+        // A bridge that exits before the runner stops it was restarted or lost:
+        // record it as a rescue restart instead of silently continuing.
+        if (!stoppingHosts) {
+          hostExitBeforeStop.add(p.def.id);
+          appendJsonl(eventsPath, {
+            at: Date.now(),
+            kind: "bridge.start",
+            project: p.def.id,
+            initial: false,
+            exitCode: host.exitCode,
+            detail: "bridge exited before the runner stopped it",
+          });
+        }
+      });
     }
     const hostDeadline = Date.now() + cli.startupTimeoutSec * 1000;
     for (;;) {
@@ -620,6 +699,7 @@ async function runRound(
     let ok = false;
     let graceUntil: number | null = null;
     for (;;) {
+      for (const p of prepared.projects.values()) sampleQueuePeak(p, queuePeaks);
       for (const [name, t] of terminals) {
         if (t.exitCode !== null) throw Error(`Neo 成员提前退出：${name}（code ${t.exitCode}）`);
       }
@@ -671,6 +751,7 @@ async function runRound(
   } finally {
     await Promise.all(Array.from(terminals.values()).map((t) => t.close().catch(() => ({ exitCode: null, signal: null }))));
     for (const t of terminals.values()) activeTerminals.delete(t);
+    stoppingHosts = true;
     await stopHosts(Array.from(hostByProject.values()));
     proxy.stop();
     activeProxies.delete(proxy);
@@ -742,15 +823,87 @@ async function runRound(
   const memberExits: Record<string, number | null> = {};
   for (const [name, t] of terminals) memberExits[name] = t.exitCode;
 
+  // Shared baseline judgement (same evaluateBaseline rules as the offline suite).
+  const codeFingerprintAtEnd = sourceFingerprint(MVP, BASELINE_SOURCES);
+  const gitAtEnd = gitVersion();
+  const journal = readJournalLines(eventsPath);
+  const sessionByName = new Map<string, string>();
+  for (const p of profileList) if (p.name) sessionByName.set(p.name, p.session);
+  const baselineProjects: OnlineProjectEvaluation[] = [];
+  for (const p of prepared.projects.values()) {
+    const roomDir = join(p.stateDir, "rooms", "Board");
+    const checkArg = p.def.serveArgs[p.def.serveArgs.indexOf("--check") + 1];
+    const checker = hostCheck(join(ROOT, checkArg));
+    const projectJournal = journal.filter((e) => e.project === undefined || e.project === p.def.id);
+    if (gitAtStart.sha !== gitAtEnd.sha || gitAtStart.dirty !== gitAtEnd.dirty)
+      projectJournal.push({
+        kind: "violation",
+        code: "code-changed",
+        detail: "git version changed " + JSON.stringify(gitAtStart) + " -> " + JSON.stringify(gitAtEnd),
+      });
+    const usageRecords = records.filter((r) => r.participant && p.def.members.includes(r.participant));
+    baselineProjects.push(
+      evaluateOnlineProject(p.def.id, {
+        goal: p.def.goal,
+        roomDir,
+        sessionsDir: join(p.stateDir, "sessions"),
+        participants: p.def.members.map((name) => sessionByName.get(name) ?? "missing:" + name),
+        params: fixedParams(p.def),
+        startedAt: roundStartedMs,
+        endedAt: Date.now(),
+        codeFingerprint,
+        codeFingerprintAtEnd,
+        queuePeak: queuePeaks.get(p.def.id) ?? 0,
+        usage: {
+          calls: usageRecords.length,
+          prompt: 0,
+          completion: 0,
+          reasoning: 0,
+          cacheRead: 0,
+        },
+        journal: projectJournal,
+        exportDir: join(roundEvidence, "export-" + p.def.id),
+        recheck: (artifact, version) => {
+          try {
+            const result = checker.verify!({
+              goal: p.def.goal,
+              task: null,
+              submissions: [{ artifact, version }],
+            } as any);
+            return result.ok === true && result.evidence.includes(version + " PASS");
+          } catch {
+            return false;
+          }
+        },
+      }),
+    );
+  }
+  const baselineOk =
+    baselineProjects.length === round.projects.length && baselineProjects.every((b) => b.ok);
+
   const summary = {
     round: round.id,
     title: round.title,
-    ok: error === null && allGoalsSucceeded && auditsOk && Object.keys(goals).length > 0,
+    ok: error === null && allGoalsSucceeded && auditsOk && baselineOk && Object.keys(goals).length > 0,
     startedAt,
     endedAt: new Date().toISOString(),
     error: error ? redact(error.message) : null,
     maxRequestsPerRound: cli.maxRequests,
     sandbox: sandboxRecord(),
+    git: { start: gitAtStart, end: gitAtEnd },
+    codeFingerprint,
+    codeFingerprintAtEnd,
+    baseline: {
+      ok: baselineOk,
+      rule: "evaluateBaseline (shared with mvp/test-case/baseline)",
+      projects: baselineProjects.map((b) => ({
+        project: b.project,
+        ok: b.ok,
+        failures: b.failures.map((f) => ({ code: f.code, detail: redactSecrets(f.detail) })),
+        checks: b.evaluation.checks,
+        public: publicSummary(b.facts, b.evaluation),
+      })),
+    },
     requests: {
       forwarded: proxy.state.forwarded,
       denied: proxy.state.denied,
@@ -775,6 +928,28 @@ async function runRound(
   };
   writeFileSync(join(roundEvidence, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
   return { ok: summary.ok, summary };
+}
+
+function sampleQueuePeak(
+  p: { def: ProjectDef; stateDir: string },
+  peaks: Map<string, number>,
+) {
+  const boardDb = join(p.stateDir, "rooms", "Board", "board.sqlite");
+  if (!existsSync(boardDb)) return;
+  try {
+    const db = new Database(boardDb, { readonly: true });
+    try {
+      const n =
+        db
+          .query<{ n: number }, []>("SELECT count(*) n FROM jobs WHERE state IN ('ready','running')")
+          .get()?.n ?? 0;
+      if (n > (peaks.get(p.def.id) ?? 0)) peaks.set(p.def.id, n);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Board may still be creating its tables.
+  }
 }
 
 function sandboxRecord() {

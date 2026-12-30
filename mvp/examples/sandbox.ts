@@ -62,7 +62,7 @@ export function chooseSandbox(request: SandboxRequest = {}): SandboxChoice {
     kind: "none",
     label: UNSANDBOXED_LABEL,
     sandboxed: false,
-    reason: bwrap ? "bwrap present but unusable" : "bwrap not found",
+    reason: bwrap ? "bwrap unavailable (present but unusable)" : "bwrap unavailable (not found)",
   };
 }
 
@@ -113,5 +113,82 @@ export function findPython() {
 
 /** Suffix appended to checker evidence so the sandbox actually used is recorded. */
 export function sandboxNote(choice: SandboxChoice) {
-  return choice.sandboxed ? " [sandbox=" + choice.label + "]" : " [" + UNSANDBOXED_LABEL + ": timeout-only child process]";
+  return choice.sandboxed
+    ? " [sandbox=" + choice.label + "]"
+    : " [" + UNSANDBOXED_LABEL + ": " + choice.reason + "; timeout-only child process]";
+}
+
+export type GroupResult = {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  error?: string;
+  pid?: number;
+};
+
+/**
+ * Run a command as the leader of its own process group and, when it exits or
+ * times out, SIGKILL the whole group so no descendant survives. Used by the
+ * unsandboxed fallback, where nothing else contains grandchildren.
+ */
+export async function runInProcessGroup(
+  command: string,
+  args: string[],
+  options: {
+    input?: string;
+    timeoutMs: number;
+    cwd?: string;
+    env?: Record<string, string>;
+    maxOutput?: number;
+  },
+): Promise<GroupResult> {
+  const { spawn } = await import("node:child_process");
+  const max = options.maxOutput ?? 65536;
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    detached: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pid = child.pid;
+  const killGroup = () => {
+    if (!pid) return;
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  };
+  let stdout = "";
+  let stderr = "";
+  let timedOut = false;
+  let error: string | undefined;
+  child.stdout!.on("data", (b) => {
+    if (stdout.length < max) stdout += b.toString();
+  });
+  child.stderr!.on("data", (b) => {
+    if (stderr.length < max) stderr += b.toString();
+  });
+  child.stdin!.on("error", () => {});
+  child.stdin!.end(options.input ?? "");
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killGroup();
+  }, options.timeoutMs);
+  const status = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.on("error", (e) => {
+      error = e.message;
+      resolve({ code: null, signal: null });
+    });
+    // Resolve on exit, not close: a leaked descendant holding the pipes must
+    // not keep the checker waiting.
+    child.on("exit", (code, signal) => resolve({ code, signal }));
+  });
+  clearTimeout(timer);
+  killGroup();
+  return { status: status.code, signal: status.signal, stdout, stderr, timedOut, error, pid };
 }

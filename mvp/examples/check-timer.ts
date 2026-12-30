@@ -19,13 +19,17 @@ if(choice.kind==="sandbox-exec"){
  const wrapped=bwrapArgv(Bun.which("bwrap")!,[...pythonArgs],{unshareNet:true,cwd:"/",env:{LANG:"en_US.UTF-8"}});
  command=wrapped[0]!; args=wrapped.slice(1);
 }else{command=python; args=pythonArgs.slice(1)}
-const child=spawn(command,args,{cwd:"/",env:choice.kind==="sandbox-exec"?{LANG:"en_US.UTF-8"}:{LANG:"en_US.UTF-8",PATH:process.env.PATH??"/usr/bin:/bin"},stdio:["pipe","pipe","pipe"]});
+// Unsandboxed fallback runs in its own process group so descendants can be killed together.
+const grouped=choice.kind==="none";
+const child=spawn(command,args,{cwd:"/",detached:grouped,env:choice.kind==="sandbox-exec"?{LANG:"en_US.UTF-8"}:{LANG:"en_US.UTF-8",PATH:process.env.PATH??"/usr/bin:/bin"},stdio:["pipe","pipe","pipe"]});
 let out="",errors="";
-const fail=(msg:string)=>{child.kill("SIGKILL");throw Error(msg+" "+out.slice(-300)+" "+errors.slice(-300))};
+const killAll=()=>{if(grouped&&child.pid){try{process.kill(-child.pid,"SIGKILL");return}catch{}}child.kill("SIGKILL")};
+const fail=(msg:string)=>{killAll();throw Error(msg+" "+out.slice(-300)+" "+errors.slice(-300))};
 const timer=setTimeout(()=>fail("timeout"),9500);
 child.stdin.on("error",()=>{});
 child.stdout.on("data",buf=>{out+=buf; if(out.length>50000)fail("too much output")});
 child.stderr.on("data",buf=>{errors=(errors+buf).slice(-600)});
+// Resolve on exit rather than close so a descendant holding stdout cannot stall the checker.
 const ended=new Promise<number|null>((resolve,reject)=>{child.on("exit",code=>resolve(code));child.on("error",reject)});
 ended.catch(()=>{});
 async function send(command:string,wait:number){
@@ -51,5 +55,5 @@ try{
  const code=await ended;
  if(code!==0 || errors)fail("unclean exit");
  console.log(version,"PASS start, pause, resume, auto rest, next focus, history, quit"+sandboxNote(choice));
-}finally{clearTimeout(timer);child.kill("SIGKILL")}
+}finally{clearTimeout(timer);killAll()}
 export {};

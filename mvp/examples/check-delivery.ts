@@ -2,7 +2,7 @@
 // The pomodoro check runs the submitted function in a sandbox: sandbox-exec on
 // darwin, bubblewrap on Linux, or a timeout-only plain child (labelled 未沙箱).
 import { spawnSync } from "node:child_process";
-import { bwrapArgv, chooseSandbox, sandboxNote, SANDBOX_EXEC } from "./sandbox";
+import { bwrapArgv, chooseSandbox, runInProcessGroup, sandboxNote, SANDBOX_EXEC } from "./sandbox";
 const { goal, submissions } = await Bun.stdin.json();
 if (submissions.length !== 1) throw Error("one deliverable required");
 const { artifact, version } = submissions[0];
@@ -15,7 +15,7 @@ if (goal === "media") {
   // Permit only the vocabulary of a pure arithmetic phase function in this fixture.
   if (
     !/^function\s+phase\s*\(\s*t\s*\)\s*\{[^{}]+\}$/.test(artifact) ||
-    /[^\s\d.+%*(){};:=!?><\/>-]/u.test(
+    /[^\s\d.+%*(){};:=!?><\/-]/u.test(
       artifact.replace(
         /\b(function|phase|t|return|if|else|const|let|var|cycle|[a-z]|sec|offset|time|rem|pos|elapsed|seconds|mod)\b|["'](?:focus|rest)["']/g,
         "",
@@ -44,15 +44,31 @@ if (goal === "media") {
     command = node;
     args = ["-e", script];
   }
-  const run = spawnSync(command, args, {
-    input: artifact,
-    timeout: 3000,
-    killSignal: "SIGKILL",
-    env: choice.kind === "bwrap" ? {} : choice.kind === "none" ? { LANG: "en_US.UTF-8" } : {},
-    encoding: "utf8",
-  });
+  let run: { status: number | null; stderr: string; error?: string };
+  if (choice.kind === "none") {
+    // Unsandboxed fallback: own process group, killed as a whole on exit/timeout.
+    const grouped = await runInProcessGroup(command, args, {
+      input: artifact,
+      timeoutMs: 3000,
+      env: { LANG: "en_US.UTF-8" },
+    });
+    run = {
+      status: grouped.timedOut ? null : grouped.status,
+      stderr: grouped.stderr,
+      error: grouped.timedOut ? "timeout" : grouped.error,
+    };
+  } else {
+    const sync = spawnSync(command, args, {
+      input: artifact,
+      timeout: 3000,
+      killSignal: "SIGKILL",
+      env: {},
+      encoding: "utf8",
+    });
+    run = { status: sync.status, stderr: sync.stderr ?? "", error: sync.error?.message };
+  }
   if (run.status !== 0)
-    throw Error("phase verification failed " + (run.stderr || run.error?.message || "").slice(-500));
+    throw Error("phase verification failed " + (run.stderr || run.error || "").slice(-500));
   console.log(version, "PASS 7201 integer seconds, 4 cycles including boundaries" + sandboxNote(choice));
 } else throw Error("unknown goal");
 export {};

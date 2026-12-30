@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
@@ -684,3 +684,246 @@ test("host checkers also pass through the unsandboxed fallback", async () => {
     else process.env.NEO_CHECK_SANDBOX = previous;
   }
 }, 60_000);
+
+// ---------------------------------------------------------------------------
+// Online judgement: run-baseline evaluates each live project with
+// evaluateOnlineProject, which collects facts from the persisted room state and
+// applies the same evaluateBaseline rules as the offline suite.
+import { Goals as GoalsClass } from "../src/goals";
+import { evaluateOnlineProject, readJournalLines } from "./helpers/baseline";
+import { runInProcessGroup } from "../examples/sandbox";
+
+const TIMER_PARAMS: BaselineParams = {
+  limit: 165,
+  perAgent: 45,
+  discussionLimit: 12,
+  goalMaxCommands: 200,
+  goalMaxDurationMs: 1_800_000,
+  leaseMs: 600_000,
+  queuePeakCap: 165,
+};
+const ONLINE_MEMBERS = ["s-pine", "s-reed", "s-lake", "s-mint"];
+
+function buildOnlineRoom(options: { operatorFinish?: boolean } = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "baseline-online-")));
+  const board = new Board(join(dir, "board.sqlite"), "timer");
+  const goals = new GoalsClass(join(dir, "goals.sqlite"), {
+    ...hostCheck(join(MVP, "examples/check-timer.ts")),
+    creators: ["operator"],
+    maxCommands: TIMER_PARAMS.goalMaxCommands,
+    maxDurationMs: TIMER_PARAMS.goalMaxDurationMs,
+    leaseMs: TIMER_PARAMS.leaseMs,
+  });
+  for (const m of ONLINE_MEMBERS) {
+    board.register({ agent: m, read: ["room"], publish: ["room"] });
+    board.subscribe({ agent: m, name: "g", all: [{ topic: "room", type: "goal.timer" }] });
+  }
+  board.register({ agent: "board-Board", read: ["room"], publish: ["room"] });
+  let n = 0;
+  const cmd = (actor: string, text: string) => goals.command(actor, text, "req-" + ++n);
+  cmd("operator", "GOPEN timer objective");
+  cmd("s-pine", "TASK timer app 交付命令行番茄钟");
+  const token = cmd("s-lake", "CLAIM timer app").match(/token=([\w-]+)/)![1];
+  cmd("s-lake", "START timer app " + token);
+  const source = readFileSync(join(MVP, "../outputs/Neo自主协作-20261229/timer.py"), "utf8").trimEnd();
+  const version = cmd("s-lake", "SUBMIT timer app " + token + " " + source).match(/version=([\w-]+)/)![1];
+  cmd("s-mint", "ACCEPT timer app " + version + " ok");
+  cmd(options.operatorFinish ? "operator" : "s-mint", "FINISH timer final");
+  for (const m of ONLINE_MEMBERS) cmd(m, "STATUS timer app");
+  board.publish(
+    "board-Board",
+    { topic: "room", type: "goal.timer", summary: "Goal timer SUCCEEDED STATUS timer" },
+    "notice:1",
+    undefined,
+    "timer",
+  );
+  board.dispatch();
+  for (const m of ONLINE_MEMBERS) {
+    for (;;) {
+      const job = board.claim(m);
+      if (!job) break;
+      board.complete(job);
+    }
+  }
+  board.close();
+  goals.close();
+  const sessions = join(dir, "sessions");
+  mkdirSync(sessions, { recursive: true });
+  for (const m of ONLINE_MEMBERS)
+    writeFileSync(
+      join(sessions, m + ".json"),
+      JSON.stringify({
+        messages: [
+          { role: "tool", name: "send_message", content: "白板 STATUS timer app " + JSON.stringify({ id: "app", state: "ACCEPTED", submission: { version } }) },
+          { role: "user", content: "Goal timer SUCCEEDED STATUS timer" },
+        ],
+      }),
+    );
+  const journalPath = join(dir, "events.jsonl");
+  const bridgeParams = {
+    limit: TIMER_PARAMS.limit,
+    perAgent: TIMER_PARAMS.perAgent,
+    discussionLimit: TIMER_PARAMS.discussionLimit,
+  };
+  writeFileSync(
+    journalPath,
+    JSON.stringify({ at: Date.now(), kind: "bridge.start", project: "timer", initial: true, params: bridgeParams }) + "\n",
+  );
+  return { dir, journalPath, version };
+}
+
+function judgeOnline(room: { dir: string; journalPath: string }, overrides: Partial<BaselineParams> = {}, fingerprints?: [string, string]) {
+  const checker = hostCheck(join(MVP, "examples/check-timer.ts"));
+  return evaluateOnlineProject("timer", {
+    goal: "timer",
+    roomDir: room.dir,
+    sessionsDir: join(room.dir, "sessions"),
+    participants: ONLINE_MEMBERS,
+    params: { ...TIMER_PARAMS, ...overrides },
+    startedAt: Date.now(),
+    endedAt: Date.now(),
+    codeFingerprint: fingerprints?.[0] ?? "fp-start",
+    codeFingerprintAtEnd: fingerprints?.[1] ?? "fp-start",
+    queuePeak: 1,
+    journal: readJournalLines(room.journalPath),
+    exportDir: join(room.dir, "export"),
+    recheck: (artifact, version) => {
+      const result = checker.verify!({
+        goal: "timer",
+        task: null,
+        submissions: [{ artifact, version }],
+      } as any);
+      return result.ok === true && result.evidence.includes(version + " PASS");
+    },
+  });
+}
+
+test("online judgement passes a clean autonomous timer delivery", () => {
+  const room = buildOnlineRoom();
+  try {
+    const result = judgeOnline(room);
+    expect(result.failures).toEqual([]);
+    expect(result.ok).toBe(true);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("online judgement fails when the operator signs off the timer (no audit-live exemption)", () => {
+  const room = buildOnlineRoom({ operatorFinish: true });
+  try {
+    const result = judgeOnline(room);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("proxy-sign");
+    expect(result.facts.result?.actor).toBe("operator");
+    expect(result.facts.operatorActions.some((a) => a.op === "FINISH")).toBe(true);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("online judgement fails on bridge restart, budget change and code fingerprint change", () => {
+  const restarted = buildOnlineRoom();
+  try {
+    appendFileSync(
+      restarted.journalPath,
+      JSON.stringify({ at: Date.now(), kind: "bridge.start", project: "timer", initial: false }) + "\n",
+    );
+    const result = judgeOnline(restarted);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("restart-rescue");
+  } finally {
+    rmSync(restarted.dir, { recursive: true, force: true });
+  }
+
+  const budget = buildOnlineRoom();
+  try {
+    // The persisted policy says 200 commands; a baseline fixed at 150 is a budget change.
+    const result = judgeOnline(budget, { goalMaxCommands: 150 });
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("budget-changed");
+  } finally {
+    rmSync(budget.dir, { recursive: true, force: true });
+  }
+
+  const code = buildOnlineRoom();
+  try {
+    const result = judgeOnline(code, {}, ["fp-start", "fp-end"]);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("code-changed");
+  } finally {
+    rmSync(code.dir, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("unsandboxed fallback kills the whole process group on timeout", async () => {
+  if (process.platform === "win32") return;
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "baseline-group-")));
+  const pidFile = join(dir, "grandchild.pid");
+  try {
+    const started = Date.now();
+    const result = await runInProcessGroup(
+      "/bin/sh",
+      ["-c", `sleep 300 & echo $! > '${pidFile}'; sleep 300`],
+      { timeoutMs: 800 },
+    );
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    const grandchild = Number(readFileSync(pidFile, "utf8").trim());
+    expect(grandchild).toBeGreaterThan(1);
+    let alive = true;
+    for (let i = 0; i < 50 && alive; i++) {
+      try {
+        process.kill(grandchild, 0);
+        // A zombie still answers kill(pid, 0); treat it as gone if it is one.
+        const stat = existsSync(`/proc/${grandchild}/stat`)
+          ? readFileSync(`/proc/${grandchild}/stat`, "utf8")
+          : "";
+        if (/\) Z /.test(stat)) alive = false;
+      } catch {
+        alive = false;
+      }
+      if (alive) await Bun.sleep(100);
+    }
+    expect(alive).toBe(false);
+    if (result.pid) {
+      let groupAlive = true;
+      try {
+        process.kill(-result.pid, 0);
+        // Only zombies left in the group means every live member is gone.
+        const members = readdirSync("/proc")
+          .filter((name) => /^\d+$/.test(name))
+          .map((name) => {
+            try {
+              return readFileSync("/proc/" + name + "/stat", "utf8");
+            } catch {
+              return "";
+            }
+          })
+          .filter((stat) => {
+            const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+            return Number(fields[2]) === result.pid && fields[0] !== "Z";
+          });
+        groupAlive = members.length > 0;
+      } catch {
+        groupAlive = false;
+      }
+      expect(groupAlive).toBe(false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("unsandboxed fallback does not fail a correct delivery whose child leaves a descendant", () => {
+  if (process.platform !== "linux") return;
+  // A correct phase function is evaluated by node; simulate a descendant that
+  // keeps stdout open by checking the group runner directly.
+  const started = Date.now();
+  return runInProcessGroup("/bin/sh", ["-c", "sleep 60 & echo done"], { timeoutMs: 10_000 }).then((result) => {
+    expect(result.stdout.trim()).toBe("done");
+    expect(result.status).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(Date.now() - started).toBeLessThan(8_000);
+  });
+}, 30_000);

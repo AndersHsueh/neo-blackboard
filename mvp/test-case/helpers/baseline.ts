@@ -1,4 +1,5 @@
 // Unattended four-member delivery baseline: evidence journal, intervention
+import { Goals } from "../../src/goals";
 // detection and redacted public summary. No model calls and no network.
 import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -371,4 +372,215 @@ export function writeReport(dir: string, facts: BaselineFacts, evaluation: Basel
     { mode: 0o600 },
   );
   return { evidence, report };
+}
+
+// ---------------------------------------------------------------------------
+// Online baseline: build BaselineFacts from the persisted state of one live
+// project so the online summary is judged by the same evaluateBaseline rules as
+// the offline suite (no operator exemption for any goal, timer included).
+
+export type OnlineJournalEvent = Record<string, any>;
+
+export type OnlineCollectInput = {
+  goal: string;
+  roomDir: string;
+  /** Neo session ids of the members of this project. */
+  participants: string[];
+  /** Neo sessions directory (stateDir/sessions); STATUS replies land in the member transcripts. */
+  sessionsDir?: string;
+  params: BaselineParams;
+  startedAt: number;
+  endedAt: number;
+  codeFingerprint: string;
+  codeFingerprintAtEnd: string;
+  queuePeak: number;
+  usage?: BaselineFacts["usage"];
+  /** Runner journal (events.jsonl of the round): bridge.start and violation events. */
+  journal: OnlineJournalEvent[];
+  /** Directory where the accepted artifact is exported for comparison. */
+  exportDir: string;
+  /** Independent re-check of the exported artifact by the trusted host checker. */
+  recheck?: (artifact: string, version: string) => boolean;
+};
+
+const sha256Hex = (data: string | Uint8Array) =>
+  new Bun.CryptoHasher("sha256").update(data).digest("hex");
+
+export function readJournalLines(file: string) {
+  if (!existsSync(file)) return [] as Record<string, any>[];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, any>);
+}
+
+export function collectOnlineFacts(input: OnlineCollectInput): BaselineFacts {
+  const goalsDb = join(input.roomDir, "goals.sqlite");
+  const boardDb = join(input.roomDir, "board.sqlite");
+  const recordedFailures: BaselineFailure[] = input.journal
+    .filter((e) => e.kind === "violation" && typeof e.code === "string")
+    .map((e) => ({ code: e.code as FailureCode, detail: String(e.detail ?? "") }));
+  const bridgeStarts: BridgeStart[] = input.journal
+    .filter((e) => e.kind === "bridge.start")
+    .map((e) => ({ at: Number(e.at), initial: e.initial === true, params: e.params }));
+
+  let snapshot: any = null;
+  if (existsSync(goalsDb)) {
+    try {
+      snapshot = JSON.parse(Goals.inspect(goalsDb, input.goal));
+    } catch {
+      snapshot = null;
+    }
+  } else {
+    recordedFailures.push({ code: "goal-not-succeeded", detail: "goals database missing" });
+  }
+  const tasks: any[] = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
+  const task = tasks.find((t) => t.state === "ACCEPTED") ?? tasks[0];
+  const version: string | undefined = task?.submission?.version;
+
+  // Terminal notice delivery: goal notices are published by the bridge as board
+  // events and delivered to members as jobs.
+  const terminalBody = "Goal " + input.goal + " SUCCEEDED";
+  const delivered = new Map<string, string[]>();
+  let retries = 0;
+  if (existsSync(boardDb)) {
+    const db = new Database(boardDb, { readonly: true });
+    try {
+      const rows = db
+        .query<{ agent: string; fact: string }, []>(
+          "SELECT j.agent AS agent, e.fact AS fact FROM jobs j JOIN events e ON e.id = json_extract(j.inputs,'$[0]') WHERE j.state='done'",
+        )
+        .all();
+      for (const row of rows) {
+        let summary = "";
+        try {
+          summary = String(JSON.parse(row.fact).summary ?? "");
+        } catch {}
+        const list = delivered.get(row.agent) ?? [];
+        list.push(summary);
+        delivered.set(row.agent, list);
+      }
+      retries =
+        db.query<{ n: number }, []>("SELECT count(*) n FROM jobs WHERE attempt > 1").get()?.n ?? 0;
+    } catch (error) {
+      recordedFailures.push({ code: "terminal-notice-missing", detail: "board unreadable: " + String(error) });
+    } finally {
+      db.close();
+    }
+  }
+  // STATUS re-reads by each member after the goal ended.
+  const statusByActor = new Map<string, string[]>();
+  if (existsSync(goalsDb)) {
+    const db = new Database(goalsDb, { readonly: true });
+    try {
+      const rows = db
+        .query<{ actor: string; command: string; result: string; at: number }, []>(
+          "SELECT actor, command, result, at FROM goal_commands ORDER BY rowid",
+        )
+        .all();
+      const endedAt = rows
+        .filter((r) => /^FINISH\b/i.test(r.command.trim()) && /SUCCEEDED/.test(r.result))
+        .map((r) => r.at)
+        .pop();
+      for (const row of rows) {
+        if (!/^STATUS\b/i.test(row.command.trim())) continue;
+        if (endedAt !== undefined && row.at < endedAt) continue;
+        const list = statusByActor.get(row.actor) ?? [];
+        list.push(row.result);
+        statusByActor.set(row.actor, list);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  // STATUS is not journaled in goal_commands, so the re-read is looked up in the
+  // member's own Neo session transcript (tool results / received messages).
+  const transcript = (participant: string) => {
+    if (!input.sessionsDir) return "";
+    const file = join(input.sessionsDir, participant + ".json");
+    if (!existsSync(file)) return "";
+    try {
+      return readFileSync(file, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const reads = input.participants.map((participant) => ({
+    participant,
+    sawTerminal: (delivered.get(participant) ?? []).some((body) => body.includes(terminalBody)),
+    sawVersion:
+      !!version &&
+      ((statusByActor.get(participant) ?? []).some(
+        (result) => result.includes(version) && result.includes('"state":"ACCEPTED"'),
+      ) ||
+        (() => {
+          const text = transcript(participant);
+          return text.includes(version) && /ACCEPTED/.test(text) && /SUCCEEDED/.test(text);
+        })()),
+  }));
+
+  let exported: BaselineFacts["export"];
+  if (task?.submission && version) {
+    mkdirSync(input.exportDir, { recursive: true, mode: 0o700 });
+    const exportPath = join(input.exportDir, input.goal + ".artifact");
+    writeFileSync(exportPath, task.submission.artifact, { mode: 0o600 });
+    const bytes = readFileSync(exportPath);
+    const rechecked = input.recheck ? input.recheck(task.submission.artifact, version) : false;
+    exported = {
+      version,
+      sha256: sha256Hex(bytes),
+      acceptedSha256: sha256Hex(task.submission.artifact),
+      verifierPassed:
+        rechecked &&
+        String(task.review?.verification ?? "").includes(version + " PASS") &&
+        String(snapshot?.result?.verification ?? "").includes(version + " PASS"),
+    };
+  }
+
+  return {
+    goal: input.goal,
+    participants: input.participants,
+    params: input.params,
+    observedBudget: existsSync(goalsDb) ? readObservedBudget(goalsDb) : null,
+    startedAt: input.startedAt,
+    endedAt: input.endedAt,
+    codeFingerprint: input.codeFingerprint,
+    codeFingerprintAtEnd: input.codeFingerprintAtEnd,
+    queuePeak: input.queuePeak,
+    retries,
+    usage: input.usage ?? { calls: 0, prompt: 0, completion: 0, reasoning: 0, cacheRead: 0 },
+    operatorActions: existsSync(goalsDb) ? readOperatorActions(goalsDb) : [],
+    bridgeStarts,
+    recordedFailures,
+    goalState: snapshot?.state ?? "MISSING",
+    task: task
+      ? {
+          id: task.id,
+          state: task.state,
+          author: task.submission?.author,
+          reviewer: task.review?.actor,
+          version,
+        }
+      : undefined,
+    result: snapshot?.result
+      ? { actor: snapshot.result.actor, verification: String(snapshot.result.verification ?? "") }
+      : undefined,
+    reads,
+    export: exported,
+  };
+}
+
+export type OnlineProjectEvaluation = {
+  project: string;
+  ok: boolean;
+  failures: BaselineFailure[];
+  evaluation: BaselineEvaluation;
+  facts: BaselineFacts;
+};
+
+/** Judge one online project with the shared baseline rules. */
+export function evaluateOnlineProject(project: string, input: OnlineCollectInput): OnlineProjectEvaluation {
+  const facts = collectOnlineFacts(input);
+  const evaluation = evaluateBaseline(facts);
+  return { project, ok: evaluation.ok, failures: evaluation.failures, evaluation, facts };
 }
