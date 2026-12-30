@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import type { Fact } from "./types";
+import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import type { Fact, Subscription } from "./types";
 import type { Store } from "./storage";
 
 export type Tier = "critical" | "work" | "discussion";
@@ -66,21 +66,133 @@ export function configure(s: Store, override?: NotifyPolicy) {
   attachIfPresent(s);
 }
 
+/**
+ * Sidecar files that exist but are empty (0 bytes) are treated as missing: another
+ * process may have just created the file and not yet committed its schema. Opening
+ * never writes them; dispatch/claim initialize them. Non-SQLite content is refused.
+ */
+function inspectSidecar(target: string): "missing" | "empty" | "present" {
+  let stat;
+  try {
+    stat = lstatSync(target);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    throw e;
+  }
+  if (!stat.isFile())
+    throw Error("invalid notify store file (not a regular file): " + target + "; refusing to modify it");
+  if (stat.size === 0) return "empty";
+  const fd = openSync(target, "r");
+  try {
+    const header = Buffer.alloc(16);
+    const n = readSync(fd, header, 0, 16, 0);
+    if (n < 16 || header.toString("latin1") !== "SQLite format 3\u0000")
+      throw Error("invalid notify store file (not a SQLite database): " + target + "; refusing to modify it");
+  } finally {
+    closeSync(fd);
+  }
+  return "present";
+}
+
+const notifySchema = `
+CREATE TABLE notify_pending (
+  project TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL, tier TEXT NOT NULL,
+  workflow TEXT NOT NULL, topic TEXT NOT NULL, type TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
+  at INTEGER NOT NULL, reason TEXT, PRIMARY KEY(project,agent,event)
+);
+CREATE INDEX notify_pending_due ON notify_pending(project,agent,at);
+CREATE TABLE notify_seen (
+  project TEXT NOT NULL, workflow TEXT NOT NULL, type TEXT NOT NULL, digest TEXT NOT NULL,
+  at INTEGER NOT NULL, PRIMARY KEY(project,workflow,type,digest)
+);
+CREATE TABLE notify_member (
+  project TEXT NOT NULL, agent TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 0,
+  backoff_until INTEGER NOT NULL DEFAULT 0, last_grant INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(project,agent)
+);
+CREATE TABLE notify_stats (
+  project TEXT NOT NULL, key TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY(project,key)
+);
+`;
+
+const normalizeSql = (sql: string) => sql.replace(/\s+/g, " ").trim().replace(/;$/, "");
+const expectedObjects = new Map<string, string>();
+for (const statement of notifySchema.split(";")) {
+  const sql = normalizeSql(statement);
+  const m = sql.match(/^CREATE (?:TABLE|INDEX) (\w+)/);
+  if (m) expectedObjects.set(m[1], sql);
+}
+
+/** Per-table, per-column validation of an existing notify store; never migrates it. */
+function validateSidecar(db: ReturnType<Store["database"]>) {
+  const version = (
+    db.query("PRAGMA notify_db.user_version").get() as { user_version: number }
+  ).user_version;
+  if (version !== NOTIFY_SCHEMA_VERSION)
+    throw Error(
+      "unsupported notify store schema version " +
+        (version === 0 ? "0 (uninitialized or missing user_version)" : "v" + version) +
+        "; expected v" +
+        NOTIFY_SCHEMA_VERSION +
+        "; refusing implicit initialization or migration",
+    );
+  for (const [name, sql] of expectedObjects) {
+    if (!sql.startsWith("CREATE TABLE ")) continue;
+    if (!db.query("SELECT 1 FROM notify_db.sqlite_master WHERE type='table' AND name=?").get(name))
+      throw Error("not a valid notify store database: missing table " + name);
+    const columns = new Set(
+      (db.query('PRAGMA notify_db.table_info("' + name + '")').all() as { name: string }[]).map(
+        (c) => c.name,
+      ),
+    );
+    const expected = [...sql.matchAll(/(?:\(|,)\s*(\w+)\s+(?:TEXT|INTEGER)/g)].map((m) => m[1]);
+    for (const column of expected)
+      if (!columns.has(column))
+        throw Error("not a valid notify store database: table " + name + " is missing column " + column);
+  }
+  const actual = new Map(
+    (
+      db
+        .query(
+          "SELECT name,sql FROM notify_db.sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all() as { name: string; sql: string | null }[]
+    ).map((o) => [o.name, normalizeSql(o.sql ?? "")]),
+  );
+  if (
+    actual.size !== expectedObjects.size ||
+    [...expectedObjects].some(([k, sql]) => actual.get(k) !== sql)
+  )
+    throw Error("not a valid notify store database: schema does not match v" + NOTIFY_SCHEMA_VERSION);
+}
+
+function isInitialized(s: Store) {
+  return (
+    (s.database().query("PRAGMA notify_db.user_version").get() as { user_version: number })
+      .user_version === NOTIFY_SCHEMA_VERSION
+  );
+}
+
 /** Attach the sidecar notify store only when in-memory or already present on disk. */
 export function attachIfPresent(s: Store) {
   if (attachedStores.has(s)) return;
   const target = notifyStorePath(s.path);
-  if (target === ":memory:" || existsSync(target)) attach(s);
+  if (target === ":memory:") return attach(s);
+  if (inspectSidecar(target) !== "missing") attach(s, true);
 }
 
 /**
- * Attach (and if new, initialize at v1) the sidecar notify store on the board's
- * SQLite connection so board and notify mutations commit in the same transaction.
+ * Attach the sidecar notify store on the board's SQLite connection so board and
+ * notify mutations commit in the same transaction. A missing sidecar is created
+ * and initialized at v1 (dispatch only); an existing one is validated and never
+ * implicitly initialized. A fresh sidecar is rebuilt from board.sqlite.
  * Must be called outside an active SQLite transaction.
  */
-export function attach(s: Store) {
+export function attach(s: Store, probeOnly = false) {
   if (attachedStores.has(s)) return;
   const target = notifyStorePath(s.path);
+  const state = target === ":memory:" ? "missing" : inspectSidecar(target);
+  const fresh = state === "missing" || state === "empty";
   const db = s.database();
   db.query("ATTACH DATABASE ? AS notify_db").run(target);
   try {
@@ -88,61 +200,39 @@ export function attach(s: Store) {
       db.exec("PRAGMA notify_db.synchronous=FULL");
     }
     s.write(() => {
-      const version = (
+      const version0 = (
         db.query("PRAGMA notify_db.user_version").get() as { user_version: number }
       ).user_version;
-      if (version === 0) {
+      const tables0 = db
+        .query("SELECT name FROM notify_db.sqlite_master WHERE type='table' LIMIT 1")
+        .get();
+      const uninitialized = version0 === 0 && !tables0;
+      if (probeOnly && uninitialized) return;
+      if ((fresh || target === ":memory:" || uninitialized) && uninitialized) {
+        const version = (
+          db.query("PRAGMA notify_db.user_version").get() as { user_version: number }
+        ).user_version;
         const existing = db
           .query("SELECT name FROM notify_db.sqlite_master WHERE type='table' LIMIT 1")
           .get();
-        if (existing) {
-          throw Error(
-            "unsupported notify store schema version 0 (existing tables without user_version); expected v" +
-              NOTIFY_SCHEMA_VERSION,
-          );
-        }
-        db.exec(`
-          CREATE TABLE notify_db.notify_pending (
-            project TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL, tier TEXT NOT NULL,
-            workflow TEXT NOT NULL, topic TEXT NOT NULL, type TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
-            at INTEGER NOT NULL, reason TEXT, PRIMARY KEY(project,agent,event)
-          );
-          CREATE INDEX notify_db.notify_pending_due ON notify_pending(project,agent,at);
-          CREATE TABLE notify_db.notify_seen (
-            project TEXT NOT NULL, workflow TEXT NOT NULL, type TEXT NOT NULL, digest TEXT NOT NULL,
-            at INTEGER NOT NULL, PRIMARY KEY(project,workflow,type,digest)
-          );
-          CREATE TABLE notify_db.notify_member (
-            project TEXT NOT NULL, agent TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 0,
-            backoff_until INTEGER NOT NULL DEFAULT 0, last_grant INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(project,agent)
-          );
-          CREATE TABLE notify_db.notify_stats (
-            project TEXT NOT NULL, key TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY(project,key)
-          );
-          PRAGMA notify_db.user_version = ${NOTIFY_SCHEMA_VERSION};
-        `);
-      } else if (version !== NOTIFY_SCHEMA_VERSION) {
-        throw Error(
-          "unsupported notify store schema version v" +
-            version +
-            "; expected v" +
-            NOTIFY_SCHEMA_VERSION,
+        if (version !== 0 || existing)
+          throw Error("unsupported notify store schema version; expected v" + NOTIFY_SCHEMA_VERSION);
+        db.exec(
+          notifySchema
+            .split("\n")
+            .map((line) => line.replace(/^CREATE (TABLE|INDEX) (\w+)/, "CREATE $1 notify_db.$2"))
+            .join("\n") +
+            "\nPRAGMA notify_db.user_version = " +
+            NOTIFY_SCHEMA_VERSION +
+            ";\n",
         );
       } else {
-        const tables = db
-          .query(
-            "SELECT name FROM notify_db.sqlite_master WHERE type='table' " +
-              "AND name IN ('notify_pending','notify_seen','notify_member','notify_stats')",
-          )
-          .all();
-        if (tables.length !== 4) {
-          throw Error("not a valid notify store database: missing required notify tables");
-        }
+        validateSidecar(db);
       }
       reconcile(s);
     });
-    attachedStores.add(s);
+    if (!probeOnly || isInitialized(s)) attachedStores.add(s);
+    else db.exec("DETACH DATABASE notify_db");
   } catch (error) {
     try {
       db.exec("DETACH DATABASE notify_db");
@@ -153,13 +243,112 @@ export function attach(s: Store) {
   }
 }
 
-/** Drop orphaned pending entries if board.sqlite was rolled back independently. */
+/**
+ * The notify sidecar is a cache that board.sqlite can fully rebuild.
+ * 1. Drop pending rows whose event no longer exists (board rolled back independently).
+ * 2. Rebuild work and critical wakes that should exist but have neither a job nor a
+ *    pending row, e.g. after the sidecar was deleted. Discussion is never rebuilt.
+ */
 export function reconcile(s: Store) {
   s.run(
     "DELETE FROM notify_db.notify_pending WHERE project=? " +
       "AND NOT EXISTS (SELECT 1 FROM main.events e WHERE e.project=notify_pending.project AND e.id=notify_pending.event)",
     s.project,
   );
+  rebuild(s);
+}
+
+interface RebuildRule {
+  agent: string;
+  after: number;
+  through: number | null;
+  spec: string;
+}
+
+function hasJob(s: Store, agent: string, event: string) {
+  return !!s.one(
+    "SELECT 1 FROM jobs j, json_each(j.inputs) x WHERE j.project=? AND j.agent=? AND x.value=? LIMIT 1",
+    s.project,
+    agent,
+    event,
+  );
+}
+
+function rebuild(s: Store) {
+  const policy = policyOf(s);
+  const now = (policy.now ?? Date.now)();
+  const rules = s.all<RebuildRule>(
+    "SELECT agent, after_seq after, through_seq through, spec FROM rules WHERE project=? ORDER BY id",
+    s.project,
+  );
+  if (!rules.length) return;
+  const modes = new Map(
+    s
+      .all<{ agent: string; mode: string; discard: number }>(
+        "SELECT agent, mode, discard_through discard FROM agents WHERE project=?",
+        s.project,
+      )
+      .map((a) => [a.agent, a]),
+  );
+  const events = s.all<{ seq: number; fact: string }>(
+    "SELECT seq, fact FROM events WHERE project=? AND routed=1 ORDER BY seq",
+    s.project,
+  );
+  for (const { seq, fact } of events) {
+    const event = JSON.parse(fact) as Fact;
+    const tier = tierOf(policy, event);
+    if (tier === "discussion") continue;
+    const agents = new Set<string>();
+    for (const rule of rules) {
+      if (!(rule.after < seq) || (rule.through !== null && rule.through < seq)) continue;
+      const state = modes.get(rule.agent);
+      // Stopped members had their ready/running jobs cancelled; never resurrect them.
+      if (!state || state.mode === "stopped" || !(state.discard < seq)) continue;
+      const sub = JSON.parse(rule.spec) as Subscription;
+      if (sub.all.length !== 1) continue;
+      const f = sub.all[0];
+      if (f.topic === event.topic && f.type === event.type && (!f.from || f.from === event.author))
+        agents.add(rule.agent);
+    }
+    for (const agent of agents) {
+      if (hasJob(s, agent, event.id)) continue;
+      if (
+        s.one(
+          "SELECT 1 FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
+          s.project,
+          agent,
+          event.id,
+        )
+      )
+        continue;
+      // Intentionally shed by pendingLimit: recorded in board.sqlite, so it survives sidecar loss.
+      if (
+        s.one(
+          "SELECT 1 FROM audit_log WHERE project=? AND action='notify_shed' AND agent=? AND ref=?",
+          s.project,
+          agent,
+          event.id,
+        )
+      )
+        continue;
+      if (tier === "critical") {
+        enqueue(s, agent, event.workflow, "critical:" + event.id, [event.id]);
+        s.record("notify_rebuild", agent, event.id, "critical");
+        continue;
+      }
+      const member = ensureMember(s, agent);
+      const reason =
+        member.backoff_until > now ? "backoff" : saturation(s, policy, agent);
+      if (!reason) {
+        enqueue(s, agent, event.workflow, "event:" + event.id, [event.id]);
+        s.record("notify_rebuild", agent, event.id, "work");
+        continue;
+      }
+      if (defer(s, event, agent, "work", reason, now, policy))
+        s.record("notify_rebuild", agent, event.id, "work:" + reason);
+      if (reason === "member_queue") bumpBackoff(s, agent, policy, now);
+    }
+  }
 }
 
 export function policyOf(s: Store): Policy {
@@ -343,6 +532,8 @@ function defer(
 ) {
   if (pendingCount(s, agent) >= policy.pendingLimit) {
     s.record("suppress", agent, event.id, reason);
+    // Durable in board.sqlite so a rebuilt sidecar does not resurrect shed wakes.
+    if (tier === "work") s.record("notify_shed", agent, event.id, reason);
     return false;
   }
   const inserted = s.run(

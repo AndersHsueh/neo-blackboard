@@ -352,7 +352,8 @@ export class Board {
     });
   }
   claim(agent: string, priorityAuthor?: string, onlyPriority = false) {
-    notify.attachIfPresent(this.s);
+    // A deleted sidecar is recreated here and rebuilt from board.sqlite by reconcile.
+    notify.attach(this.s);
     this.discoverCost();
     const ledger = this.ledger;
     if (!ledger)

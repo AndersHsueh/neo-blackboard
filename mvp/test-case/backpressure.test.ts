@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
@@ -540,6 +541,319 @@ test("busy-aware coalescing guarantees deterministic discussion backlog across b
       expect(board.status().jobs.filter((j) => j.state === "ready")).toEqual([]);
     } finally {
       board.close();
+    }
+  }
+});
+
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+function removeSidecar(path: string) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) rmSync(path + suffix, { force: true });
+}
+
+/** OR1 scenario: memberQueue=1, four tasks, the last three are deferred into the sidecar. */
+function deferredTasks(dir: string, project: string) {
+  const dbPath = join(dir, project + ".sqlite");
+  const board = new Board(dbPath, project, { notify: { memberQueue: 1, backoffMs: 1, maxBackoffMs: 1 } });
+  board.register({ agent: "host", read: ["room"], publish: ["room"] });
+  board.register({ agent: "dev", read: ["room"], publish: ["room"] });
+  board.subscribe({ agent: "dev", name: "task", all: [{ topic: "room", type: "task" }] });
+  const ids: string[] = [];
+  for (let i = 0; i < 4; i++)
+    ids.push(board.publish("host", { topic: "room", type: "task", summary: "task " + i }, "t" + i).id);
+  board.dispatch(64);
+  return { board, dbPath, sidecar: notifyStorePath(dbPath), ids };
+}
+
+async function drainAll(board: Board, agent: string, expected: number) {
+  const got: string[] = [];
+  for (let i = 0; i < 60 && got.length < expected; i++) {
+    got.push(...drainTasks(board, agent));
+    if (got.length < expected) await Bun.sleep(50);
+  }
+  return got;
+}
+
+function drainTasks(board: Board, agent: string) {
+  const got: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const job = board.claim(agent);
+    if (!job) break;
+    got.push(...job.inputs.map((f) => f.id));
+    board.complete(job);
+  }
+  return got;
+}
+
+test("deferred work tasks are rebuilt from board after the notify sidecar is deleted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-rebuild-"));
+  try {
+    const { board, sidecar, ids } = deferredTasks(dir, "rebuild");
+    try {
+      expect(board.bufferedNotifications("dev").map((r) => r.event).sort()).toEqual(ids.slice(1).sort());
+    } finally {
+      board.close();
+    }
+    removeSidecar(sidecar);
+    const reopened = new Board(join(dir, "rebuild.sqlite"), "rebuild", {
+      notify: { memberQueue: 1, backoffMs: 1, maxBackoffMs: 1 },
+    });
+    try {
+      // Opening alone does not recreate a missing sidecar.
+      expect(existsSync(sidecar)).toBe(false);
+      const got = drainTasks(reopened, "dev");
+      expect(got.sort()).toEqual([...ids].sort());
+      expect(new Set(got).size).toBe(4);
+      expect(existsSync(sidecar)).toBe(true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rebuilding never re-wakes tasks that were already delivered, completed or cancelled", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-norewake-"));
+  try {
+    const { board, dbPath, sidecar, ids } = deferredTasks(dir, "norewake");
+    try {
+      expect((await drainAll(board, "dev", 4)).sort()).toEqual([...ids].sort());
+    } finally {
+      board.close();
+    }
+    removeSidecar(sidecar);
+    const again = new Board(dbPath, "norewake", { notify: { memberQueue: 1 } });
+    try {
+      again.dispatch(64);
+      expect(drainTasks(again, "dev")).toEqual([]);
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const n = (db.query("SELECT count(*) n FROM jobs WHERE agent='dev'").get() as { n: number }).n;
+        expect(n).toBe(4);
+      } finally {
+        db.close();
+      }
+    } finally {
+      again.close();
+    }
+
+    // Cancelled at goal end: a ready task published by a peer for goal g is cancelled and stays cancelled.
+    const cPath = join(dir, "cancelled.sqlite");
+    const c = new Board(cPath, "cancelled", { notify: { memberQueue: 1 } });
+    let late = "";
+    try {
+      c.register({ agent: "host", read: ["room"], publish: ["room"] });
+      c.register({ agent: "peer", read: ["room"], publish: ["room"] });
+      c.register({ agent: "dev", read: ["room"], publish: ["room"] });
+      c.subscribe({ agent: "dev", name: "task", all: [{ topic: "room", type: "task" }] });
+      late = c.publish("peer", { topic: "room", type: "task", summary: "late goal task" }, "g2", undefined, "g").id;
+      c.dispatch(64);
+      expect(c.closeDiscussion("g", "host")).toBe(1);
+    } finally {
+      c.close();
+    }
+    removeSidecar(notifyStorePath(cPath));
+    const c2 = new Board(cPath, "cancelled", { notify: { memberQueue: 1 } });
+    try {
+      c2.dispatch(64);
+      expect(drainTasks(c2, "dev")).toEqual([]);
+      const db = new Database(cPath, { readonly: true });
+      try {
+        expect(db.query("SELECT state FROM jobs WHERE agent='dev'").all()).toEqual([{ state: "cancelled" }]);
+      } finally {
+        db.close();
+      }
+      expect(late).not.toBe("");
+    } finally {
+      c2.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("approvals and final acceptance still arrive after the notify sidecar is deleted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-critical-"));
+  const dbPath = join(dir, "board.sqlite");
+  try {
+    const board = new Board(dbPath, "crit", { notify: { memberQueue: 1 } });
+    let approval = "";
+    let acceptance = "";
+    try {
+      board.register({ agent: "host", read: ["room"], publish: ["room"] });
+      board.register({ agent: "dev", read: ["room"], publish: ["room"] });
+      for (const type of ["task", "approval", "acceptance"])
+        board.subscribe({ agent: "dev", name: type, all: [{ topic: "room", type }] });
+      for (let i = 0; i < 3; i++)
+        board.publish("host", { topic: "room", type: "task", summary: "task " + i }, "t" + i);
+      approval = board.publish("host", { topic: "room", type: "approval", summary: "approval: gate" }, "a").id;
+      acceptance = board.publish(
+        "host",
+        { topic: "room", type: "acceptance", summary: "final acceptance" },
+        "f",
+      ).id;
+      board.dispatch(64);
+      // Deliver the approval only; acceptance stays queued, tasks partly deferred.
+      const first = board.claim("dev")!;
+      expect(first.inputs[0].id).toBe(approval);
+      board.complete(first);
+    } finally {
+      board.close();
+    }
+    removeSidecar(notifyStorePath(dbPath));
+    const again = new Board(dbPath, "crit", { notify: { memberQueue: 1 } });
+    try {
+      const next = again.claim("dev")!;
+      expect(next.inputs[0].id).toBe(acceptance);
+      again.complete(next);
+      // Rebuilt tasks respect queue caps and backoff; drain them as backoff windows expire.
+      const rest: string[] = [];
+      for (let i = 0; i < 40 && rest.length < 3; i++) {
+        rest.push(...drainTasks(again, "dev"));
+        if (rest.length < 3) await Bun.sleep(50);
+      }
+      expect(rest).toHaveLength(3);
+      expect(again.bufferedNotifications("dev")).toEqual([]);
+      expect(rest).not.toContain(approval);
+      expect(drainTasks(again, "dev")).toEqual([]);
+    } finally {
+      again.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("discussions are not redelivered after the notify sidecar is deleted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-chat-"));
+  const dbPath = join(dir, "board.sqlite");
+  try {
+    const board = new Board(dbPath, "chat", { notify: { digestDelayMs: 60_000 } });
+    const seen: string[] = [];
+    try {
+      board.register({ agent: "host", read: ["room"], publish: ["room"] });
+      board.register({ agent: "dev", read: ["room"], publish: ["room"] });
+      board.subscribe({ agent: "dev", name: "chat", all: [{ topic: "room", type: "chat" }] });
+      for (let i = 0; i < 3; i++)
+        board.publish("host", { topic: "room", type: "chat", summary: "delivered chat " + i }, "d" + i);
+      board.dispatch(64);
+      // Force the buffered discussion out by letting the delay elapse is not possible with a
+      // virtual clock here, so claim repeatedly after advancing real time is avoided:
+      // delivered discussion jobs are created below through a zero-delay board instead.
+    } finally {
+      board.close();
+    }
+    const zero = new Board(dbPath, "chat", { notify: { digestDelayMs: 0 } });
+    try {
+      seen.push(...drainTasks(zero, "dev"));
+      expect(seen.length).toBe(3);
+      // Buffered (not yet delivered) discussion.
+      zero.publish("host", { topic: "room", type: "chat", summary: "buffered chat" }, "b1");
+    } finally {
+      zero.close();
+    }
+    const hold = new Board(dbPath, "chat", { notify: { digestDelayMs: 60_000 } });
+    try {
+      hold.dispatch(64);
+      expect(hold.bufferedNotifications("dev").length).toBe(1);
+    } finally {
+      hold.close();
+    }
+    removeSidecar(notifyStorePath(dbPath));
+    const again = new Board(dbPath, "chat", { notify: { digestDelayMs: 0 } });
+    try {
+      again.dispatch(64);
+      const got = drainTasks(again, "dev");
+      for (const id of seen) expect(got).not.toContain(id);
+      // Lost buffered discussion is not rebuilt, and nothing is delivered twice.
+      expect(got).toEqual([]);
+      expect(again.facts("dev").filter((f) => f.type === "chat")).toHaveLength(4);
+    } finally {
+      again.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("empty notify files are treated as missing and corrupt ones are refused, neither modified on open", () => {
+  // Empty (0 bytes): treated as missing, because a concurrent process may have created the
+  // file but not yet committed its schema. Open leaves it untouched; dispatch initializes it.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "notify-empty-"));
+    const dbPath = join(dir, "board.sqlite");
+    const sidecar = notifyStorePath(dbPath);
+    try {
+      const seed = new Board(dbPath, "empty");
+      seed.close();
+      writeFileSync(sidecar, "");
+      const before = sha(sidecar);
+      const opened = new Board(dbPath, "empty");
+      expect(sha(sidecar)).toBe(before);
+      opened.register({ agent: "host", read: ["room"], publish: ["room"] });
+      opened.dispatch(64);
+      opened.close();
+      const db = new Database(sidecar, { readonly: true });
+      try {
+        expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(
+          NOTIFY_SCHEMA_VERSION,
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // Corrupt (non-SQLite content): refused on open and on dispatch, bytes unchanged.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "notify-corrupt-"));
+    const dbPath = join(dir, "board.sqlite");
+    const sidecar = notifyStorePath(dbPath);
+    try {
+      const seed = new Board(dbPath, "corrupt");
+      seed.close();
+      writeFileSync(sidecar, "this is not a sqlite database at all");
+      const before = sha(sidecar);
+      expect(() => new Board(dbPath, "corrupt")).toThrow(/invalid notify store file/);
+      expect(sha(sidecar)).toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("notify schema validation rejects missing tables and missing columns", () => {
+  const cases: [string, string][] = [
+    ["missing table", "DROP TABLE notify_stats"],
+    ["missing column", "ALTER TABLE notify_member DROP COLUMN last_grant"],
+  ];
+  for (const [name, sql] of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "notify-schema-"));
+    const dbPath = join(dir, "board.sqlite");
+    const sidecar = notifyStorePath(dbPath);
+    try {
+      const seed = new Board(dbPath, "schema");
+      try {
+        seed.register({ agent: "host", read: ["room"], publish: ["room"] });
+        seed.dispatch(64);
+      } finally {
+        seed.close();
+      }
+      const db = new Database(sidecar);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      const before = sha(sidecar);
+      expect(() => new Board(dbPath, "schema")).toThrow(
+        name === "missing table" ? /missing table notify_stats/ : /missing column last_grant/,
+      );
+      expect(sha(sidecar)).toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }
 });
