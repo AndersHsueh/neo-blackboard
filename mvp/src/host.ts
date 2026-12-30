@@ -59,7 +59,12 @@ export function hostCheck(
         timeout: 15000,
         maxBuffer: 65536,
         encoding: "utf8",
-        env: { PATH: process.env.PATH, LANG: "en_US.UTF-8" },
+        env: {
+          PATH: process.env.PATH,
+          LANG: "en_US.UTF-8",
+          // Lets an operator force the unsandboxed checker fallback (tests).
+          ...(process.env.NEO_CHECK_SANDBOX ? { NEO_CHECK_SANDBOX: process.env.NEO_CHECK_SANDBOX } : {}),
+        },
       });
       const evidence = (run.stdout || run.stderr || run.error?.message || "").trim().slice(0, 1500);
       return { ok: run.status === 0 && !!evidence, evidence: evidence || "missing evidence" };

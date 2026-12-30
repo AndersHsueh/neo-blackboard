@@ -16,4 +16,6 @@
 *.sqlite-journal
 *.sqlite.v*.bak
 *.sqlite.v*.bak.*
+
+# Local runtime data and test configuration (e.g. .data/config-test/settings.json)
 .data/
