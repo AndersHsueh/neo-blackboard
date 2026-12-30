@@ -76,11 +76,18 @@ bun mvp/cli.ts status --project live --json
 | `mvp/test-case/project`、`parallel-projects` | CLI 归属、用量、双项目信箱与任务隔离 |
 | `mvp/test-case/goals`、`supervision` | 交付、终局、重试、预算、缺失依赖告警 |
 | `mvp/test-case/knowledge`、`bridge` | 审核与变更通知、SIGKILL 后恢复 |
+| `mvp/test-case/autonomy` | 四成员独立终验、固定讨论上限、终局通知两处崩溃及原生收件回执 |
 | `mvp/test-case/workspaces`、`host` | Git 集成审批、宿主复验和已验收产物导出 |
 | `mvp/test-case/approvals` | 集中待办、策略和项目隔离、过期与决策过滤 |
 | `mvp/test-case/full-test` | 按文件名顺序调用全部单项脚本，一项失败仍继续，最后汇总退出 |
 
 Neo 联调优先读取环境变量 `NEO_SOURCE_DIR`，其次探测仓库同级已装依赖的 `../neo`。全量测试要求配套 Neo 源码和依赖，缺少时失败退出。要强制验证某个 checkout，使用 `NEO_SOURCE_DIR=/absolute/path/to/neo mvp/test-case/full-test`。该项在临时 HOME 下运行，模型响应由回环地址上的 SSE 服务提供。测试使用 Unix 信号和可执行脚本，文件通知用例应在支持 SQLite WAL 监听的本地文件系统运行。
+
+### 零模型额度的终局恢复回归
+
+运行 `NEO_SOURCE_DIR=/absolute/path/to/neo mvp/test-case/autonomy`（相邻已准备好的 `../neo` 也可直接使用）。脚本使用独立临时目录、真实 Neo 文件信箱、真实 Board/Goals/Room 以及确定性成员命令；不启动在线模型或现有会话。固定 32 条房间命令、6 条讨论上限。提交预算计算产物，由独立成员 ACCEPT 和 FINISH，宿主实际复验产物；创建者只负责 GOPEN。测试专用桥接子进程分别在终局事实已写入但目标 outbox 尚未 ACK、以及 Neo 信箱写入后尚无收件回执两个边界非正常退出，随后重启。
+
+断言一个逻辑终局事实、四名订阅成员各一条终局消息和四份原生收件回执、未订阅观察者无终局消息、待投递旧讨论被取消、后续工作不被接受。测试使用缩短的投递租约以快速验证恢复，不更改生产默认值。结果是受控故障点的协议回归证据，不等同于真实模型无人干预完成目标，也不声称所有外部副作用恰好一次执行。
 
 新测试同时添加 `名称.test.ts` 和同名可执行脚本，缺脚本会导致全量失败。开发期可在 mvp 目录运行 `bun install --frozen-lockfile` 和 `bun run typecheck`。
 

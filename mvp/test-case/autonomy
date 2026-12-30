@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${NEO_SOURCE_DIR:-}" ]]; then
+  checkout="$(dirname "$0")/../../../neo"
+  if [[ -f "$checkout/src/index.ts" && -d "$checkout/node_modules" ]]; then
+    export NEO_SOURCE_DIR="$(cd "$checkout" && pwd -P)"
+  else
+    printf 'autonomy requires the paired Neo checkout; set NEO_SOURCE_DIR\n' >&2
+    exit 2
+  fi
+fi
+exec bun test "$(dirname "$0")/autonomy.test.ts" "$@"
