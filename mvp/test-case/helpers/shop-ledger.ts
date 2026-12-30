@@ -341,15 +341,16 @@ export class TruthLedger {
   }
 
   /**
-   * Reconcile at the supplied virtual time. Without an argument, use the latest
-   * recorded event time; a completed run records its final clock in simulation.ended.
+   * Reconcile at the supplied virtual time or at the recorded simulation.ended event.
+   * If neither is available, the run may have been truncated and cannot be balanced.
    */
   snapshot(asOf?: number): LedgerSnapshot {
     if (asOf !== undefined && !Number.isFinite(asOf)) throw Error("ledger: invalid snapshot time");
     let latest: number | null = null;
     for (const e of this.events)
       if (Number.isFinite(e.at) && (latest === null || e.at > latest)) latest = e.at;
-    const time = asOf ?? latest;
+    const ended = this.events.findLast((e) => e.type === "simulation.ended");
+    const time = asOf ?? (ended !== undefined && Number.isFinite(ended.at) ? ended.at : null);
     const accounts = TruthLedger.recompute(this.journal);
     const bal = (account: string) => accounts[account] ?? { debit: 0, credit: 0 };
     const debitBal = (account: string) => {
@@ -385,12 +386,16 @@ export class TruthLedger {
     if (asOf !== undefined && latest !== null && asOf < latest)
       reasons.push(`ledger: 快照时间 ${asOf} 早于已记录事件时间 ${latest}`);
     reasons.push(...auditInventoryCosts(this.events, this.journal, inventory));
+    if (time === null)
+      reasons.push("ledger: 运行未结束且未提供 asOf，无法判定到期款项");
+    if (asOf === undefined && ended !== undefined && latest !== null && ended.at < latest)
+      reasons.push(`ledger: simulation.ended 时间 ${ended.at} 早于已记录事件时间 ${latest}`);
     const due = auditDuePayments(
       this.events,
       time,
       pendingReceivable,
       refundPayable,
-      asOf !== undefined || this.events.some((e) => e.type === "simulation.ended"),
+      time !== null,
     );
     reasons.push(...due.reasons);
     return {
