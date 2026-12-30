@@ -15,7 +15,7 @@ function makeMigratedBoard(dir: string, filename: string, project: string) {
   expect(init.schemaVersion).toBe(4);
   init.close();
   const mig = Board.migrate(path);
-  expect(mig.to).toBe(5);
+  expect(mig.to).toBe(6);
   return { path, board: new Board(path, project) };
 }
 

@@ -75,6 +75,10 @@ export class Board {
   static rollback(path: string, backupFile: string) {
     Store.rollback(path, backupFile);
   }
+  /** Roll back to an older schema version using that version's snapshot (<db>.v<to>.bak or backupFile). */
+  static rollbackTo(path: string, to: number, backupFile?: string) {
+    return Store.rollbackTo(path, to, backupFile);
+  }
   get leaseMs() {
     return this.s.policy.leaseMs;
   }

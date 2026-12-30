@@ -660,7 +660,7 @@ test("integrated Board + Goals + Room: simulated order flows end-to-end with sep
   let clock = 2_000_000;
   const board = new Board(boardPath, "orders", { contractLeaseMs: 60_000, now: () => clock });
   expect(board.schemaVersion).toBe(4);
-  expect(Board.migrate(boardPath).to).toBe(5);
+  expect(Board.migrate(boardPath).to).toBe(6);
   const goals = new Goals(goalsPath, {
     now: () => clock,
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -693,7 +693,7 @@ test("integrated Board + Goals + Room: simulated order flows end-to-end with sep
   );
 
   try {
-    expect(board.schemaVersion).toBe(5);
+    expect(board.schemaVersion).toBe(6);
     // 1. Create org and appoint roles inside board.sqlite (schema v5 contract_* tables)
     board.contracts.createOrganization({
       v: 2,
@@ -874,7 +874,7 @@ test("integrated Board + Goals + Room: forged project and revoked generation are
   const modules = await neoMailbox();
   const board = new Board(boardPath, "orders");
   expect(board.schemaVersion).toBe(4);
-  expect(Board.migrate(boardPath).to).toBe(5);
+  expect(Board.migrate(boardPath).to).toBe(6);
   const evilBoard = new Board(boardPath, "evil");
   const goals = new Goals(goalsPath, {
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -1152,7 +1152,7 @@ test("opening v4 boards keeps v4 and remains usable by v1.0.4 code", () => {
       expect(() => memory.contracts).toThrow("SCHEMA_UPGRADE_REQUIRED");
       expect(memory.migrate()).toEqual({
         from: 4,
-        to: 5,
+        to: 6,
         migrated: true,
         backup: null,
       });
@@ -1289,7 +1289,7 @@ test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, 
     initial.close();
 
     // 1. Explicit migration through the CLI.
-    const migrated = runCli("upgrade", copyPath, "--backup", backupPath);
+    const migrated = runCli("upgrade", copyPath, "--to", "5", "--backup", backupPath);
     expect(migrated.code).toBe(0);
     expect(JSON.parse(migrated.out)).toEqual({
       from: 4,
@@ -1359,13 +1359,13 @@ test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, 
     }
 
     // 2. Repeated migration is a no-op and preserves the snapshot.
-    expect(Board.migrate(copyPath, { backupFile: backupPath })).toEqual({
+    expect(Board.migrate(copyPath, { backupFile: backupPath, to: 5 })).toEqual({
       from: 5,
       to: 5,
       migrated: false,
       backup: null,
     });
-    const repeated = runCli("upgrade", copyPath);
+    const repeated = runCli("upgrade", copyPath, "--to", "5");
     expect(repeated.code).toBe(0);
     expect(JSON.parse(repeated.out).migrated).toBe(false);
     expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
@@ -1402,7 +1402,7 @@ test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, 
     rolledBack.close();
 
     // 4. Re-upgrade; the existing identical snapshot is reused unchanged.
-    expect(Board.migrate(copyPath)).toEqual({
+    expect(Board.migrate(copyPath, { to: 5 })).toEqual({
       from: 4,
       to: 5,
       migrated: true,
@@ -1420,11 +1420,11 @@ test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, 
     legacyWriter.record("publish", "alice", legacyEvent.id, "after rollback");
     legacyWriter.close();
 
-    expect(() => Board.migrate(copyPath, { backupFile: backupPath })).toThrow(
+    expect(() => Board.migrate(copyPath, { backupFile: backupPath, to: 5 })).toThrow(
       "was not overwritten",
     );
     expect(inspectBoard(copyPath).version).toBe(4);
-    const again = Board.migrate(copyPath);
+    const again = Board.migrate(copyPath, { to: 5 });
     expect(again).toEqual({
       from: 4,
       to: 5,
@@ -1840,7 +1840,7 @@ test("migration rejects a damaged new snapshot, deletes it and leaves the board 
       expect(existsSync(backup)).toBe(false);
       expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
     }
-    expect(Board.migrate(path).to).toBe(5);
+    expect(Board.migrate(path).to).toBe(6);
     for (const suffix of ["-journal"]) writeFileSync(path + suffix, "stale journal");
     Board.rollback(path, backup);
     expect(existsSync(path + "-journal")).toBe(false);

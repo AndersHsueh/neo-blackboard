@@ -1,7 +1,7 @@
 import { name } from "../contracts";
 import { ContractError, type Appointment } from "../contracts-v2";
 import type { Board } from "../board";
-import type { Store } from "../storage";
+import { BOARD_MEMBERSHIP_SCHEMA_VERSION, migrationCommand, type Store } from "../storage";
 
 export interface MemberScope {
   read: string[];
@@ -185,6 +185,17 @@ export class Membership {
   ) {
     // Fail fast with SCHEMA_UPGRADE_REQUIRED on v4 boards without implicit migration.
     void board.contracts;
+    // v5 (released in v1.0.5) has the contract tables but not member_bindings/member_handovers.
+    if (board.schemaVersion < BOARD_MEMBERSHIP_SCHEMA_VERSION)
+      throw new ContractError(
+        "SCHEMA_UPGRADE_REQUIRED",
+        "membership requires board schema v" +
+          BOARD_MEMBERSHIP_SCHEMA_VERSION +
+          " (current v" +
+          board.schemaVersion +
+          "); stop writers and run: " +
+          migrationCommand(board.storeHandle().path),
+      );
     this.project = board.project;
     this.org = name(org);
     this.host = name(host);

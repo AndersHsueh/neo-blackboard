@@ -2,7 +2,12 @@ import { Database, type SQLQueryBindings as Value } from "bun:sqlite";
 import { restoreSnapshot } from "./storage";
 import { existsSync, rmSync } from "node:fs";
 import { name } from "./contracts";
-import { BOARD_SCHEMA_VERSION, migrationCommand, type Store } from "./storage";
+import {
+  BOARD_CONTRACT_SCHEMA_VERSION,
+  BOARD_SCHEMA_VERSION,
+  migrationCommand,
+  type Store,
+} from "./storage";
 
 /**
  * Versioned organization / task / attempt / business-action contracts (contract v2).
@@ -469,13 +474,14 @@ function toOutcome(r: OutcomeRow) {
 
 function assertBoardSchema(store: Store) {
   const version = store.schemaVersion;
-  if (version === BOARD_SCHEMA_VERSION) return;
+  // Contracts need v5; newer explicit schemas (v6 membership) keep the v5 contract tables.
+  if (version >= BOARD_CONTRACT_SCHEMA_VERSION && version <= BOARD_SCHEMA_VERSION) return;
   if (version > BOARD_SCHEMA_VERSION)
     throw new ContractError("UNSUPPORTED_VERSION", "board schema " + version + " is not supported");
   throw new ContractError(
     "SCHEMA_UPGRADE_REQUIRED",
     "contracts require board schema v" +
-      BOARD_SCHEMA_VERSION +
+      BOARD_CONTRACT_SCHEMA_VERSION +
       " (current v" +
       version +
       "); stop writers and run: " +

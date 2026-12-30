@@ -132,6 +132,9 @@ const migrations: string[] = [
     currency TEXT NOT NULL, evidence TEXT NOT NULL, recorded_by TEXT NOT NULL, recorded_role TEXT NOT NULL,
     recorded_generation INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(project, org, action)
   );
+`,
+  // v5 -> v6: membership runtime tables (#3). v5 is released (v1.0.5) and never changes.
+  `
   CREATE TABLE IF NOT EXISTS member_bindings(
     project TEXT NOT NULL, org TEXT NOT NULL, agent TEXT NOT NULL,
     session TEXT, display_name TEXT NOT NULL, scope TEXT NOT NULL, updated_at INTEGER NOT NULL,
@@ -152,7 +155,11 @@ const migrations: string[] = [
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
 export const BOARD_DEFAULT_SCHEMA_VERSION = 4;
-/** Contract schema; reached only through an explicit Store.migrate call. */
+/** Contract schema (v1.0.5); contracts work on every explicitly migrated version from here on. */
+export const BOARD_CONTRACT_SCHEMA_VERSION = 5;
+/** Membership schema; reached only through an explicit Store.migrate call. */
+export const BOARD_MEMBERSHIP_SCHEMA_VERSION = 6;
+/** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 
 export interface StoreMigrationInfo {
@@ -164,6 +171,14 @@ export interface StoreMigrationInfo {
 
 export interface MigrateOptions {
   backupFile?: string;
+  /** Target schema version (4..latest). Defaults to the latest version. */
+  to?: number;
+}
+
+export interface StoreRollbackInfo {
+  from: number;
+  to: number;
+  backup: string;
 }
 
 function quote(value: string) {
@@ -283,68 +298,121 @@ function createSnapshot(db: Database, destination: string, mode: number): boolea
   }
 }
 
+function targetVersion(options: MigrateOptions) {
+  const target = options.to ?? BOARD_SCHEMA_VERSION;
+  if (!Number.isInteger(target) || target < BOARD_DEFAULT_SCHEMA_VERSION || target > BOARD_SCHEMA_VERSION)
+    throw Error(
+      "invalid target schema version " +
+        String(target) +
+        "; expected an integer from " +
+        BOARD_DEFAULT_SCHEMA_VERSION +
+        " to " +
+        BOARD_SCHEMA_VERSION,
+    );
+  return target;
+}
+
+function dataVersionOf(db: Database) {
+  return (db.query("PRAGMA data_version").get() as { data_version: number }).data_version;
+}
+
+/** Snapshot the database at its current version, never overwriting an existing snapshot. */
+function snapshotBefore(
+  db: Database,
+  path: string,
+  version: number,
+  backupFile: string | undefined,
+): string {
+  const base = backupFile ?? path + ".v" + version + ".bak";
+  const target = canonical(path);
+  let cached: string | undefined;
+  const content = () => (cached ??= db.transaction(() => snapshotContent(db)).deferred());
+  for (let n = 0; ; n++) {
+    const candidate = n === 0 ? base : base + "." + n;
+    const c = canonical(candidate);
+    if ([target, target + "-wal", target + "-shm", target + "-journal"].includes(c))
+      throw Error("backup path must differ from database");
+    if (!present(candidate) && createSnapshot(db, candidate, statSync(path).mode)) return candidate;
+    if (sameSnapshot(db, candidate, version, content)) return candidate;
+    if (backupFile !== undefined)
+      throw Error(
+        "existing backup differs from the current database and was not overwritten: " +
+          candidate +
+          "; choose another backup file",
+      );
+    if (n >= 1000) throw Error("too many backup snapshots for " + path);
+  }
+}
+
+/** Apply exactly one forward migration (version -> version + 1) in its own transaction. */
+function migrateStep(db: Database, version: number, before: number) {
+  db.transaction(() => {
+    const current = versionOf(db);
+    requireBoard(db, current);
+    if (current !== version || dataVersionOf(db) !== before)
+      throw Error("database changed during migration; stop all writers and retry");
+    db.exec(migrations[version]);
+    db.exec("PRAGMA user_version=" + (version + 1));
+  }).immediate();
+}
+
+/**
+ * Explicit stepwise migration (v4 -> v5 -> v6 ...). Each step snapshots the file first,
+ * named by the version being left (.v4.bak, .v5.bak), then runs in its own transaction.
+ */
 function upgrade(db: Database, path: string | null, options: MigrateOptions): StoreMigrationInfo {
   const version = versionOf(db);
   requireBoard(db, version);
-  if (version === BOARD_SCHEMA_VERSION)
-    return { from: version, to: version, migrated: false, backup: null };
+  const target = targetVersion(options);
+  if (version > target)
+    throw Error(
+      "database is at schema v" +
+        version +
+        ", newer than target v" +
+        target +
+        "; downgrades use rollback with the v" +
+        target +
+        " snapshot",
+    );
+  if (version === target) return { from: version, to: version, migrated: false, backup: null };
+  if (path === null && options.backupFile !== undefined)
+    throw Error("backupFile is not supported for an in-memory board");
 
   let backup: string | null = null;
-  const dataVersion = () =>
-    (db.query("PRAGMA data_version").get() as { data_version: number }).data_version;
-  const before = dataVersion();
-
-  if (path !== null) {
-    const base = options.backupFile ?? path + ".v" + version + ".bak";
-    const target = canonical(path);
-    let cached: string | undefined;
-    const content = () => (cached ??= db.transaction(() => snapshotContent(db)).deferred());
-    for (let n = 0; ; n++) {
-      const candidate = n === 0 ? base : base + "." + n;
-      const c = canonical(candidate);
-      if ([target, target + "-wal", target + "-shm", target + "-journal"].includes(c))
-        throw Error("backup path must differ from database");
-      if (!present(candidate) && createSnapshot(db, candidate, statSync(path).mode)) {
-        backup = candidate;
-        break;
-      }
-      if (sameSnapshot(db, candidate, version, content)) {
-        backup = candidate;
-        break;
-      }
-      if (options.backupFile !== undefined)
-        throw Error(
-          "existing backup differs from the current database and was not overwritten: " +
-            candidate +
-            "; choose another backup file",
-        );
-      if (n >= 1000) throw Error("too many backup snapshots for " + path);
-    }
-  } else if (options.backupFile !== undefined) {
-    throw Error("backupFile is not supported for an in-memory board");
+  let current = version;
+  while (current < target) {
+    const before = dataVersionOf(db);
+    let stepBackup: string | null = null;
+    if (path !== null)
+      stepBackup = snapshotBefore(
+        db,
+        path,
+        current,
+        // An explicit backup file names the snapshot of the starting version only.
+        current === version ? options.backupFile : undefined,
+      );
+    if (backup === null) backup = stepBackup;
+    migrateStep(db, current, before);
+    current = versionOf(db);
   }
-
-  return db
-    .transaction(() => {
-      const current = versionOf(db);
-      if (current === BOARD_SCHEMA_VERSION)
-        return { from: current, to: current, migrated: false, backup: null };
-      requireBoard(db, current);
-      if (current !== version || dataVersion() !== before)
-        throw Error("database changed during migration; stop all writers and retry");
-      for (const migration of migrations.slice(current)) db.exec(migration);
-      db.exec("PRAGMA user_version=" + BOARD_SCHEMA_VERSION);
-      return {
-        from: current,
-        to: BOARD_SCHEMA_VERSION,
-        migrated: true,
-        backup,
-      };
-    })
-    .immediate();
+  return { from: version, to: current, migrated: true, backup };
 }
 
 /** Shared offline restore for board databases and standalone contract ledgers. */
+function boardVersionOfFile(path: string): number | null {
+  if (!existsSync(path)) return null;
+  try {
+    const db = new Database(path, { readonly: true, strict: true });
+    try {
+      return versionOf(db);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function restoreSnapshot(path: string, backupFile: string, kind: "board" | "contracts") {
   if (!existsSync(backupFile)) throw Error("backup file does not exist: " + backupFile);
   const target = canonical(path);
@@ -363,8 +431,16 @@ export function restoreSnapshot(path: string, backupFile: string, kind: "board" 
     if (check?.quick_check !== "ok") throw Error("backup integrity check failed");
     const version = versionOf(snap);
     if (kind === "board") {
-      if (version < 1 || version > BOARD_DEFAULT_SCHEMA_VERSION)
-        throw Error("rollback requires a pre-v5 board snapshot");
+      if (version < 1 || version > BOARD_SCHEMA_VERSION)
+        throw Error("rollback requires a board snapshot of schema v1 to v" + BOARD_SCHEMA_VERSION);
+      const currentVersion = boardVersionOfFile(path);
+      if (currentVersion !== null && version > currentVersion)
+        throw Error(
+          "rollback snapshot is schema v" +
+            version +
+            ", newer than the current database schema v" +
+            currentVersion,
+        );
       const table = snap
         .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
         .get();
@@ -490,7 +566,7 @@ export class Store {
   get path() {
     return this.location;
   }
-  /** Explicitly migrate an existing board database to schema v5. Stop writers first. */
+  /** Explicitly migrate an existing board database stepwise to the latest schema (or options.to). Stop writers first. */
   static migrate(path: string, options: MigrateOptions = {}): StoreMigrationInfo {
     if (path === ":memory:" || path === "")
       throw Error("use board.migrate() for an in-memory board");
@@ -510,6 +586,28 @@ export class Store {
   /** Restore a board database from its pre-migration snapshot. Close writers first. */
   static rollback(path: string, backupFile: string) {
     restoreSnapshot(path, backupFile, "board");
+  }
+  /**
+   * Stepwise rollback to an older schema version using that version's snapshot
+   * (<db>.v<to>.bak, or backupFile). Close writers first.
+   */
+  static rollbackTo(path: string, to: number, backupFile?: string): StoreRollbackInfo {
+    if (!Number.isInteger(to) || to < 1 || to >= BOARD_SCHEMA_VERSION)
+      throw Error("invalid rollback target schema version " + String(to));
+    if (!existsSync(path)) throw Error("board database does not exist: " + path);
+    const from = boardVersionOfFile(path);
+    if (from === null) throw Error("not a board database");
+    if (to >= from)
+      throw Error("rollback target v" + to + " must be older than current schema v" + from);
+    const backup = backupFile ?? path + ".v" + to + ".bak";
+    if (!existsSync(backup)) throw Error("backup file does not exist: " + backup);
+    const snapVersion = boardVersionOfFile(backup);
+    if (snapVersion !== to)
+      throw Error(
+        "rollback snapshot " + backup + " is schema v" + String(snapVersion) + ", expected v" + to,
+      );
+    restoreSnapshot(path, backup, "board");
+    return { from, to, backup };
   }
   close() {
     this.db.close();
