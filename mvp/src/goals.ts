@@ -150,6 +150,7 @@ export class Goals {
       if (!Number.isSafeInteger(n) || n < 1) throw Error("invalid goal policy: " + k);
       this.config[k] = n;
     }
+    if (this.options.contracts !== undefined) this.options.contracts.ledger.requireSchema();
     this.db = new Database(path, { strict: true, create: true });
     try {
       this.db.exec(`
@@ -199,6 +200,10 @@ export class Goals {
       this.db.close();
       throw e;
     }
+  }
+  /** Whether this goal store was configured to use contracts. */
+  get usesContracts() {
+    return this.options.contracts !== undefined;
   }
   close() {
     this.db.close();
@@ -379,6 +384,7 @@ export class Goals {
   }
 
   command(actor: string, text: string, requestId: string): string {
+    if (this.options.contracts !== undefined) this.options.contracts.ledger.requireSchema();
     name(actor);
     name(requestId);
     text = text.trim();

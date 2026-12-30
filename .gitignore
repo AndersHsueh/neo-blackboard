@@ -14,3 +14,6 @@
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
+*.sqlite.v*.bak
+*.sqlite.v*.bak.*
+.data/

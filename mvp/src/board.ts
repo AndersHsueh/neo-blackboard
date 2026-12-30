@@ -1,6 +1,6 @@
 import * as supervision from "./supervision";
 import type { Fact, Grant, Job, Mode, Result, Subscription, TurnContext } from "./types";
-import { Store, type Options as StoreOptions } from "./storage";
+import { Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
 import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
 import * as router from "./router";
@@ -32,7 +32,8 @@ export interface BoardOptions extends StoreOptions {
 // Privileged host API. Only Input crosses the process boundary.
 export class Board {
   private s: Store;
-  readonly contracts: ContractsV2;
+  private attachedContracts?: ContractsV2;
+  private readonly contractOptions: { leaseMs?: number; now?: () => number };
   private turns = new WeakMap<Job, inbox.PendingTurn>();
   private listeners = new Set<() => void>();
   private watcher?: FSWatcher;
@@ -41,11 +42,29 @@ export class Board {
     readonly project: string,
     options: BoardOptions = {},
   ) {
-    this.s = new Store(path, name(project), options);
-    this.contracts = ContractsV2.attach(this.s, {
-      leaseMs: options.contractLeaseMs,
-      now: options.now,
+    const { contractLeaseMs, now, ...storeOptions } = options;
+    this.s = new Store(path, name(project), storeOptions);
+    this.contractOptions = { leaseMs: contractLeaseMs, now };
+  }
+  /** Contract access requires an explicit migration to board schema v5. */
+  get contracts(): ContractsV2 {
+    if (this.attachedContracts) {
+      this.attachedContracts.requireSchema();
+      return this.attachedContracts;
+    }
+    this.attachedContracts = ContractsV2.attach(this.s, {
+      leaseMs: this.contractOptions.leaseMs,
+      now: this.contractOptions.now,
     });
+    return this.attachedContracts;
+  }
+  /** Explicit v4 -> v5 migration of an existing database file. */
+  static migrate(dbPath: string, options: MigrateOptions = {}) {
+    return Store.migrate(dbPath, options);
+  }
+  /** Explicit migration of this open board, including in-memory boards. */
+  migrate(options: MigrateOptions = {}) {
+    return this.s.migrate(options);
   }
   get schemaVersion() {
     return this.s.schemaVersion;

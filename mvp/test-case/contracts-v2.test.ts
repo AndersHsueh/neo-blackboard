@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import * as OldStorage from "./fixtures/storage-v1.0.4";
+import { Store } from "../src/storage";
 import { Board } from "../src/board";
 import { Goals } from "../src/goals";
 import { neoMailbox, online, Room } from "../src/neo/room";
 import {
+  ContractError,
   ContractsV2,
   type Capability,
   type DispatchInput,
@@ -656,6 +659,8 @@ test("integrated Board + Goals + Room: simulated order flows end-to-end with sep
   const modules = await neoMailbox();
   let clock = 2_000_000;
   const board = new Board(boardPath, "orders", { contractLeaseMs: 60_000, now: () => clock });
+  expect(board.schemaVersion).toBe(4);
+  expect(Board.migrate(boardPath).to).toBe(5);
   const goals = new Goals(goalsPath, {
     now: () => clock,
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -868,6 +873,8 @@ test("integrated Board + Goals + Room: forged project and revoked generation are
   const mailRoot = join(dir, "mail");
   const modules = await neoMailbox();
   const board = new Board(boardPath, "orders");
+  expect(board.schemaVersion).toBe(4);
+  expect(Board.migrate(boardPath).to).toBe(5);
   const evilBoard = new Board(boardPath, "evil");
   const goals = new Goals(goalsPath, {
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -987,112 +994,459 @@ test("integrated Board + Goals + Room: forged project and revoked generation are
   }
 });
 
-test("legacy v4 board.sqlite copy upgrades to v5, preserves history, is idempotent, rolls back cleanly, and upgrades again", () => {
+function inspectBoard(path: string) {
+  const db = new Database(path, { readonly: true, strict: true });
+  try {
+    const { user_version } = db.query("PRAGMA user_version").get() as {
+      user_version: number;
+    };
+    const contracts = (
+      db
+        .query("SELECT name FROM sqlite_master WHERE name LIKE 'contract_%' ORDER BY name")
+        .all() as { name: string }[]
+    ).map((r) => r.name);
+    const schema = db.query("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all();
+    return { version: user_version, contracts, schema };
+  } finally {
+    db.close();
+  }
+}
+
+function runCli(...args: string[]) {
+  const p = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../migrate.ts"), ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    code: p.exitCode,
+    out: p.stdout.toString(),
+    err: p.stderr.toString(),
+  };
+}
+
+function seedLegacy(path: string) {
+  const old = new OldStorage.Store(path, "orders", {});
+  try {
+    const alice = { agent: "alice", read: ["room"], publish: ["room"] };
+    const bob = { agent: "bob", read: ["room"], publish: ["room"] };
+    old.write(() => {
+      for (const g of [alice, bob])
+        old.run(
+          "INSERT INTO agents(project,agent,mode,config) VALUES ('orders',?,'active',?)",
+          g.agent,
+          JSON.stringify(g),
+        );
+      const id = "legacy-order-001";
+      const fact = {
+        id,
+        project: "orders",
+        author: "alice",
+        workflow: id,
+        parents: [],
+        depth: 0,
+        createdAt: 1000,
+        topic: "room",
+        type: "order",
+        summary: "legacy-order-001",
+      };
+      old.run(
+        "INSERT INTO events(project,id,author,workflow,request,fact) VALUES ('orders',?,'alice',?,'legacy',?)",
+        id,
+        id,
+        JSON.stringify(fact),
+      );
+      old.run(
+        "INSERT INTO jobs(id,project,agent,workflow,dedup,inputs,state,attempt,due) VALUES ('legacy-job','orders','bob',?,'legacy',?,'ready',0,0)",
+        id,
+        JSON.stringify([id]),
+      );
+      old.run("UPDATE events SET routed=1 WHERE id=?", id);
+      old.record("publish", "alice", id, "order");
+    });
+  } finally {
+    old.close();
+  }
+  return { id: "legacy-order-001", workflow: "legacy-order-001" };
+}
+
+test("opening v4 boards keeps v4 and remains usable by v1.0.4 code", () => {
+  const dir = mkdtempSync(join(tmpdir(), "board-v4-open-"));
+  const seed = join(dir, "old.sqlite");
+  const path = join(dir, "copy.sqlite");
+  try {
+    const git = Bun.spawnSync(
+      ["git", "show", "35602fe5dc9ea2a0482d02c1b684ff3fcf64c8d6:mvp/src/storage.ts"],
+      { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+    );
+    // Shallow clones and source archives still contain the committed v1.0.4 fixture.
+    if (git.exitCode === 0)
+      expect(readFileSync(join(import.meta.dir, "fixtures/storage-v1.0.4.ts"), "utf8")).toBe(
+        git.stdout.toString(),
+      );
+
+    seedLegacy(seed);
+    copyFileSync(seed, path);
+    const before = inspectBoard(path);
+    expect(before.version).toBe(4);
+
+    const board = new Board(path, "orders");
+    try {
+      expect(board.schemaVersion).toBe(4);
+      expect(board.migration).toEqual({
+        from: 4,
+        to: 4,
+        migrated: false,
+        backup: null,
+      });
+      expect(board.history().map((f) => f.id)).toEqual(["legacy-order-001"]);
+      const job = board.claim("bob")!;
+      expect(job.inputs[0].id).toBe("legacy-order-001");
+      expect(board.complete(job)).toBe(true);
+      board.publish(
+        "alice",
+        { topic: "room", type: "order", summary: "written by new code" },
+        "new",
+      );
+      expect(inspectBoard(path)).toEqual(before);
+      expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
+    } finally {
+      board.close();
+    }
+
+    const store = new Store(path, "orders", {});
+    try {
+      expect(store.schemaVersion).toBe(4);
+    } finally {
+      store.close();
+    }
+
+    const old = new OldStorage.Store(path, "orders", {});
+    try {
+      const events = old.all<{ fact: string }>(
+        "SELECT fact FROM events WHERE project='orders' ORDER BY seq",
+      );
+      expect(events.map((e) => JSON.parse(e.fact).summary)).toEqual([
+        "legacy-order-001",
+        "written by new code",
+      ]);
+      expect(
+        old.one<{ state: string }>("SELECT state FROM jobs WHERE id='legacy-job'")?.state,
+      ).toBe("done");
+      old.record("publish", "alice", "legacy-order-001", "written by old code");
+    } finally {
+      old.close();
+    }
+    expect(inspectBoard(path)).toEqual(before);
+    expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
+
+    // New file-backed and in-memory boards also start at v4.
+    const freshPath = join(dir, "fresh.sqlite");
+    const fresh = new Board(freshPath, "orders");
+    expect(fresh.schemaVersion).toBe(4);
+    fresh.close();
+    const oldFresh = new OldStorage.Store(freshPath, "orders", {});
+    oldFresh.close();
+    const memory = new Board(":memory:", "orders");
+    try {
+      expect(memory.schemaVersion).toBe(4);
+      expect(() => memory.contracts).toThrow("SCHEMA_UPGRADE_REQUIRED");
+      expect(memory.migrate()).toEqual({
+        from: 4,
+        to: 5,
+        migrated: true,
+        backup: null,
+      });
+      expect(
+        memory.contracts.createOrganization({
+          v: 2,
+          project: "orders",
+          org: "shop",
+          by: "founder",
+          roles: ROLES,
+        }).contract,
+      ).toBe("create");
+      expect(memory.migrate().migrated).toBe(false);
+    } finally {
+      memory.close();
+    }
+    expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v4 boards reject enabling contracts through Board, Goals and Room without upgrading", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "board-v4-contract-"));
+  const path = join(dir, "board.sqlite");
+  const goalsPath = join(dir, "goals.sqlite");
+  const board = new Board(path, "orders");
+  const modules = await neoMailbox();
+  try {
+    const before = inspectBoard(path);
+    const expectUpgrade = (fn: () => unknown) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(ContractError);
+      const error = caught as ContractError;
+      expect(error.code).toBe("SCHEMA_UPGRADE_REQUIRED");
+      expect(error.message).toContain("migrate.ts");
+      expect(error.message).toContain("upgrade");
+      expect(error.message).toContain(path);
+    };
+    expectUpgrade(() => board.contracts);
+    expectUpgrade(() => {
+      new Goals(goalsPath, {
+        contracts: { ledger: board.contracts, project: "orders", org: "shop" },
+      });
+    });
+
+    // A retained ledger must also refuse GoalOptions.contracts after its schema is v4.
+    new Board(join(dir, "other.sqlite"), "orders").close();
+    Board.migrate(join(dir, "other.sqlite"));
+    const other = new Board(join(dir, "other.sqlite"), "orders");
+    try {
+      const ledger = other.contracts;
+      const raw = new Database(join(dir, "other.sqlite"));
+      try {
+        raw.exec("PRAGMA user_version=4");
+        expectUpgradeOther(() => {
+          new Goals(goalsPath, {
+            contracts: { ledger, project: "orders", org: "shop" },
+          });
+        });
+        raw.exec("PRAGMA user_version=5");
+        const goals = new Goals(join(dir, "enabled-goals.sqlite"), {
+          contracts: { ledger, project: "orders", org: "shop" },
+        });
+        raw.exec("PRAGMA user_version=4");
+        try {
+          expectUpgradeOther(() => goals.command("alice", "GOPEN g1 test", "req1"));
+        } finally {
+          goals.close();
+          raw.exec("PRAGMA user_version=5");
+        }
+      } finally {
+        raw.close();
+      }
+    } finally {
+      other.close();
+    }
+    expect(existsSync(goalsPath)).toBe(false);
+
+    const mailRoot = join(dir, "mail");
+    expectUpgrade(
+      () =>
+        new Room(modules, mailRoot, board, "Room", "bridge", [], () => {}, 60, {
+          contractOrg: "shop",
+        }),
+    );
+    expect(board.status().agents).toHaveLength(0);
+    expect(inspectBoard(path)).toEqual(before);
+    expect(
+      readdirSync(dir).filter((f) => f.startsWith("board.sqlite") && f.includes(".bak")),
+    ).toEqual([]);
+
+    // Legacy Goals and Room continue to work on the same v4 board.
+    const goals = new Goals(goalsPath);
+    const room = new Room(modules, mailRoot, board, "Room", "bridge", [], () => {}, 60, { goals });
+    try {
+      expect(goals.command("alice", "GOPEN legacy legacy goal", "legacy")).toContain("ACTIVE");
+      expect(board.schemaVersion).toBe(4);
+    } finally {
+      room.close();
+      goals.close();
+    }
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function expectUpgradeOther(fn: () => unknown) {
+  expect(fn).toThrow("SCHEMA_UPGRADE_REQUIRED");
+}
+
+test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, is idempotent, rolls back cleanly, and upgrades again", () => {
   const dir = mkdtempSync(join(tmpdir(), "board-v4-mig-"));
   const seedPath = join(dir, "seed-v4.sqlite");
-  const copyPath = join(dir, "copy-board.sqlite");
-  const backupPath = join(dir, "copy-board.v4.bak");
+  const copyPath = join(dir, "copy board.sqlite");
+  const backupPath = copyPath + ".v4.bak";
 
   try {
-    // 1. Create a realistic v4 board database (without any contract_* tables)
-    const seed = new Board(seedPath, "orders");
-    seed.register({ agent: "alice", read: ["room"], publish: ["room"] });
-    seed.register({ agent: "bob", read: ["room"], publish: ["room"] });
-    seed.subscribe({ agent: "bob", name: "orders", all: [{ topic: "room", type: "order" }] });
-    const legacyEvent = seed.publish("alice", { topic: "room", type: "order", summary: "legacy-order-001" }, "leg-1");
-    seed.dispatch();
-    const job = seed.claim("bob")!;
-    seed.complete(job);
-    seed.close();
-
-    // Downgrade seed to pure v4 schema (drop v5 contract_* tables and set PRAGMA user_version=4)
-    const rawSeed = new Database(seedPath, { strict: true });
-    rawSeed.exec(`
-      DROP INDEX IF EXISTS contract_live_appointment;
-      DROP TABLE IF EXISTS contract_outcomes;
-      DROP TABLE IF EXISTS contract_reviews;
-      DROP TABLE IF EXISTS contract_submissions;
-      DROP TABLE IF EXISTS contract_attempts;
-      DROP TABLE IF EXISTS contract_actions;
-      DROP TABLE IF EXISTS contract_tasks;
-      DROP TABLE IF EXISTS contract_appointments;
-      DROP TABLE IF EXISTS contract_orgs;
-      PRAGMA user_version=4;
-    `);
-    rawSeed.close();
-
-    // Work strictly on a copy of the legacy database (never mutate the original)
+    const legacyEvent = seedLegacy(seedPath);
+    const seedBefore = readFileSync(seedPath);
+    // Work strictly on a copy of the legacy database (never mutate the original).
     copyFileSync(seedPath, copyPath);
+    const v4 = inspectBoard(copyPath);
 
-    // 2. Upgrade copy from v4 -> v5
-    const upgraded = new Board(copyPath, "orders", { backupFile: backupPath });
-    expect(upgraded.migration).toEqual({ from: 4, to: 5, migrated: true, backup: backupPath });
-    expect(existsSync(backupPath)).toBe(true);
+    const initial = new Board(copyPath, "orders");
+    const job = initial.claim("bob")!;
+    initial.complete(job);
+    initial.close();
 
-    // Pre-migration backup is still a valid v4 database
-    const bakDb = new Database(backupPath, { readonly: true, strict: true });
-    expect(bakDb.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
-    bakDb.close();
-
-    // All historical v4 events, jobs and audit entries remain readable
-    const history = upgraded.facts("bob");
-    expect(history.map((f) => f.id)).toEqual([legacyEvent.id]);
-    expect(history[0].summary).toBe("legacy-order-001");
-    expect(upgraded.status().jobs[0].state).toBe("done");
-    expect(upgraded.audit().length).toBeGreaterThanOrEqual(3);
-
-    // New v2 contracts can immediately reference historical v4 events
-    upgraded.contracts.createOrganization({
-      v: 2,
-      project: "orders",
-      org: "shop",
-      by: "founder",
-      roles: { lead: ["dispatch"], maker: ["submit"] },
+    // 1. Explicit migration through the CLI.
+    const migrated = runCli("upgrade", copyPath, "--backup", backupPath);
+    expect(migrated.code).toBe(0);
+    expect(JSON.parse(migrated.out)).toEqual({
+      from: 4,
+      to: 5,
+      migrated: true,
+      backup: backupPath,
     });
-    const lead = upgraded.contracts.appoint({ v: 2, project: "orders", org: "shop", by: "founder", role: "lead", agent: "alice" });
-    upgraded.contracts.appoint({ v: 2, project: "orders", org: "shop", by: "founder", role: "maker", agent: "bob" });
-    const disp = upgraded.contracts.dispatch({
-      v: 2,
-      project: "orders",
-      org: "shop",
-      actor: { agent: "alice", role: "lead", generation: lead.generation },
-      action: "legacy-followup-1",
-      task: "t-leg-1",
-      title: "Follow up legacy order",
-      role: "maker",
-      event: legacyEvent.id,
+    const backupBytes = readFileSync(backupPath);
+    expect(inspectBoard(copyPath).version).toBe(5);
+    expect(inspectBoard(copyPath).contracts).toContain("contract_orgs");
+    expect(inspectBoard(backupPath)).toEqual(v4);
+    expect(() => new OldStorage.Store(copyPath, "orders", {})).toThrow(
+      "unsupported schema version",
+    );
+
+    const upgraded = new Board(copyPath, "orders");
+    try {
+      expect(upgraded.schemaVersion).toBe(5);
+      const history = upgraded.facts("bob");
+      expect(history.map((f) => f.id)).toEqual([legacyEvent.id]);
+      expect(history[0].summary).toBe("legacy-order-001");
+      expect(upgraded.status().jobs[0].state).toBe("done");
+      expect(upgraded.audit().length).toBeGreaterThanOrEqual(1);
+
+      upgraded.contracts.createOrganization({
+        v: 2,
+        project: "orders",
+        org: "shop",
+        by: "founder",
+        roles: { lead: ["dispatch"], maker: ["submit"] },
+      });
+      const lead = upgraded.contracts.appoint({
+        v: 2,
+        project: "orders",
+        org: "shop",
+        by: "founder",
+        role: "lead",
+        agent: "alice",
+      });
+      upgraded.contracts.appoint({
+        v: 2,
+        project: "orders",
+        org: "shop",
+        by: "founder",
+        role: "maker",
+        agent: "bob",
+      });
+      const disp = upgraded.contracts.dispatch({
+        v: 2,
+        project: "orders",
+        org: "shop",
+        actor: { agent: "alice", role: "lead", generation: lead.generation },
+        action: "legacy-followup-1",
+        task: "t-leg-1",
+        title: "Follow up legacy order",
+        role: "maker",
+        event: legacyEvent.id,
+      });
+      expect(disp.workflow).toBe(legacyEvent.workflow);
+      upgraded.publish(
+        "alice",
+        { topic: "room", type: "order", summary: "after migration" },
+        "post-migration",
+      );
+    } finally {
+      upgraded.close();
+    }
+
+    // 2. Repeated migration is a no-op and preserves the snapshot.
+    expect(Board.migrate(copyPath, { backupFile: backupPath })).toEqual({
+      from: 5,
+      to: 5,
+      migrated: false,
+      backup: null,
     });
-    expect(disp.workflow).toBe(legacyEvent.workflow);
-    upgraded.close();
+    const repeated = runCli("upgrade", copyPath);
+    expect(repeated.code).toBe(0);
+    expect(JSON.parse(repeated.out).migrated).toBe(false);
+    expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
 
-    // 3. Repeated upgrade is idempotent and preserves both history and v2 contract rows
-    const backupMtimeBefore = new Database(backupPath, { readonly: true }).query("PRAGMA user_version").get();
-    const reopened = new Board(copyPath, "orders", { backupFile: backupPath });
-    expect(reopened.migration).toEqual({ from: 5, to: 5, migrated: false, backup: null });
-    expect(reopened.facts("bob")[0].id).toBe(legacyEvent.id);
-    expect(reopened.contracts.report("orders", "shop", "legacy-followup-1").event).toBe(legacyEvent.id);
-    reopened.close();
-    expect(new Database(backupPath, { readonly: true }).query("PRAGMA user_version").get()).toEqual(backupMtimeBefore);
+    const reopened = new Board(copyPath, "orders");
+    try {
+      expect(reopened.schemaVersion).toBe(5);
+      expect(reopened.contracts.report("orders", "shop", "legacy-followup-1").event).toBe(
+        legacyEvent.id,
+      );
+    } finally {
+      reopened.close();
+    }
 
-    // 4. Rollback drill restores exact v4 state (user_version=4, no contract_* tables, history intact)
+    // An invalid rollback snapshot must leave the current database untouched.
+    const invalid = join(dir, "invalid.bak");
+    writeFileSync(invalid, "not a sqlite database");
+    expect(() => Board.rollback(copyPath, invalid)).toThrow();
+    expect(inspectBoard(copyPath).version).toBe(5);
+
+    // 3. Roll back to the snapshot.
     Board.rollback(copyPath, backupPath);
-    const rolledBack = new Database(copyPath, { readonly: true, strict: true });
-    expect(rolledBack.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
-    const v5Tables = rolledBack
-      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'contract_%'")
-      .all();
-    expect(v5Tables).toHaveLength(0);
-    const legacyRow = rolledBack
-      .query<{ id: string }, [string]>("SELECT id FROM events WHERE id=?")
-      .get(legacyEvent.id);
-    expect(legacyRow?.id).toBe(legacyEvent.id);
+    expect(inspectBoard(copyPath)).toEqual(v4);
+    expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
+    const old = new OldStorage.Store(copyPath, "orders", {});
+    try {
+      expect(old.all("SELECT id FROM events WHERE project='orders'").length).toBe(1);
+    } finally {
+      old.close();
+    }
+    const rolledBack = new Board(copyPath, "orders");
+    expect(rolledBack.schemaVersion).toBe(4);
+    expect(() => rolledBack.contracts).toThrow("SCHEMA_UPGRADE_REQUIRED");
     rolledBack.close();
 
-    // 5. Re-upgrading after rollback succeeds cleanly again
-    const reUpgraded = new Board(copyPath, "orders", { backupFile: backupPath });
-    expect(reUpgraded.migration).toEqual({ from: 4, to: 5, migrated: true, backup: backupPath });
+    // 4. Re-upgrade; the existing identical snapshot is reused unchanged.
+    expect(Board.migrate(copyPath)).toEqual({
+      from: 4,
+      to: 5,
+      migrated: true,
+      backup: backupPath,
+    });
+    expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
+    const reUpgraded = new Board(copyPath, "orders");
     expect(reUpgraded.facts("bob")[0].id).toBe(legacyEvent.id);
+    expect(reUpgraded.contracts).toBeDefined();
     reUpgraded.close();
+
+    // 5. If old code writes after a rollback, preserve the earlier snapshot and take a new one.
+    expect(runCli("rollback", copyPath, "--backup", backupPath).code).toBe(0);
+    const legacyWriter = new OldStorage.Store(copyPath, "orders", {});
+    legacyWriter.record("publish", "alice", legacyEvent.id, "after rollback");
+    legacyWriter.close();
+
+    expect(() => Board.migrate(copyPath, { backupFile: backupPath })).toThrow(
+      "was not overwritten",
+    );
+    expect(inspectBoard(copyPath).version).toBe(4);
+    const again = Board.migrate(copyPath);
+    expect(again).toEqual({
+      from: 4,
+      to: 5,
+      migrated: true,
+      backup: backupPath + ".1",
+    });
+    expect(readFileSync(backupPath).equals(backupBytes)).toBe(true);
+    const latest = new Database(backupPath + ".1", { readonly: true });
+    try {
+      expect(
+        latest.query("SELECT detail FROM audit_log WHERE detail='after rollback'").all(),
+      ).toHaveLength(1);
+    } finally {
+      latest.close();
+    }
+
+    // Invalid targets are not created or modified.
+    const missing = join(dir, "missing.sqlite");
+    expect(runCli("upgrade", missing).code).not.toBe(0);
+    expect(existsSync(missing)).toBe(false);
+    expect(runCli("upgrade", invalid).code).not.toBe(0);
+    expect(readFileSync(seedPath).equals(seedBefore)).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

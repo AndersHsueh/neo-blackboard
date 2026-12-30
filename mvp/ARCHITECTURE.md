@@ -166,7 +166,7 @@ flowchart LR
 
 ## 组织、任务、执行尝试与业务动作契约（v2）
 
-[contracts-v2.ts](../mvp/src/contracts-v2.ts) 定义带版本的**创建、任命、派发、提交、验收、撤权**六类契约（每份契约必须带 `v: 2`；`v: 1` 及未知版本一律拒绝写入，`UNSUPPORTED_VERSION`；旧记录只作为只读历史保留）。白板存储 [storage.ts](../mvp/src/storage.ts) 升级至 **schema v5**，在白板主库内新增 8 张 `contract_*` 表，由 `board.contracts` 直接附着在同一 SQLite 连接上并写入白板 `audit_log`；同时保留独立契约库模式（兼容旧 v1 契约库迁移）。[goals.ts](../mvp/src/goals.ts)（通过可选 `contracts` 绑定）在 `CLAIM/SUBMIT/ACCEPT/REJECT` 时校验实时任命代次并同步写入提交与审阅记录；[room.ts](../mvp/src/neo/room.ts)（通过可选 `contractOrg`）在成员收到 Neo 投递回执完成 `board.complete` 时自动记录契约投递 ACK，并拦截已撤权成员的写命令。
+[contracts-v2.ts](../mvp/src/contracts-v2.ts) 定义带版本的**创建、任命、派发、提交、验收、撤权**六类契约（每份契约必须带 `v: 2`；`v: 1` 及未知版本一律拒绝写入，`UNSUPPORTED_VERSION`；旧记录只作为只读历史保留）。白板存储 [storage.ts](../mvp/src/storage.ts) 默认仍使用 **schema v4**；显式升级到 **schema v5** 后，在白板主库内新增 8 张 `contract_*` 表，由 `board.contracts` 直接附着在同一 SQLite 连接上并写入白板 `audit_log`；同时保留独立契约库模式（兼容旧 v1 契约库迁移）。[goals.ts](../mvp/src/goals.ts)（通过可选 `contracts` 绑定）在 `CLAIM/SUBMIT/ACCEPT/REJECT` 时校验实时任命代次并同步写入提交与审阅记录；[room.ts](../mvp/src/neo/room.ts)（通过可选 `contractOrg`）在成员收到 Neo 投递回执完成 `board.complete` 时自动记录契约投递 ACK，并拦截已撤权成员的写命令。
 
 ### 标识与其签发方
 
@@ -195,13 +195,36 @@ flowchart LR
 
 ### 错误码与兼容策略
 
-错误统一抛 `ContractError`，消息前缀即错误码：`INVALID_CONTRACT`、`UNSUPPORTED_VERSION`、`PROJECT_MISMATCH`、`UNKNOWN_ORG`、`UNKNOWN_ROLE`、`UNKNOWN_AGENT`、`UNKNOWN_EVENT`、`WORKFLOW_MISMATCH`、`UNKNOWN_TASK`、`UNKNOWN_ACTION`、`STALE_GENERATION`、`FORBIDDEN`、`ACTION_CONFLICT`、`TASK_CONFLICT`、`STATE_CONFLICT`、`LEASE_INVALID`、`STALE_VERSION`、`SELF_REVIEW`、`NOT_ACCEPTED`、`OUTCOME_CONFLICT`。兼容策略：白板主库用 `PRAGMA user_version` 管理（由 v4 升级到 v5，新增 `contract_*` 表，不改动既有 11 张白板表），独立契约库用独立 `PRAGMA user_version` 管理（当前 v2）；比当前更新的文件一律拒绝打开（fail closed）；旧白板库 v4 的历史 `events`/`jobs`/`audit_log` 与旧独立契约库 v1 的历史行（无 `action/attempt_id/generation/actor_generation`）原样保留可读，`history()` 对 v1 行标记 `legacy: true`。
+错误统一抛 `ContractError`，消息前缀即错误码：`SCHEMA_UPGRADE_REQUIRED`、`INVALID_CONTRACT`、`UNSUPPORTED_VERSION`、`PROJECT_MISMATCH`、`UNKNOWN_ORG`、`UNKNOWN_ROLE`、`UNKNOWN_AGENT`、`UNKNOWN_EVENT`、`WORKFLOW_MISMATCH`、`UNKNOWN_TASK`、`UNKNOWN_ACTION`、`STALE_GENERATION`、`FORBIDDEN`、`ACTION_CONFLICT`、`TASK_CONFLICT`、`STATE_CONFLICT`、`LEASE_INVALID`、`STALE_VERSION`、`SELF_REVIEW`、`NOT_ACCEPTED`、`OUTCOME_CONFLICT`。兼容策略：白板主库用 `PRAGMA user_version` 管理（默认 v4，仅显式升级到 v5，新增 `contract_*` 表，不改动既有 11 张白板表），独立契约库用独立 `PRAGMA user_version` 管理（当前 v2）；比当前更新的文件一律拒绝打开（fail closed）；旧白板库 v4 的历史 `events`/`jobs`/`audit_log` 与旧独立契约库 v1 的历史行（无 `action/attempt_id/generation/actor_generation`）原样保留可读，`history()` 对 v1 行标记 `legacy: true`。
 
 ### 迁移与回退
 
 提供两条可演练的迁移与回退路径（均须先在副本上演练，不得假设生产库可重建）：
 
-1. **白板主库 v4 → v5（`storage.ts` / `Board`）**：打开旧白板库（`0 < user_version < 5`）前，在事务外用 `VACUUM INTO` 生成一致快照（默认 `<board.sqlite>.v<from>.bak`，可用 `backupFile` 指定，已存在时不覆盖），随后在单一 `BEGIN IMMEDIATE` 事务内追加 8 张 `contract_*` 表和 `contract_live_appointment` 索引并将 `PRAGMA user_version` 置为 5。重复打开已是 v5 的库时幂等不迁移。回退路径：停止所有白板写入进程并关闭连接 → 调用 `Board.rollback(path, backupFile)`（或用备份快照覆盖主库并删除 `-wal`/`-shm`）→ 库恢复为 v4，所有历史数据无损，旧程序可直接读取，新程序再次打开可重跑迁移。
+1. **白板主库 v4 → v5（`storage.ts` / `Board`）**：`new Board()` 和 `new Store()` 打开已有 v4 库时保持 v4，不创建 `contract_*` 表，也不生成 `.v4.bak`。新建的空库（包括内存库）同样创建为 v4，以便 v1.0.4 可以直接打开；v4 之前的老库仍按 v1.0.4 的原有规则升级到 v4。因此 Oracle 上运行到 2027-01-05 的 v1.0.4 实验不会因新代码打开库而失效。独立契约库的行为见下一条。
+
+   v4 库上访问 `board.contracts`、传入 `GoalOptions.contracts` 或 `RoomOptions.contractOrg` 都会抛出 `SCHEMA_UPGRADE_REQUIRED`，错误信息包含迁移命令；不会自动升级，也不会静默降级为不带契约的流程。
+
+   迁移前停止所有写入进程并关闭连接。在仓库根目录执行：
+
+   ```bash
+   bun mvp/migrate.ts status /path/to/board.sqlite
+   bun mvp/migrate.ts upgrade /path/to/board.sqlite
+   bun mvp/migrate.ts upgrade /path/to/board.sqlite --backup /path/to/custom.bak
+   bun mvp/migrate.ts rollback /path/to/board.sqlite --backup /path/to/board.sqlite.v4.bak
+   ```
+
+   对应 API：`Board.migrate(dbPath, { backupFile? })`。已打开的实例可用 `board.migrate({ backupFile? })`，内存库只能用这个实例方法，且不生成磁盘快照。迁移不会创建不存在的数据库文件，也不会改动独立契约库。
+
+   文件库先用 `VACUUM INTO` 生成一致快照，默认路径为 `<board.sqlite>.v4.bak`，再在单一 `BEGIN IMMEDIATE` 事务内追加 8 张 `contract_*` 表和 `contract_live_appointment` 索引，将 `PRAGMA user_version` 设为 5。迁移期间若检测到其他连接写入，事务会中止。重复迁移已是 v5 的库不改动数据，也不覆盖快照。已有快照一律不覆盖：若已有快照与当前库内容一致则复用；内容不同时，默认路径会另存为 `<board.sqlite>.v4.bak.1`、`.2` 等，显式指定的 `backupFile` 则会报错。以命令输出中的 `backup` 字段为准。
+
+   **回退步骤**：
+   1. 停止所有读写该库的进程并关闭连接。如需保留升级后写入的数据，先用 SQLite 一致性备份另存当前 v5 库。
+   2. 执行上面的 `rollback` 命令，或调用 `Board.rollback(path, backupFile)`，使用最近一次升级返回的快照。也可以手动恢复：`rm -f "<board.sqlite>-wal" "<board.sqlite>-shm" && cp "<备份文件>" "<board.sqlite>"`。若升级后启用过契约并写入了 `goals.sqlite`，同时恢复升级前的目标库副本；建议迁移前一并备份所有相关文件。
+   3. 运行 `bun mvp/migrate.ts status <board.sqlite>`，确认版本为 4，再启动 v1.0.4。新代码重新打开恢复后的库仍保持 v4，需要时再显式迁移。
+
+   回退会丢弃快照之后写入该库的数据；快照本身的历史数据保持不变。
+
 2. **独立契约库 v1 → v2（`ContractsV2`）**：把单行 `roles` 重建为按代次保存的 `appointments`（保留 generation 1），对 `tasks/submissions/reviews` 只做末列追加，再新建 `actions/attempts/outcomes`。迁移前用 `VACUUM INTO` 生成一致快照（默认 `<db>.v1.bak`，可用 `backupFile` 指定）；回退调用 `ContractsV2.rollback(path, backupFile)`。
 
 两条路径的完整演练见 [contracts-v2.test.ts](../mvp/test-case/contracts-v2.test.ts)。在线验证（真实模型/远端服务）不纳入离线套件；如需进行须单独记录版本、输入、结果与人工介入，不公开凭证与原始私有会话。
@@ -209,7 +232,7 @@ flowchart LR
 ## 升级与排障
 
 - 增加角色只需注册授权、声明订阅并绑定 Handler。增加模型后端只实现 Handler。业务事件和调度器相互独立。新增触发语义须先写出任务去重键、输入顺序、重放范围和失败行为。
-- 白板 SQLite schema 为 v4。v1 定义事件、订阅、任务与审计，v2 增加修订关系和活跃任务索引，v3 保存项目和角色的私有会话检查点指针，v4 增加命令计数和告警去重记录。旧事实缺 version 时按第一版处理。项目策略在首次创建时保存，重新打开时显式冲突会报错。升级前停止写入者并用 SQLite 一致性备份，先在副本上执行迁移与恢复测试。旧程序拒绝未知的新版本。回滚需要同时恢复匹配的程序与数据快照。
+- 白板 SQLite schema 默认为 v4，显式启用契约时升级为 v5。v1 定义事件、订阅、任务与审计，v2 增加修订关系和活跃任务索引，v3 保存项目和角色的私有会话检查点指针，v4 增加命令计数和告警去重记录。旧事实缺 version 时按第一版处理。项目策略在首次创建时保存，重新打开时显式冲突会报错。升级前停止写入者并用 SQLite 一致性备份，先在副本上执行迁移与恢复测试。旧程序拒绝未知的新版本。回滚需要同时恢复匹配的程序与数据快照。
 - SQLite WAL 适用于单机本地磁盘。多进程仍共享一把数据库写锁。当前按项目匹配规则，历史和审计查询没有分页或自动清理。若写锁竞争、规则量、历史规模或多机需求成为实际瓶颈，需替换存储和通知实现。迁移到 PostgreSQL 需重写 SQL、锁与通知逻辑，并通过相同的并发及崩溃测试。单独换连接串无法完成迁移。
 - 排障先用 status 检查订阅、模式、待路由数、任务状态和失败原因。再用 audit 按 ref 关联 publish、arrive、enqueue、claim、retry、dead、ack、control。ack 的 ref 是任务 ID，detail 是新事件 ID 或空串。审计数据与业务数据同库，不能抵御有写权限的管理员篡改。
 - 可复现入口见 [README](../mvp/README.md)。[races](../mvp/test-case/races.test.ts) 注入第二次入队和 ACK 写入失败并验证恢复。[routing](../mvp/test-case/routing.test.ts) 验证重叠订阅、修订、停止时点和 130 个工作流的独立汇合。[recovery](../mvp/test-case/recovery.test.ts) 将补扫延长到 60 秒，在 3 秒窗口内验证跨进程唤醒，并验证旧库升级。此处是功能验收，未测吞吐极限或长期运行稳定性。

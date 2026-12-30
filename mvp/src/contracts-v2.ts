@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings as Value } from "bun:sqlite";
 import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { name } from "./contracts";
-import type { Store } from "./storage";
+import { BOARD_SCHEMA_VERSION, migrationCommand, type Store } from "./storage";
 
 /**
  * Versioned organization / task / attempt / business-action contracts (contract v2).
@@ -12,9 +12,9 @@ import type { Store } from "./storage";
  * retryable attempts, leases, versioned submissions, independent reviews and
  * business outcomes (P&L). ACK, acceptance and P&L are three separate facts.
  *
- * Schema is owned by this module (own SQLite file, PRAGMA user_version) so the
- * board schema (storage.ts) is not touched. Migrations are forward-only and
- * take a consistent backup snapshot before upgrading.
+ * Board.contracts attaches to the board database after an explicit v4 -> v5
+ * migration. A separate standalone contract ledger is also supported. Board
+ * migrations take a consistent backup snapshot before upgrading.
  */
 export const CONTRACT_VERSION = 2 as const;
 export const CONTRACT_SCHEMA_VERSION = 2;
@@ -25,6 +25,7 @@ export type Capability = (typeof CAPABILITIES)[number];
 export type ContractErrorCode =
   | "INVALID_CONTRACT"
   | "UNSUPPORTED_VERSION"
+  | "SCHEMA_UPGRADE_REQUIRED"
   | "PROJECT_MISMATCH"
   | "UNKNOWN_ORG"
   | "UNKNOWN_ROLE"
@@ -465,6 +466,22 @@ function toOutcome(r: OutcomeRow) {
   };
 }
 
+function assertBoardSchema(store: Store) {
+  const version = store.schemaVersion;
+  if (version === BOARD_SCHEMA_VERSION) return;
+  if (version > BOARD_SCHEMA_VERSION)
+    throw new ContractError("UNSUPPORTED_VERSION", "board schema " + version + " is not supported");
+  throw new ContractError(
+    "SCHEMA_UPGRADE_REQUIRED",
+    "contracts require board schema v" +
+      BOARD_SCHEMA_VERSION +
+      " (current v" +
+      version +
+      "); stop writers and run: " +
+      migrationCommand(store.path),
+  );
+}
+
 export class ContractsV2 {
   private db: Database;
   private board: Database | null | undefined;
@@ -491,6 +508,7 @@ export class ContractsV2 {
       throw new ContractError("INVALID_CONTRACT", "invalid lease policy");
     this.leaseMs = leaseMs;
     if (typeof pathOrStore !== "string") {
+      assertBoardSchema(pathOrStore);
       this.store = pathOrStore;
       this.db = pathOrStore.database();
       this.board = pathOrStore.database();
@@ -549,6 +567,7 @@ export class ContractsV2 {
 
   private mapSql(sql: string): string {
     if (!this.tablePrefix) return sql;
+    this.requireSchema();
     return sql.replace(
       /\b(FROM|INTO|UPDATE)\s+(orgs|appointments|tasks|actions|attempts|submissions|reviews|outcomes)\b/g,
       (_, kw: string, tbl: string) => kw + " " + this.tablePrefix + tbl,
@@ -1595,6 +1614,11 @@ export class ContractsV2 {
           }
         : null,
     };
+  }
+
+  /** Recheck the underlying board schema without changing it. */
+  requireSchema() {
+    if (this.store) assertBoardSchema(this.store);
   }
 
   close() {

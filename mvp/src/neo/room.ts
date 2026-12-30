@@ -64,6 +64,7 @@ export class Room {
     private limit = 60,
     private options: RoomOptions = {},
   ) {
+    if (options.contractOrg !== undefined || options.goals?.usesContracts) void board.contracts;
     if (new Set(peers.map((p) => this.actor(p.session))).size !== peers.length)
       throw Error("duplicate actor");
     if (options.goals) board.register({ agent: id, read: ["room"], publish: ["room"] });
@@ -128,7 +129,7 @@ export class Room {
     const { goals, goal, quiet, discussionLimit, contractOrg } = this.options;
     if (
       contractOrg &&
-      !/^(LIST|READ|STATUS|HISTORY)(?:s|$)/i.test(text) &&
+      !/^(LIST|READ|STATUS|HISTORY)(?:\s|$)/i.test(text) &&
       this.board.contracts.hasRevokedOnly(this.board.project, contractOrg, this.actor(s))
     ) {
       throw new ContractError("STALE_GENERATION", "actor " + this.actor(s) + " appointment has been revoked");
