@@ -1,5 +1,6 @@
 import { Database, type SQLQueryBindings as Value } from "bun:sqlite";
-import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { restoreSnapshot } from "./storage";
+import { existsSync, rmSync } from "node:fs";
 import { name } from "./contracts";
 import { BOARD_SCHEMA_VERSION, migrationCommand, type Store } from "./storage";
 
@@ -983,6 +984,9 @@ export class ContractsV2 {
       const attempt = this.attemptFor(a, attemptId);
       if (attempt.state === "superseded") throw new ContractError("LEASE_INVALID", "attempt has been superseded");
       if (attempt.acked_event !== null) {
+        this.requireAttemptAppointment(project, org, attempt);
+        if (attempt.token !== token)
+          throw new ContractError("LEASE_INVALID", "lease token mismatch");
         if (attempt.acked_event === eventId)
           return {
             contract: "ack" as const,
@@ -1050,6 +1054,9 @@ export class ContractsV2 {
         attemptId,
       );
       if (existing) {
+        this.requireAttemptAppointment(project, org, attempt);
+        if (attempt.token !== token)
+          throw new ContractError("LEASE_INVALID", "lease token mismatch");
         if (existing.artifact === artifact && existing.summary === summary)
           return {
             contract: "submit" as const,
@@ -1146,17 +1153,6 @@ export class ContractsV2 {
       const o = this.orgRow(project, org);
       this.requireCapability(o, actor, "accept");
       const a = this.actionRow(project, org, action);
-      if (a.state !== "submitted") throw new ContractError("STATE_CONFLICT", "action " + action + " is " + a.state);
-      const latest = this.row<SubmissionRow>(
-        "SELECT * FROM submissions WHERE project=? AND org=? AND task=? ORDER BY version DESC LIMIT 1",
-        project,
-        org,
-        a.task,
-      );
-      if (!latest || latest.version !== input.version)
-        throw new ContractError("STALE_VERSION", "submission version " + input.version + " is not the latest");
-      if (latest.author === actor.agent)
-        throw new ContractError("SELF_REVIEW", "submitter cannot review its own artifact");
       const existing = this.row<ReviewRow>(
         "SELECT * FROM reviews WHERE project=? AND org=? AND task=? AND version=?",
         project,
@@ -1189,6 +1185,17 @@ export class ContractsV2 {
           };
         throw new ContractError("STATE_CONFLICT", "submission already reviewed");
       }
+      if (a.state !== "submitted") throw new ContractError("STATE_CONFLICT", "action " + action + " is " + a.state);
+      const latest = this.row<SubmissionRow>(
+        "SELECT * FROM submissions WHERE project=? AND org=? AND task=? ORDER BY version DESC LIMIT 1",
+        project,
+        org,
+        a.task,
+      );
+      if (!latest || latest.version !== input.version)
+        throw new ContractError("STALE_VERSION", "submission version " + input.version + " is not the latest");
+      if (latest.author === actor.agent)
+        throw new ContractError("SELF_REVIEW", "submitter cannot review its own artifact");
       const at = this.now();
       this.run(
         "INSERT INTO reviews(project,org,task,version,actor,verdict,evidence,at,actor_generation) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -1466,8 +1473,11 @@ export class ContractsV2 {
    */
   static rollback(path: string, backupFile: string) {
     if (!existsSync(backupFile)) throw new ContractError("INVALID_CONTRACT", "backup snapshot not found");
-    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
-    copyFileSync(backupFile, path);
+    try {
+      restoreSnapshot(path, backupFile, "contracts");
+    } catch (e) {
+      throw new ContractError("INVALID_CONTRACT", e instanceof Error ? e.message : String(e));
+    }
   }
 
   /** Current live appointment for a role, or null if vacant/revoked. */
@@ -1500,6 +1510,33 @@ export class ContractsV2 {
       }
     }
     return null;
+  }
+
+  /** Require an active appointment with the exact capability needed by a command. */
+  requireAgentCapability(
+    project: string,
+    org: string,
+    agent: string,
+    capability: Capability,
+  ): Appointment {
+    const live = this.activeAppointmentForAgent(project, org, agent, capability);
+    if (live) return live;
+    const roles = this.rolesOf(this.orgRow(project, org));
+    const revoked = this.rows<AppointmentRow>(
+      "SELECT * FROM appointments WHERE project=? AND org=? AND agent=? AND revoked_at IS NOT NULL",
+      project,
+      org,
+      name(agent),
+    ).some((r) => roles[r.role]?.includes(capability));
+    throw new ContractError(
+      revoked ? "STALE_GENERATION" : "FORBIDDEN",
+      "actor " +
+        agent +
+        (revoked
+          ? " appointment has been revoked for capability "
+          : " lacks active appointment for capability ") +
+        capability,
+    );
   }
 
   /** True when the agent previously held an appointment in this org and all appointments are now revoked. */

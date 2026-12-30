@@ -193,6 +193,8 @@ flowchart LR
 - **尝试**：`leased → acked → submitted`，重试时旧尝试置 `superseded`。租约校验 `token` 匹配且 `now < lease_until`，否则 `LEASE_INVALID`；重试/过期后旧 token 立即失效。
 - **三种结果互不等价**：`acknowledge` 只记录投递 ACK（引用的白板事件须在同一 workflow），不改验收，不产生损益；`accept` 只绑定提交版本；`settle` 要求存在 `accepted` 验收记录，否则 `NOT_ACCEPTED`。`report()` 分别返回 `ack`、`acceptance`、`outcome` 三个字段。
 
+启用契约绑定的 Goals 时，所有写命令（包括已缓存写命令的重放）都在执行前检查当前任命：`GOPEN/TASK/CANCEL/FAIL` 需要 `dispatch`；`CLAIM/START/RENEW/RELEASE/SUBMIT` 需要 `submit`，且已有租约必须对应当前角色与代次；`ACCEPT/REJECT/FINISH`（包括终验失败记录）需要 `accept`；`BLOCK/RESUME` 按操作者身份检查对应能力。同一员工保留其他角色，不能替代所需能力。未启用契约的 Goals 保持原有行为。完全相同的验收请求可幂等重放，内容不同则报冲突。
+
 ### 错误码与兼容策略
 
 错误统一抛 `ContractError`，消息前缀即错误码：`SCHEMA_UPGRADE_REQUIRED`、`INVALID_CONTRACT`、`UNSUPPORTED_VERSION`、`PROJECT_MISMATCH`、`UNKNOWN_ORG`、`UNKNOWN_ROLE`、`UNKNOWN_AGENT`、`UNKNOWN_EVENT`、`WORKFLOW_MISMATCH`、`UNKNOWN_TASK`、`UNKNOWN_ACTION`、`STALE_GENERATION`、`FORBIDDEN`、`ACTION_CONFLICT`、`TASK_CONFLICT`、`STATE_CONFLICT`、`LEASE_INVALID`、`STALE_VERSION`、`SELF_REVIEW`、`NOT_ACCEPTED`、`OUTCOME_CONFLICT`。兼容策略：白板主库用 `PRAGMA user_version` 管理（默认 v4，仅显式升级到 v5，新增 `contract_*` 表，不改动既有 11 张白板表），独立契约库用独立 `PRAGMA user_version` 管理（当前 v2）；比当前更新的文件一律拒绝打开（fail closed）；旧白板库 v4 的历史 `events`/`jobs`/`audit_log` 与旧独立契约库 v1 的历史行（无 `action/attempt_id/generation/actor_generation`）原样保留可读，`history()` 对 v1 行标记 `legacy: true`。
@@ -223,9 +225,9 @@ flowchart LR
    2. 执行上面的 `rollback` 命令，或调用 `Board.rollback(path, backupFile)`，使用最近一次升级返回的快照。也可以手动恢复：`rm -f "<board.sqlite>-wal" "<board.sqlite>-shm" && cp "<备份文件>" "<board.sqlite>"`。若升级后启用过契约并写入了 `goals.sqlite`，同时恢复升级前的目标库副本；建议迁移前一并备份所有相关文件。
    3. 运行 `bun mvp/migrate.ts status <board.sqlite>`，确认版本为 4，再启动 v1.0.4。新代码重新打开恢复后的库仍保持 v4，需要时再显式迁移。
 
-   回退会丢弃快照之后写入该库的数据；快照本身的历史数据保持不变。
+   迁移生成新快照后立即执行 `PRAGMA quick_check`，检查失败则删除该快照并停止迁移。回退前同样检查快照完整性并拒绝用目标库自身作为快照，恢复时清理 `-wal`、`-shm` 和 `-journal`，再通过临时文件加 `rename` 替换目标库。回退会丢弃快照之后写入该库的数据；快照本身的历史数据保持不变。
 
-2. **独立契约库 v1 → v2（`ContractsV2`）**：把单行 `roles` 重建为按代次保存的 `appointments`（保留 generation 1），对 `tasks/submissions/reviews` 只做末列追加，再新建 `actions/attempts/outcomes`。迁移前用 `VACUUM INTO` 生成一致快照（默认 `<db>.v1.bak`，可用 `backupFile` 指定）；回退调用 `ContractsV2.rollback(path, backupFile)`。
+2. **独立契约库 v1 → v2（`ContractsV2`）**：把单行 `roles` 重建为按代次保存的 `appointments`（保留 generation 1），对 `tasks/submissions/reviews` 只做末列追加，再新建 `actions/attempts/outcomes`。迁移前用 `VACUUM INTO` 生成一致快照（默认 `<db>.v1.bak`，可用 `backupFile` 指定）；回退调用 `ContractsV2.rollback(path, backupFile)`，其完整性检查、同路径防护和原子替换与白板主库一致。
 
 两条路径的完整演练见 [contracts-v2.test.ts](../mvp/test-case/contracts-v2.test.ts)。在线验证（真实模型/远端服务）不纳入离线套件；如需进行须单独记录版本、输入、结果与人工介入，不公开凭证与原始私有会话。
 

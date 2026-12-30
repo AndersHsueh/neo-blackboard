@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as OldStorage from "./fixtures/storage-v1.0.4";
@@ -1447,6 +1447,461 @@ test("legacy v4 board.sqlite copy upgrades explicitly to v5, preserves history, 
     expect(existsSync(missing)).toBe(false);
     expect(runCli("upgrade", invalid).code).not.toBe(0);
     expect(readFileSync(seedPath).equals(seedBefore)).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function reviewFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "contracts-v2-review-"));
+  const path = join(dir, "board.sqlite");
+  new Board(path, "orders").close();
+  Board.migrate(path);
+  const board = new Board(path, "orders");
+  const c = board.contracts;
+  const base = { v: 2 as const, project: "orders", org: "shop" };
+  c.createOrganization({
+    ...base,
+    by: "founder",
+    roles: {
+      lead: ["dispatch"],
+      maker: ["submit"],
+      reviewer: ["accept"],
+      finance: ["settle"],
+      finance2: ["settle"],
+      finance3: ["settle"],
+      final: ["accept"],
+    },
+  });
+  for (const [role, agent] of [
+    ["lead", "alice"],
+    ["maker", "bob"],
+    ["reviewer", "carol"],
+    ["final", "erin"],
+  ])
+    c.appoint({ ...base, by: "founder", role, agent });
+
+  let seq = 0;
+  let verificationCalls = 0;
+  const goals = new Goals(join(dir, "goals.sqlite"), {
+    contracts: { ledger: c, project: "orders", org: "shop" },
+    verify: () => {
+      verificationCalls++;
+      return { ok: true, evidence: "host verified" };
+    },
+  });
+  const cmd = (actor: string, text: string, id = "review-" + ++seq) =>
+    goals.command(actor, text, id);
+  const token = (reply: string) => /token=(\S+)/.exec(reply)![1];
+  const revoke = (role: string, generation = 1) =>
+    c.revoke({ ...base, by: "founder", role, generation });
+  const modules = await neoMailbox();
+  const mailRoot = join(dir, "mail");
+  const peers = new Map<string, { send: (text: string) => unknown; poll: () => string[] }>();
+  for (const id of ["alice", "bob", "carol", "erin", "stranger"]) {
+    modules.identity.createIdentity({ root: mailRoot, sessionId: id, name: id, cwd: dir });
+    const mailbox = new modules.Mailbox({ root: mailRoot, sessionId: id });
+    peers.set(id, {
+      send: (text: string) => mailbox.send("ReviewRoom", text, { expect_reply: false }),
+      poll: () => mailbox.poll().map((m: { body: string }) => m.body),
+    });
+  }
+  const room = new Room(
+    modules,
+    mailRoot,
+    board,
+    "ReviewRoom",
+    "bridge",
+    online(modules, mailRoot),
+    () => {},
+    200,
+    { goals, contractOrg: "shop" },
+  );
+  const roomCmd = (actor: string, text: string) => {
+    const peer = peers.get(actor)!;
+    peer.poll();
+    peer.send(text);
+    room.tick();
+    return peer.poll().join("\n");
+  };
+  const submit = (goal: string, task: string) => {
+    const t = token(cmd("bob", "CLAIM " + goal + " " + task));
+    cmd("bob", "START " + goal + " " + task + " " + t);
+    const submitted = cmd("bob", "SUBMIT " + goal + " " + task + " " + t + " artifact");
+    return /version=(\S+)/.exec(submitted)![1];
+  };
+  const acceptedGoal = (goal: string) => {
+    cmd("alice", "GOPEN " + goal + " deliver");
+    cmd("alice", "TASK " + goal + " " + goal + "-task work");
+    const version = submit(goal, goal + "-task");
+    cmd("carol", "ACCEPT " + goal + " " + goal + "-task " + version + " checked");
+  };
+  return {
+    dir,
+    path,
+    board,
+    c,
+    base,
+    goals,
+    cmd,
+    token,
+    revoke,
+    roomCmd,
+    submit,
+    acceptedGoal,
+    verificationCalls: () => verificationCalls,
+    close() {
+      room.close();
+      goals.close();
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("FINISH is rejected after reviewer revocation, directly and through Room", async () => {
+  const f = await reviewFixture();
+  try {
+    f.acceptedGoal("g1");
+    const before = f.goals.status("g1");
+    const calls = f.verificationCalls();
+    f.revoke("reviewer");
+    expect(() => f.cmd("carol", "FINISH g1 integrated")).toThrow("STALE_GENERATION");
+    expect(f.roomCmd("carol", "FINISH g1 integrated")).toContain("STALE_GENERATION");
+    expect(f.goals.status("g1")).toBe(before);
+    expect(f.verificationCalls()).toBe(calls);
+
+    expect(f.roomCmd("erin", "FINISH g1 integrated")).toContain("SUCCEEDED");
+    expect(JSON.parse(f.goals.status("g1")).state).toBe("SUCCEEDED");
+  } finally {
+    f.close();
+  }
+});
+
+test("FINISH still requires the accept capability when the revoked reviewer retains another role", async () => {
+  const f = await reviewFixture();
+  try {
+    f.acceptedGoal("g2");
+    f.c.appoint({ ...f.base, by: "founder", role: "finance", agent: "carol" });
+    f.revoke("reviewer");
+    expect(f.c.activeAppointmentForAgent("orders", "shop", "carol", "settle")).not.toBeNull();
+    const before = f.goals.status("g2");
+    expect(() => f.cmd("carol", "FINISH g2 integrated")).toThrow("STALE_GENERATION");
+    expect(f.roomCmd("carol", "FINISH g2 integrated")).toContain("STALE_GENERATION");
+    expect(() => f.cmd("stranger", "FINISH g2 integrated")).toThrow("FORBIDDEN");
+    expect(f.roomCmd("alice", "FINISH g2 integrated")).toContain("FORBIDDEN");
+    expect(f.goals.status("g2")).toBe(before);
+    expect(f.cmd("erin", "FINISH g2 integrated")).toContain("SUCCEEDED");
+  } finally {
+    f.close();
+  }
+});
+
+test("all contract-bound goal writes and write replays require the appropriate current appointment", async () => {
+  const f = await reviewFixture();
+  try {
+    f.cmd("alice", "GOPEN m1 managed goal", "open-m1");
+    for (const task of ["claimed", "working", "released", "review"])
+      f.cmd("alice", "TASK m1 " + task + " work");
+    const claimed = f.token(f.cmd("bob", "CLAIM m1 claimed", "claim-m1"));
+    const working = f.token(f.cmd("bob", "CLAIM m1 working"));
+    f.cmd("bob", "START m1 working " + working);
+    const released = f.token(f.cmd("bob", "CLAIM m1 released"));
+    f.cmd("bob", "RELEASE m1 released " + released, "release-m1");
+    const version = f.submit("m1", "review");
+
+    f.cmd("alice", "GOPEN m2 blocked by lead");
+    f.cmd("alice", "BLOCK m2 wait");
+    f.cmd("alice", "GOPEN m3 blocked by worker");
+    f.cmd("alice", "TASK m3 t3 work");
+    f.cmd("bob", "CLAIM m3 t3");
+    f.cmd("bob", "BLOCK m3 wait");
+    f.acceptedGoal("finished");
+    f.cmd("erin", "FINISH finished integrated", "finish-finished");
+
+    // Each revoked actor keeps another role, so Room's general revocation check does not stop them.
+    f.c.appoint({ ...f.base, by: "founder", role: "finance", agent: "alice" });
+    f.c.appoint({ ...f.base, by: "founder", role: "finance2", agent: "bob" });
+    f.c.appoint({ ...f.base, by: "founder", role: "finance3", agent: "carol" });
+    f.revoke("lead");
+    f.revoke("maker");
+    f.revoke("reviewer");
+
+    const cases: [string, string][] = [
+      ["alice", "GOPEN m4 new goal"],
+      ["alice", "TASK m1 another work"],
+      ["alice", "CANCEL m1 cancel"],
+      ["alice", "FAIL m1 fail"],
+      ["alice", "BLOCK m1 block"],
+      ["alice", "RESUME m2 resume"],
+      ["bob", "RESUME m3 resume"],
+      ["bob", "BLOCK m1 block"],
+      ["bob", "CLAIM m1 released"],
+      ["bob", "START m1 claimed " + claimed],
+      ["bob", "RENEW m1 working " + working],
+      ["bob", "RELEASE m1 claimed " + claimed],
+      ["bob", "SUBMIT m1 working " + working + " artifact"],
+      ["carol", "ACCEPT m1 review " + version + " ok"],
+      ["carol", "REJECT m1 review " + version + " no"],
+    ];
+    const snapshot = () => JSON.stringify(["m1", "m2", "m3"].map((g) => f.goals.status(g)));
+    const before = snapshot();
+    for (const [actor, text] of cases) {
+      expect(() => f.cmd(actor, text)).toThrow("STALE_GENERATION");
+      expect(f.roomCmd(actor, text)).toContain("STALE_GENERATION");
+    }
+    expect(() => f.cmd("alice", "GOPEN m1 managed goal", "open-m1")).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "CLAIM m1 claimed", "claim-m1")).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "RELEASE m1 released " + released, "release-m1")).toThrow(
+      "STALE_GENERATION",
+    );
+    f.revoke("final");
+    expect(() => f.cmd("erin", "FINISH finished integrated", "finish-finished")).toThrow(
+      "STALE_GENERATION",
+    );
+    expect(snapshot()).toBe(before);
+
+    expect(() => f.cmd("stranger", "GOPEN m5 new goal")).toThrow("FORBIDDEN");
+    expect(f.roomCmd("stranger", "PUB room unauthorized")).toContain("FORBIDDEN");
+    expect(f.board.history().some((h) => h.summary === "unauthorized")).toBe(false);
+
+    // Reappointing the same worker does not revive the lease issued to the old generation.
+    f.c.appoint({ ...f.base, by: "founder", role: "maker", agent: "bob" });
+    expect(() => f.cmd("bob", "START m1 claimed " + claimed)).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "RENEW m1 working " + working)).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "RELEASE m1 working " + working)).toThrow("STALE_GENERATION");
+    expect(() => f.cmd("bob", "SUBMIT m1 working " + working + " artifact")).toThrow(
+      "STALE_GENERATION",
+    );
+  } finally {
+    f.close();
+  }
+});
+
+test("accept replays identical reviews idempotently and rejects conflicting reviews", () => {
+  const dir = mkdtempSync(join(tmpdir(), "contracts-v2-accept-"));
+  const path = join(dir, "board.sqlite");
+  new Board(path, "orders").close();
+  Board.migrate(path);
+  const board = new Board(path, "orders");
+  const c = board.contracts;
+  const base = { v: 2 as const, project: "orders", org: "shop" };
+  try {
+    c.createOrganization({
+      ...base,
+      by: "founder",
+      roles: { lead: ["dispatch"], maker: ["submit"], reviewer: ["accept"], finance: ["settle"] },
+    });
+    c.appoint({ ...base, by: "founder", role: "lead", agent: "alice" });
+    c.appoint({ ...base, by: "founder", role: "maker", agent: "bob" });
+    c.appoint({ ...base, by: "founder", role: "reviewer", agent: "carol" });
+    c.appoint({ ...base, by: "founder", role: "finance", agent: "dave" });
+    const lead = { agent: "alice", role: "lead", generation: 1 };
+    const carol = { agent: "carol", role: "reviewer", generation: 1 };
+    const dispatch = () =>
+      c.dispatch({
+        ...base,
+        actor: lead,
+        action: "a1",
+        task: "t1",
+        title: "work",
+        role: "maker",
+      });
+
+    const d1 = dispatch();
+    c.submit({ ...base, action: "a1", attemptId: d1.attemptId, token: d1.token, artifact: "a", summary: "first" });
+    const reject = {
+      ...base,
+      actor: carol,
+      action: "a1",
+      version: 1,
+      verdict: "rejected" as const,
+      evidence: "fix it",
+    };
+    const rejected = c.accept(reject);
+    expect(c.accept(reject)).toEqual(rejected);
+
+    const d2 = dispatch();
+    c.submit({ ...base, action: "a1", attemptId: d2.attemptId, token: d2.token, artifact: "b", summary: "second" });
+    expect(c.accept(reject)).toEqual(rejected);
+    expect(c.report("orders", "shop", "a1").state).toBe("submitted");
+
+    const accept = {
+      ...base,
+      actor: carol,
+      action: "a1",
+      version: 2,
+      verdict: "accepted" as const,
+      evidence: "good",
+    };
+    const accepted = c.accept(accept);
+    const auditCount = () => board.audit().filter((r) => r.action === "contract.accept").length;
+    expect(auditCount()).toBe(2);
+    expect(c.accept(accept)).toEqual(accepted);
+    expect(() => c.accept({ ...accept, verdict: "rejected" })).toThrow("STATE_CONFLICT");
+    expect(() => c.accept({ ...accept, evidence: "different" })).toThrow("STATE_CONFLICT");
+    expect(() => c.accept({ ...accept, version: 3 })).toThrow("STATE_CONFLICT");
+
+    c.settle({
+      ...base,
+      actor: { agent: "dave", role: "finance", generation: 1 },
+      action: "a1",
+      revenue: 10,
+      cost: 3,
+      evidence: "paid",
+    });
+    expect(c.accept(accept)).toEqual(accepted);
+    expect(c.report("orders", "shop", "a1").state).toBe("settled");
+    expect(auditCount()).toBe(2);
+
+    c.revoke({ ...base, by: "founder", role: "reviewer", generation: 1 });
+    expect(() => c.accept(accept)).toThrow("STALE_GENERATION");
+    c.appoint({ ...base, by: "founder", role: "reviewer", agent: "erin" });
+    expect(() =>
+      c.accept({ ...accept, actor: { agent: "erin", role: "reviewer", generation: 2 } }),
+    ).toThrow("STATE_CONFLICT");
+    expect(c.history("orders", "shop", "t1").reviews).toHaveLength(2);
+
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function enlargeDatabase(path: string) {
+  const db = new Database(path);
+  try {
+    const table = db.query("SELECT 1 FROM sqlite_master WHERE name='submissions'").get();
+    for (let i = 0; i < 100; i++) {
+      if (table)
+        db.query(
+          "INSERT INTO submissions(project,org,task,version,author,artifact,at) VALUES ('orders','shop','large',?,'bob',?,1)",
+        ).run(i + 1, "x".repeat(200));
+      else
+        db.query(
+          "INSERT INTO audit_log(project,at,action,agent,ref,detail) VALUES ('orders',1,'test',NULL,NULL,?)",
+        ).run("x".repeat(200));
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function corruptDatabase(path: string) {
+  const data = readFileSync(path);
+  // Keep the SQLite header and damage every subsequent page when possible.
+  const pageSize = data.readUInt16BE(16) || 65536;
+  if (data.length <= pageSize) throw Error("test database needs multiple pages");
+  data.fill(255, pageSize);
+  writeFileSync(path, data);
+}
+
+test("migration rejects a damaged new snapshot, deletes it and leaves the board at v4", () => {
+  const dir = mkdtempSync(join(tmpdir(), "contracts-v2-snapshot-"));
+  const path = join(dir, "board.sqlite");
+  const backup = path + ".v4.bak";
+  try {
+    seedLegacy(path);
+    enlargeDatabase(path);
+    const before = inspectBoard(path);
+    for (const mode of ["corrupt", "reported"] as const) {
+      const original = Database.prototype.query;
+      let corruptReported = false;
+      const implementation = function (
+        this: Database,
+        ...args: Parameters<Database["query"]>
+      ) {
+        const sql = args[0];
+        const statement = original.apply(this, args);
+        if (sql === "VACUUM INTO ?") {
+          return {
+            run: (...values: Parameters<typeof statement.run>) => {
+              const result = statement.run(...values);
+              if (mode === "corrupt") corruptDatabase(String(values[0]));
+              else corruptReported = true;
+              return result;
+            },
+          } as unknown as typeof statement;
+        }
+        if (sql === "PRAGMA quick_check" && corruptReported) {
+          return {
+            get: () => ({ quick_check: "simulated integrity failure" }),
+          } as unknown as typeof statement;
+        }
+        return statement;
+      };
+      Database.prototype.query = implementation as unknown as typeof Database.prototype.query;
+      try {
+        expect(() => Board.migrate(path)).toThrow("backup integrity check failed");
+      } finally {
+        Database.prototype.query = original;
+      }
+      expect(inspectBoard(path)).toEqual(before);
+      expect(existsSync(backup)).toBe(false);
+      expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
+    }
+    expect(Board.migrate(path).to).toBe(5);
+    for (const suffix of ["-journal"]) writeFileSync(path + suffix, "stale journal");
+    Board.rollback(path, backup);
+    expect(existsSync(path + "-journal")).toBe(false);
+    expect(inspectBoard(path)).toEqual(before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("standalone contract rollback validates snapshots and replaces files atomically", () => {
+  const dir = mkdtempSync(join(tmpdir(), "contracts-v2-standalone-rollback-"));
+  const path = join(dir, "contracts.sqlite");
+  const backup = join(dir, "backup.sqlite");
+  try {
+    createLegacyV1(path);
+    enlargeDatabase(path);
+    const ledger = new ContractsV2(path, "orders", { backupFile: backup });
+    ledger.close();
+    const backupBytes = readFileSync(backup);
+    const current = readFileSync(path);
+
+    expect(() => ContractsV2.rollback(path, path)).toThrow("backup path must differ");
+    linkSync(path, join(dir, "hardlink.sqlite"));
+    expect(() => ContractsV2.rollback(path, join(dir, "hardlink.sqlite"))).toThrow(
+      "backup path must differ",
+    );
+    symlinkSync(path, join(dir, "symlink.sqlite"));
+    expect(() => ContractsV2.rollback(path, join(dir, "symlink.sqlite"))).toThrow(
+      "backup path must differ",
+    );
+    // Removing an unsuccessful target would lose data; failed restores must preserve it.
+    expect(readFileSync(path).equals(current)).toBe(true);
+
+    const corrupt = join(dir, "corrupt.sqlite");
+    copyFileSync(backup, corrupt);
+    corruptDatabase(corrupt);
+    expect(() => ContractsV2.rollback(path, corrupt)).toThrow();
+
+    const currentCopy = join(dir, "current-v2.sqlite");
+    copyFileSync(path, currentCopy);
+    expect(() => ContractsV2.rollback(path, currentCopy)).toThrow("pre-v2 contract snapshot");
+    expect(readFileSync(path).equals(current)).toBe(true);
+
+    const inode = statSync(path).ino;
+    for (const suffix of ["-wal", "-shm", "-journal"])
+      writeFileSync(path + suffix, "stale");
+    ContractsV2.rollback(path, backup);
+    for (const suffix of ["-wal", "-shm", "-journal"])
+      expect(existsSync(path + suffix)).toBe(false);
+    expect(readFileSync(path).equals(backupBytes)).toBe(true);
+    expect(readFileSync(backup).equals(backupBytes)).toBe(true);
+    expect(statSync(path).ino).not.toBe(inode);
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    rmSync(join(dir, "hardlink.sqlite"));
+
+    const old = new Database(path, { readonly: true });
+    try {
+      expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+    } finally {
+      old.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -189,6 +189,18 @@ ${protocol}
     if ((op === "PUB" || op === "REPLY") && goal && !goals?.active(goal))
       throw Error("goal inactive");
     const name = this.label(s);
+    if (
+      contractOrg &&
+      ["PUB", "REPLY", "SUB", "UNSUB"].includes(op) &&
+      !this.board.contracts.activeAppointmentForAgent(this.board.project, contractOrg, this.actor(s))
+    ) {
+      throw new ContractError(
+        this.board.contracts.hasRevokedOnly(this.board.project, contractOrg, this.actor(s))
+          ? "STALE_GENERATION"
+          : "FORBIDDEN",
+        "actor " + this.actor(s) + " lacks an active appointment",
+      );
+    }
     if (op === "REPLY") {
       const parent = this.board.facts(s).find((f) => f.id === topic);
       if (!parent || parent.author === this.id || parent.goal !== goal)

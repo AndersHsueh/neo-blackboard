@@ -240,6 +240,20 @@ function createSnapshot(db: Database, destination: string, mode: number): boolea
   const temp = destination + "." + crypto.randomUUID() + ".tmp";
   try {
     db.query("VACUUM INTO ?").run(temp);
+    let check: { quick_check: string } | null;
+    try {
+      const snap = new Database(temp, { readonly: true, strict: true });
+      try {
+        check = snap.query("PRAGMA quick_check").get() as { quick_check: string } | null;
+      } finally {
+        snap.close();
+      }
+    } catch (e) {
+      throw new Error(
+        "backup integrity check failed: " + (e instanceof Error ? e.message : String(e)),
+      );
+    }
+    if (check?.quick_check !== "ok") throw Error("backup integrity check failed");
     chmodSync(temp, mode & 0o777);
     try {
       // Unlike rename, link never replaces an existing snapshot.
@@ -313,6 +327,54 @@ function upgrade(db: Database, path: string | null, options: MigrateOptions): St
       };
     })
     .immediate();
+}
+
+/** Shared offline restore for board databases and standalone contract ledgers. */
+export function restoreSnapshot(path: string, backupFile: string, kind: "board" | "contracts") {
+  if (!existsSync(backupFile)) throw Error("backup file does not exist: " + backupFile);
+  const target = canonical(path);
+  const backup = canonical(backupFile);
+  if ([target, target + "-wal", target + "-shm", target + "-journal"].includes(backup))
+    throw Error("backup path must differ from database");
+  if (existsSync(path)) {
+    const a = statSync(path);
+    const b = statSync(backupFile);
+    if (a.dev === b.dev && a.ino === b.ino)
+      throw Error("backup path must differ from database");
+  }
+  const snap = new Database(backupFile, { readonly: true, strict: true });
+  try {
+    const check = snap.query("PRAGMA quick_check").get() as { quick_check: string } | null;
+    if (check?.quick_check !== "ok") throw Error("backup integrity check failed");
+    const version = versionOf(snap);
+    if (kind === "board") {
+      if (version < 1 || version > BOARD_DEFAULT_SCHEMA_VERSION)
+        throw Error("rollback requires a pre-v5 board snapshot");
+      const table = snap
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
+        .get();
+      if (!table) throw Error("backup is not a board database");
+    } else {
+      const legacy = snap
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roles'")
+        .get();
+      const orgs = snap
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orgs'")
+        .get();
+      if ((version !== 0 && version !== 1) || !legacy || !orgs)
+        throw Error("rollback requires a pre-v2 contract snapshot");
+    }
+  } finally {
+    snap.close();
+  }
+  const temp = path + "." + crypto.randomUUID() + ".restore.tmp";
+  try {
+    copyFileSync(backupFile, temp);
+    for (const suffix of ["-wal", "-shm", "-journal"]) rmSync(path + suffix, { force: true });
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 export class Store {
@@ -432,33 +494,7 @@ export class Store {
   }
   /** Restore a board database from its pre-migration snapshot. Close writers first. */
   static rollback(path: string, backupFile: string) {
-    if (!existsSync(backupFile)) throw Error("backup file does not exist: " + backupFile);
-    if (canonical(path) === canonical(backupFile))
-      throw Error("backup path must differ from database");
-    const snap = new Database(backupFile, { readonly: true, strict: true });
-    try {
-      const version = versionOf(snap);
-      if (version < 1 || version > BOARD_DEFAULT_SCHEMA_VERSION)
-        throw Error("rollback requires a pre-v5 board snapshot");
-      const check = snap.query("PRAGMA quick_check").get() as {
-        quick_check: string;
-      };
-      if (check.quick_check !== "ok") throw Error("backup integrity check failed");
-      const table = snap
-        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
-        .get();
-      if (!table) throw Error("backup is not a board database");
-    } finally {
-      snap.close();
-    }
-    const temp = path + "." + crypto.randomUUID() + ".restore.tmp";
-    try {
-      copyFileSync(backupFile, temp);
-      for (const suffix of ["-wal", "-shm"]) rmSync(path + suffix, { force: true });
-      renameSync(temp, path);
-    } finally {
-      rmSync(temp, { force: true });
-    }
+    restoreSnapshot(path, backupFile, "board");
   }
   close() {
     this.db.close();

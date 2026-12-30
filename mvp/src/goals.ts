@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { name } from "./contracts";
-import { ContractError, type ContractsV2 } from "./contracts-v2";
+import { ContractError, type Capability, type ContractsV2 } from "./contracts-v2";
 
 export const goalProtocol = [
   "GOPEN 目标ID 目标及验收标准；TASK 目标ID 任务ID 工作内容；STATUS [目标ID [任务ID]]。HISTORY 目标ID 任务ID [version] 查询历史交付。",
@@ -410,6 +410,7 @@ export class Goals {
       if (row && row.command !== text) throw Error("idempotency conflict");
       return row?.result;
     };
+    this.authorizeContractWrite(actor, cmd, false);
     const previous = cached();
     if (previous !== undefined) return previous;
 
@@ -441,6 +442,7 @@ export class Goals {
     return this.db
       .transaction(() => {
         const replay = cached();
+        this.authorizeContractWrite(actor, cmd, replay === undefined);
         if (replay !== undefined) return replay;
         const now = this.clock();
         let g = this.read(cmd.goal);
@@ -493,6 +495,80 @@ export class Goals {
         return reply;
       })
       .immediate();
+  }
+
+  // Every contract-bound write passes this gate, including cached write replays.
+  private authorizeContractWrite(actor: string, cmd: ReturnType<typeof parse>, checkLease: boolean) {
+    const binding = this.options.contracts;
+    if (!binding) return;
+    const { ledger, project, org } = binding;
+    const need = (capability: Capability) =>
+      ledger.requireAgentCapability(project, org, actor, capability);
+    const op = cmd.op;
+    if (op === "STATUS" || op === "HISTORY") return;
+    if (op === "ACCEPT" || op === "REJECT" || op === "FINISH") {
+      need("accept");
+      return;
+    }
+    if (["GOPEN", "TASK", "CANCEL", "FAIL"].includes(op)) {
+      need("dispatch");
+      return;
+    }
+    if (op === "BLOCK" || op === "RESUME") {
+      const g = this.read(cmd.goal);
+      if (!g) throw Error("inactive goal");
+      if (op === "BLOCK") {
+        if (actor === g.creator) {
+          need("dispatch");
+          return;
+        }
+        const held = g.tasks.filter(
+          (t) => t.lease?.owner === actor && t.lease.expires > this.clock(),
+        );
+        let lastError: unknown;
+        for (const t of held) {
+          try {
+            need("submit");
+            this.requireLeaseAppointment(t.lease!);
+            return;
+          } catch (e) {
+            lastError = e;
+          }
+        }
+        if (lastError) throw lastError;
+        need("submit");
+        return;
+      }
+      if (actor === g.creator) {
+        need("dispatch");
+        return;
+      }
+      if (ledger.activeAppointmentForAgent(project, org, actor, "dispatch")) return;
+      need("submit");
+      return;
+    }
+    if (["CLAIM", "START", "RENEW", "RELEASE", "SUBMIT"].includes(op)) {
+      need("submit");
+      if (checkLease && op !== "CLAIM") {
+        const lease = this.read(cmd.goal)?.tasks.find((t) => t.id === cmd.task)?.lease;
+        if (lease && lease.owner === actor) this.requireLeaseAppointment(lease);
+      }
+      return;
+    }
+    throw new ContractError("FORBIDDEN", "unsupported contract command " + op);
+  }
+  private requireLeaseAppointment(lease: NonNullable<Task["lease"]>) {
+    if (!this.options.contracts) return;
+    const { ledger, project, org } = this.options.contracts;
+    if (lease.role !== undefined || lease.generation !== undefined) {
+      const appt = lease.role ? ledger.activeAppointment(project, org, lease.role) : null;
+      if (
+        !appt ||
+        appt.agent !== lease.owner ||
+        appt.generation !== lease.generation
+      )
+        throw new ContractError("STALE_GENERATION", "task lease appointment is no longer current");
+    }
   }
 
   private reviewable(g: Goal, actor: string, cmd: ReturnType<typeof parse>) {
@@ -552,6 +628,8 @@ export class Goals {
       const t = this.reviewable(g, actor, cmd);
       const review = { actor, evidence: body, verification: check?.evidence };
       if (!t) {
+        if (op !== "FINISH") throw Error("unknown submission");
+        this.authorizeContractWrite(actor, cmd, true);
         if (check && !check.ok) {
           g.integrationFailures = (g.integrationFailures ?? 0) + 1;
           if (g.integrationFailures === 1 || g.integrationFailures === 3)
@@ -642,10 +720,17 @@ export class Goals {
         }
       }
       t.state = "CLAIMED";
+      let unboundAppointment: { role: string; generation: number } | undefined;
+      if (this.options.contracts && !contractLease) {
+        const { ledger, project, org } = this.options.contracts;
+        const appt = ledger.requireAgentCapability(project, org, actor, "submit");
+        unboundAppointment = { role: appt.role, generation: appt.generation };
+      }
       t.lease = {
         owner: actor,
         token: crypto.randomUUID(),
         expires: now + this.config.leaseMs,
+        ...unboundAppointment,
         ...contractLease,
       };
       return "CLAIMED token=" + t.lease.token;
