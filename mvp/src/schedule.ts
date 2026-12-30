@@ -172,7 +172,8 @@ function offsetAt(ms: number, timeZone: string) {
 }
 
 /** Convert local wall time to UTC milliseconds in the given timezone. */
-// DST gap: a nonexistent local time converges to an adjacent time; e.g. America/New_York moves it after the jump, while Europe/Berlin moves it before the jump.
+// Forward transition (nonexistent local time): shift forward by the actual offset difference.
+// Backward transition (repeated local time): use the first occurrence, i.e. the earliest UTC instant.
 export function localToUtc(
   year: number,
   month: number,
@@ -183,13 +184,29 @@ export function localToUtc(
   timeZone: string,
 ) {
   const target = Date.UTC(year, month - 1, day, hour, minute, second);
-  let guess = target - offsetAt(target, timeZone);
-  for (let i = 0; i < 4; i++) {
-    const next = target - offsetAt(guess, timeZone);
-    if (next === guess) break;
-    guess = next;
+  const dayMs = 86_400_000;
+  // Sample both sides widely enough to cover every UTC offset (-12h to +14h).
+  const offsets = new Set<number>();
+  for (const delta of [-2, -1, 0, 1, 2]) offsets.add(offsetAt(target + delta * dayMs, timeZone));
+
+  const valid: number[] = [];
+  for (const offset of offsets) {
+    const candidate = target - offset;
+    if (offsetAt(candidate, timeZone) === offset) valid.push(candidate);
   }
-  return guess;
+  if (valid.length) return Math.min(...valid);
+
+  // In a gap, interpreting the local time with the pre-transition offset lands
+  // after the transition, advanced by exactly the change in offset.
+  const forward: { utc: number; local: number }[] = [];
+  for (const offset of offsets) {
+    const utc = target - offset;
+    const actual = offsetAt(utc, timeZone);
+    if (actual > offset) forward.push({ utc, local: utc + actual });
+  }
+  if (!forward.length) throw Error("no UTC time for local time");
+  forward.sort((x, y) => x.local - y.local || x.utc - y.utc);
+  return forward[0].utc;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");

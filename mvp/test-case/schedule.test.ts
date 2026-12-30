@@ -1361,3 +1361,138 @@ test("unexpected failure rolls back only its own schedule, records the reason an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("spring DST gaps shift nonexistent local times forward by the actual offset difference", () => {
+  // New York: 02:00 EST -> 03:00 EDT. 02:30 becomes 03:30 EDT (UTC-4).
+  const ny = localToUtc(2026, 3, 8, 2, 30, 0, "America/New_York");
+  expect(ny).toBe(Date.UTC(2026, 2, 8, 7, 30));
+  expect(zonedParts(ny, "America/New_York")).toMatchObject({ year: 2026, month: 3, day: 8, hour: 3, minute: 30 });
+
+  // Berlin: 02:00 CET -> 03:00 CEST. 02:30 becomes 03:30 CEST (UTC+2).
+  const berlin = localToUtc(2026, 3, 29, 2, 30, 0, "Europe/Berlin");
+  expect(berlin).toBe(Date.UTC(2026, 2, 29, 1, 30));
+  expect(zonedParts(berlin, "Europe/Berlin")).toMatchObject({ year: 2026, month: 3, day: 29, hour: 3, minute: 30 });
+
+  // Lord Howe Island changes by 30 minutes: +10:30 -> +11:00. 02:15 becomes 02:45.
+  const lordHowe = localToUtc(2026, 10, 4, 2, 15, 0, "Australia/Lord_Howe");
+  expect(lordHowe).toBe(Date.UTC(2026, 9, 3, 15, 45));
+  expect(zonedParts(lordHowe, "Australia/Lord_Howe")).toMatchObject({ year: 2026, month: 10, day: 4, hour: 2, minute: 45 });
+
+  const { dir, board } = makeTempBoard();
+  try {
+    setupShop(board);
+    for (const [id, timezone, before] of [
+      ["ny", "America/New_York", Date.UTC(2026, 2, 8, 6, 0)],
+      ["berlin", "Europe/Berlin", Date.UTC(2026, 2, 29, 0, 0)],
+    ] as const) {
+      const row = board.defineSchedule(
+        {
+          id,
+          agent: "scheduler",
+          timezone,
+          at: "02:30",
+          result: { topic: "schedule", type: "daily_report_due", summary: id + " {{date}}" },
+        },
+        before,
+      );
+      expect(row.nextAt).toBe(id === "ny" ? ny : berlin);
+      expect(board.tickSchedules((id === "ny" ? ny : berlin) - 1).filter((f) => f.schedule === id)).toEqual([]);
+      const fired = board.tickSchedules(id === "ny" ? ny : berlin);
+      expect(fired.filter((f) => f.schedule === id)).toMatchObject([
+        { schedule: id, scheduledAt: id === "ny" ? ny : berlin, mode: "scheduled" },
+      ]);
+      expect(board.tickSchedules((id === "ny" ? ny : berlin) + 1000)).toEqual([]);
+    }
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("autumn repeated local time fires once at its first occurrence", () => {
+  const { dir, board } = makeTempBoard();
+  try {
+    setupShop(board);
+    // New York 2026-11-01: 01:30 occurs first at 05:30 UTC (EDT), then at 06:30 UTC (EST).
+    const first = Date.UTC(2026, 10, 1, 5, 30);
+    const second = Date.UTC(2026, 10, 1, 6, 30);
+    expect(zonedParts(first, "America/New_York")).toMatchObject({ day: 1, hour: 1, minute: 30 });
+    expect(zonedParts(second, "America/New_York")).toMatchObject({ day: 1, hour: 1, minute: 30 });
+    expect(localToUtc(2026, 11, 1, 1, 30, 0, "America/New_York")).toBe(first);
+
+    const row = board.defineSchedule(
+      {
+        id: "ny-fall",
+        agent: "scheduler",
+        timezone: "America/New_York",
+        at: "01:30",
+        result: { topic: "schedule", type: "daily_report_due", summary: "ny {{date}}" },
+      },
+      Date.UTC(2026, 10, 1, 4, 30),
+    );
+    expect(row.nextAt).toBe(first);
+    expect(board.tickSchedules(first - 1)).toEqual([]);
+    expect(board.tickSchedules(first)).toMatchObject([
+      { schedule: "ny-fall", slot: "2026-11-01", scheduledAt: first, mode: "scheduled" },
+    ]);
+    expect(board.tickSchedules(second)).toEqual([]);
+    expect(board.scheduleFires("ny-fall")).toHaveLength(1);
+    expect(board.schedules()[0].nextAt).toBe(Date.UTC(2026, 10, 2, 6, 30));
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ticks across an autumn repeated local time do not dispatch twice, including after restart", () => {
+  const { dir, path, board } = makeTempBoard();
+  let reopened: Board | undefined;
+  try {
+    setupShop(board);
+    // Berlin 2026-10-25 02:30: first 00:30 UTC (CEST), second 01:30 UTC (CET).
+    const first = Date.UTC(2026, 9, 25, 0, 30);
+    const second = Date.UTC(2026, 9, 25, 1, 30);
+    expect(localToUtc(2026, 10, 25, 2, 30, 0, "Europe/Berlin")).toBe(first);
+
+    for (const id of ["berlin-live", "berlin-downtime"]) {
+      board.defineSchedule(
+        {
+          id,
+          agent: "scheduler",
+          timezone: "Europe/Berlin",
+          at: "02:30",
+          result: { topic: "schedule", type: "daily_report_due", summary: id + " {{date}}" },
+        },
+        Date.UTC(2026, 9, 24, 23, 30),
+      );
+    }
+
+    // The first scan happens during the repeated period, after only the first occurrence.
+    const fired = board.tickSchedules(Date.UTC(2026, 9, 25, 0, 45));
+    expect(fired.map((f) => [f.schedule, f.slot, f.scheduledAt, f.mode])).toEqual([
+      ["berlin-downtime", "2026-10-25", first, "catch_up"],
+      ["berlin-live", "2026-10-25", first, "catch_up"],
+    ]);
+    board.close();
+
+    reopened = new Board(path, "secondhand-shop");
+    for (let t = Date.UTC(2026, 9, 25, 0, 50); t <= Date.UTC(2026, 9, 25, 2, 30); t += 5 * 60_000) {
+      expect(reopened.tickSchedules(t)).toEqual([]);
+    }
+    expect(reopened.tickSchedules(first)).toEqual([]);
+    expect(reopened.tickSchedules(second)).toEqual([]);
+    for (const id of ["berlin-live", "berlin-downtime"])
+      expect(reopened.scheduleFires(id)).toHaveLength(1);
+    expect(reopened.history().filter((f) => f.topic === "schedule")).toHaveLength(2);
+
+    const nextDay = reopened.tickSchedules(Date.UTC(2026, 9, 26, 1, 30));
+    expect(nextDay.map((f) => f.slot)).toEqual(["2026-10-26", "2026-10-26"]);
+  } finally {
+    reopened?.close();
+    try {
+      board.close();
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
