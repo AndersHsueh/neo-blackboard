@@ -9,7 +9,7 @@ import type {
   TurnContext,
   UsageReceipt,
 } from "./types";
-import type { CostLedger } from "./cost";
+import { CostLedger, costLedgerPath } from "./cost";
 import { Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
 import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
@@ -50,7 +50,7 @@ export class Board {
   private listeners = new Set<() => void>();
   private watcher?: FSWatcher;
   private ledger?: CostLedger;
-  private reservations = new Map<string, string>();
+  private ownedCost?: CostLedger;
   private receipts = new Map<string, UsageReceipt>();
   constructor(
     private readonly path: string,
@@ -60,6 +60,13 @@ export class Board {
     const { contractLeaseMs, now, ...storeOptions } = options;
     this.s = new Store(path, name(project), storeOptions);
     this.contractOptions = { leaseMs: contractLeaseMs, now };
+    try {
+      this.discoverCost();
+    } catch (error) {
+      this.ownedCost?.close();
+      this.s.close();
+      throw error;
+    }
   }
   /** Contract access requires an explicit migration to board schema v5. */
   get contracts(): ContractsV2 {
@@ -99,8 +106,40 @@ export class Board {
   }
   /** Attach the separate inference-fee ledger. Principal and fees stay isolated. */
   attachCost(ledger: CostLedger) {
-    if (ledger.project !== this.project) throw Error("cost ledger project mismatch");
+    if (ledger.project !== this.project)
+      throw Error("cost ledger project mismatch");
+    if (
+      this.path !== ":memory:" &&
+      this.path !== "" &&
+      resolve(ledger.path) !== resolve(costLedgerPath(this.path))
+    )
+      throw Error("board cost ledger must use " + costLedgerPath(this.path));
+    if (this.ownedCost && this.ownedCost !== ledger) this.ownedCost.close();
+    if (this.ownedCost !== ledger) this.ownedCost = undefined;
     this.ledger = ledger;
+    this.reconcileCost();
+  }
+  /** A persisted default sidecar remains authoritative after restart. */
+  private discoverCost() {
+    if (this.ledger) return;
+    const ledger = CostLedger.discover(this.path, this.project);
+    if (!ledger) return;
+    this.ownedCost = ledger;
+    try {
+      this.ledger = ledger;
+      this.reconcileCost();
+    } catch (error) {
+      this.ledger = undefined;
+      this.ownedCost = undefined;
+      ledger.close();
+      throw error;
+    }
+  }
+  reconcileCost() {
+    this.discoverCost();
+    const ledger = this.ledger;
+    if (!ledger) throw Error("cost ledger not attached");
+    return this.s.write(() => ledger.reconcile(this.s));
   }
   costSummary() {
     if (!this.ledger) throw Error("cost ledger not attached");
@@ -113,6 +152,7 @@ export class Board {
     return summary;
   }
   inferencePaused() {
+    this.discoverCost();
     return this.ledger?.isPaused() ?? false;
   }
   // Watch the directory since SQLite may replace its WAL. A notification is only
@@ -277,6 +317,8 @@ export class Board {
     return supervision.alerts(this.s, waitMs, now);
   }
   dispatch(limit = 64) {
+    this.discoverCost();
+    if (this.ledger?.needsReconcile(this.s)) this.reconcileCost();
     const n = this.s.write(() => router.dispatch(this.s, limit));
     if (n) this.wake();
     return n;
@@ -302,38 +344,47 @@ export class Board {
     });
   }
   claim(agent: string, priorityAuthor?: string, onlyPriority = false) {
+    this.discoverCost();
     const ledger = this.ledger;
-    return this.s.write(() => {
-      let denied: string | undefined;
-      const job = inbox.claim(
-        this.s,
-        agent,
-        priorityAuthor,
-        onlyPriority,
-        ledger
-          ? {
-              reserve: (info) => {
-                const result = ledger.reserve({
-                  jobId: info.jobId,
-                  agent: info.agent,
-                  workflow: info.workflow,
-                  kind: info.kind,
-                  attempt: info.attempt,
-                  params: { entry: "board", attempt: info.attempt },
-                });
-                if (!result.ok) {
-                  denied = result.reason;
-                  return false;
-                }
-                this.reservations.set(info.jobId, result.id);
-                return true;
-              },
-            }
-          : undefined,
+    if (!ledger)
+      return this.s.write(() =>
+        inbox.claim(this.s, agent, priorityAuthor, onlyPriority),
       );
-      if (denied) this.s.record("cost_paused", agent, null, denied);
-      return job;
-    });
+    try {
+      return this.s.write(() => {
+        ledger.reconcile(this.s);
+        let denied: string | undefined;
+        const job = inbox.claim(this.s, agent, priorityAuthor, onlyPriority, {
+          reserve: (info) => {
+            const result = ledger.reserve({
+              jobId: info.jobId,
+              agent: info.agent,
+              workflow: info.workflow,
+              kind: info.kind,
+              attempt: info.attempt,
+              boardClaim: true,
+              params: { entry: "board", attempt: info.attempt },
+            });
+            if (!result.ok) {
+              denied = result.reason;
+              return false;
+            }
+            return true;
+          },
+        });
+        if (denied) this.s.record("cost_paused", agent, null, denied);
+        return job;
+      });
+    } catch (error) {
+      // The board transaction rolled back. Release any reservation it left behind.
+      // If this also fails, the next attach, claim or dispatch reconciles again.
+      try {
+        this.reconcileCost();
+      } catch {
+        /* Preserve the original claim error. */
+      }
+      throw error;
+    }
   }
   checkpoint(agent: string): string | null {
     principal(this.s, agent);
@@ -346,6 +397,8 @@ export class Board {
     );
   }
   turn(job: Job): TurnContext {
+    this.discoverCost();
+    if (this.ledger && inbox.owned(this.s, job)) this.ledger.requireClaim(job.id, job.attempt);
     const pending: inbox.PendingTurn = this.turns.get(job) ?? { taken: new Map() };
     this.turns.set(job, pending);
     return {
@@ -367,38 +420,45 @@ export class Board {
           receipt.completionTokens < 0
         )
           throw Error("invalid usage receipt");
-        this.receipts.set(job.id, {
+        this.receipts.set(job.token, {
           promptTokens: receipt.promptTokens,
           completionTokens: receipt.completionTokens,
           ...(receipt.provider !== undefined ? { provider: receipt.provider } : {}),
           ...(receipt.model !== undefined ? { model: receipt.model } : {}),
         });
+        if (this.ledger)
+          this.ledger.saveClaimReceipt(job.id, job.attempt, receipt);
       },
     };
   }
-  private settleInvocation(jobId: string, receipt: UsageReceipt | null) {
-    const reservation = this.reservations.get(jobId);
-    this.reservations.delete(jobId);
-    this.receipts.delete(jobId);
-    if (reservation && this.ledger) this.ledger.settle(reservation, receipt);
+  private settleInvocation(job: Job, receipt: UsageReceipt | null) {
+    this.receipts.delete(job.token);
+    if (!this.ledger) return;
+    const entry = this.ledger.claimEntry(job.id, job.attempt);
+    if (entry) this.ledger.settle(entry.id, receipt);
   }
   renew(job: Job) {
     return this.s.write(() => {
       if (!inbox.owned(this.s, job)) return false;
+      this.discoverCost();
+      if (this.ledger) {
+        const entry = this.ledger.claimEntry(job.id, job.attempt);
+        if (!entry || entry.state === "released") return false;
+      }
       this.s.run("UPDATE jobs SET expires=? WHERE id=?", Date.now() + this.leaseMs, job.id);
       return true;
     });
   }
   complete(job: Job, result?: Result | void) {
-    const receipt = this.receipts.get(job.id) ?? null;
+    const receipt = this.receipts.get(job.token) ?? null;
     const ok = this.s.write(() => inbox.finish(this.s, job, result, this.turns.get(job)));
     this.turns.delete(job);
-    this.settleInvocation(job.id, receipt);
+    this.settleInvocation(job, receipt);
     this.wake();
     return ok;
   }
   fail(job: Job, reason: string) {
-    const receipt = this.receipts.get(job.id) ?? null;
+    const receipt = this.receipts.get(job.token) ?? null;
     const ok = this.s.write(() => {
       const row = inbox.owned(this.s, job);
       if (!row) return false;
@@ -407,7 +467,7 @@ export class Board {
     });
     this.turns.delete(job);
     // A failed turn with no usage receipt keeps its reservation pending.
-    this.settleInvocation(job.id, receipt);
+    this.settleInvocation(job, receipt);
     this.wake();
     return ok;
   }
@@ -636,5 +696,6 @@ export class Board {
     this.unwatch();
     this.listeners.clear();
     this.s.close();
+    this.ownedCost?.close();
   }
 }

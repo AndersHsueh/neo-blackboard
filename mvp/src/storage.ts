@@ -13,6 +13,17 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { COST_BACKUP_MARKER } from "./cost-schema";
+import {
+  backupCost,
+  backupMarker,
+  costMode,
+  liveCost,
+  prepareCostRestore,
+  recoverCostRestore,
+  restorePaired,
+  withPairedSnapshot,
+} from "./cost-backup";
 
 export interface Options {
   leaseMs?: number;
@@ -295,7 +306,7 @@ function sameSnapshot(db: Database, backup: string, version: number, content: ()
   }
 }
 
-function createSnapshot(db: Database, destination: string, mode: number): boolean {
+function createSnapshot(db: Database, destination: string, mode: number, paired = false): boolean {
   const temp = destination + "." + crypto.randomUUID() + ".tmp";
   try {
     db.query("VACUUM INTO ?").run(temp);
@@ -313,6 +324,14 @@ function createSnapshot(db: Database, destination: string, mode: number): boolea
       );
     }
     if (check?.quick_check !== "ok") throw Error("backup integrity check failed");
+    if (paired) {
+      const marked = new Database(temp, { strict: true });
+      try {
+        marked.exec("PRAGMA application_id=" + COST_BACKUP_MARKER);
+      } finally {
+        marked.close();
+      }
+    }
     chmodSync(temp, mode & 0o777);
     try {
       // Unlike rename, link never replaces an existing snapshot.
@@ -352,6 +371,57 @@ function snapshotBefore(
   version: number,
   backupFile: string | undefined,
 ): string {
+  return withPairedSnapshot(path, (cost) =>
+    snapshotPair(db, path, version, backupFile, cost),
+  );
+}
+
+function pairedBackupMatches(
+  candidate: string,
+  cost: Database | null,
+): boolean {
+  try {
+    if (!lstatSync(candidate).isFile()) return false;
+    const board = new Database(candidate, { readonly: true, strict: true });
+    let marked: boolean;
+    try {
+      marked = backupMarker(board);
+    } finally {
+      board.close();
+    }
+    const companion = backupCost(candidate);
+    if (!cost) return !marked && !present(companion);
+    return (
+      marked &&
+      sameSnapshot(cost, companion, 1, () =>
+        cost.transaction(() => snapshotContent(cost)).deferred(),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasBackupMarker(candidate: string): boolean {
+  try {
+    const db = new Database(candidate, { readonly: true, strict: true });
+    try {
+      return backupMarker(db);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function snapshotPair(
+  db: Database,
+  path: string,
+  version: number,
+  backupFile: string | undefined,
+  cost: Database | null,
+): string {
   const base = backupFile ?? path + ".v" + version + ".bak";
   const target = canonical(path);
   let cached: string | undefined;
@@ -361,8 +431,48 @@ function snapshotBefore(
     const c = canonical(candidate);
     if ([target, target + "-wal", target + "-shm", target + "-journal"].includes(c))
       throw Error("backup path must differ from database");
-    if (!present(candidate) && createSnapshot(db, candidate, statSync(path).mode)) return candidate;
-    if (sameSnapshot(db, candidate, version, content)) return candidate;
+    if (cost || present(liveCost(path))) {
+      const live = canonical(liveCost(path));
+      for (const suffix of ["", "-wal", "-shm", "-journal"])
+        if (
+          c === live + suffix ||
+          canonical(backupCost(candidate)) === live + suffix
+        )
+          throw Error("backup path must differ from cost database");
+    }
+    const companion = backupCost(candidate);
+    if (!present(candidate)) {
+      if (!cost) {
+        if (
+          !present(companion) &&
+          createSnapshot(db, candidate, statSync(path).mode)
+        )
+          return candidate;
+      } else if (!present(companion)) {
+        // Publish the cost snapshot first; the marked board snapshot completes the pair.
+        if (createSnapshot(cost, companion, costMode(path))) {
+          let published = false;
+          try {
+            published = createSnapshot(
+              db,
+              candidate,
+              statSync(path).mode,
+              true,
+            );
+            if (published) return candidate;
+          } finally {
+            if (!published) rmSync(companion, { force: true });
+          }
+        }
+      }
+    }
+    if (
+      sameSnapshot(db, candidate, version, content) &&
+      (cost || present(companion) || hasBackupMarker(candidate)
+        ? pairedBackupMatches(candidate, cost)
+        : true)
+    )
+      return candidate;
     if (backupFile !== undefined)
       throw Error(
         "existing backup differs from the current database and was not overwritten: " +
@@ -487,6 +597,22 @@ export function restoreSnapshot(path: string, backupFile: string, kind: "board" 
   } finally {
     snap.close();
   }
+  if (kind === "board") {
+    const plan = prepareCostRestore(path, backupFile);
+    if (plan) {
+      const protectedPaths = new Set<string>();
+      for (const live of [canonical(path), canonical(liveCost(path))])
+        for (const suffix of ["", "-wal", "-shm", "-journal"])
+          protectedPaths.add(live + suffix);
+      if (
+        protectedPaths.has(canonical(backupCost(backupFile))) ||
+        protectedPaths.has(canonical(backupFile))
+      )
+        throw Error("backup path must differ from database");
+      restorePaired(path, backupFile, plan);
+      return;
+    }
+  }
   const temp = path + "." + crypto.randomUUID() + ".restore.tmp";
   try {
     copyFileSync(backupFile, temp);
@@ -509,6 +635,7 @@ export class Store {
     opts: Options,
   ) {
     this.location = path;
+    recoverCostRestore(path);
     this.db = new Database(path, { create: true, strict: true });
     try {
       this.db.exec(
@@ -599,6 +726,7 @@ export class Store {
   static migrate(path: string, options: MigrateOptions = {}): StoreMigrationInfo {
     if (path === ":memory:" || path === "")
       throw Error("use board.migrate() for an in-memory board");
+    recoverCostRestore(path);
     if (!existsSync(path)) throw Error("board database does not exist: " + path);
     const db = new Database(path, { create: false, strict: true });
     try {
@@ -621,6 +749,7 @@ export class Store {
    * (<db>.v<to>.bak, or backupFile). Close writers first.
    */
   static rollbackTo(path: string, to: number, backupFile?: string): StoreRollbackInfo {
+    recoverCostRestore(path);
     if (!Number.isInteger(to) || to < 1 || to >= BOARD_SCHEMA_VERSION)
       throw Error("invalid rollback target schema version " + String(to));
     if (!existsSync(path)) throw Error("board database does not exist: " + path);

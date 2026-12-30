@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board } from "../src/board";
@@ -17,7 +17,8 @@ import {
 import { neoHandler } from "../src/process";
 import { Runtime } from "../src/runtime";
 import { Database } from "bun:sqlite";
-import { BOARD_DEFAULT_SCHEMA_VERSION } from "../src/storage";
+import { BOARD_DEFAULT_SCHEMA_VERSION, Store } from "../src/storage";
+import { CostStoreError } from "../src/cost-schema";
 
 const defaultNeoSource = resolve(import.meta.dir, "../../../neo");
 const neoSource =
@@ -52,7 +53,7 @@ test("1. strict isolation: inference billing, overrun, exhaustion and topup neve
   const boardPath = join(dir, "board.sqlite");
   const ledgerPath = costLedgerPath(boardPath);
   const board = new Board(boardPath, "shop-iso");
-  const ledger = new CostLedger(ledgerPath, "shop-iso");
+  const ledger = CostLedger.create(ledgerPath, "shop-iso");
   try {
     expect(ledgerPath).toBe(boardPath + ".cost.sqlite");
     expect(((() => { const d = new Database(boardPath, { readonly: true }); try { return (d.query("PRAGMA user_version").get() as { user_version: number }).user_version; } finally { d.close(); } })())).toBe(BOARD_DEFAULT_SCHEMA_VERSION);
@@ -112,7 +113,7 @@ test("1. strict isolation: inference billing, overrun, exhaustion and topup neve
 
 test("2. unknown price, missing receipt, policy mismatch and fractional rates: never release unsettled reservations", () => {
   const dir = mkdtempSync(join(tmpdir(), "board-cost-pending-"));
-  const ledger = new CostLedger(join(dir, "cost.sqlite"), "shop-pending");
+  const ledger = CostLedger.create(join(dir, "cost.sqlite"), "shop-pending");
   try {
     // Unknown price for DeepSeek-Flash (only MiniMax-M4 priced)
     ledger.configure(
@@ -186,8 +187,8 @@ test("2. unknown price, missing receipt, policy mismatch and fractional rates: n
 
 test("3. multi-process concurrent race for last 1 call admits strictly one; retries, advisor and subtasks share one budget", async () => {
   const dir = mkdtempSync(join(tmpdir(), "board-cost-race-"));
-  const costPath = join(dir, "race.cost.sqlite");
-  const ledger = new CostLedger(costPath, "shop-race");
+  const costPath = costLedgerPath(join(dir, "board.sqlite"));
+  const ledger = CostLedger.create(costPath, "shop-race");
   const workerScript = join(dir, "racer.ts");
   try {
     // Allow 1 call total; spawn 2 independent OS processes competing simultaneously
@@ -293,8 +294,13 @@ console.log(JSON.stringify(res));
 
 test("4. exhaustion pauses Runtime dispatch with alert, while ledger queries and human operator decisions remain available", async () => {
   const dir = mkdtempSync(join(tmpdir(), "board-cost-exhaust-"));
-  const board = new Board(join(dir, "board.sqlite"), "shop-exhaust", { retryMs: 5 });
-  const ledger = new CostLedger(costLedgerPath(join(dir, "board.sqlite")), "shop-exhaust");
+  const board = new Board(join(dir, "board.sqlite"), "shop-exhaust", {
+    retryMs: 5,
+  });
+  const ledger = CostLedger.create(
+    costLedgerPath(join(dir, "board.sqlite")),
+    "shop-exhaust",
+  );
   try {
     ledger.configure(makePolicy({ maxCalls: 1, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 10_000 }));
     board.attachCost(ledger);
@@ -581,8 +587,13 @@ test("6. real CLI and direct NeoActor worker share one main model under host pol
       );
     },
   });
-  const board = new Board(join(dir, "board.sqlite"), "shop-real", { maxAttempts: 1 });
-  const ledger = new CostLedger(costLedgerPath(join(dir, "board.sqlite")), "shop-real");
+  const board = new Board(join(dir, "board.sqlite"), "shop-real", {
+    maxAttempts: 1,
+  });
+  const ledger = CostLedger.create(
+    costLedgerPath(join(dir, "board.sqlite")),
+    "shop-real",
+  );
   const policy = makePolicy({
     provider: "minimax",
     model: "DeepSeek-Flash",
@@ -756,6 +767,416 @@ test("6. real CLI and direct NeoActor worker share one main model under host pol
     stub.stop(true);
     ledger.close();
     board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function recoveryFixture(overrides: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "board-cost-recovery-"));
+  const path = join(dir, "board.sqlite");
+  const costPath = costLedgerPath(path);
+  const board = new Board(path, "recovery", { retryMs: 0, maxAttempts: 3 });
+  board.register({ agent: "boss", read: ["out"], publish: ["work"] });
+  board.register({ agent: "worker", read: ["work"], publish: ["out"] });
+  board.register({ agent: "standalone", read: ["out"], publish: ["out"] });
+  board.subscribe({ agent: "worker", name: "do", all: [{ topic: "work", type: "task" }] });
+  const ledger = CostLedger.create(costPath, "recovery");
+  ledger.configure(makePolicy(overrides));
+  board.attachCost(ledger);
+  const publish = (key: string) => {
+    board.publish("boss", { topic: "work", type: "task", summary: key }, key);
+    board.dispatch();
+  };
+  return { dir, path, costPath, board, ledger, publish };
+}
+
+function sqlRun(path: string, sql: string) {
+  const db = new Database(path);
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
+}
+function sqlGet<T>(path: string, sql: string): T {
+  const db = new Database(path, { readonly: true });
+  try {
+    return db.query(sql).get() as T;
+  } finally {
+    db.close();
+  }
+}
+
+test("7. crash or exception between claim and reservation never dispatches without reserving", () => {
+  const f = recoveryFixture({ maxCalls: 1 });
+  let reopened: Board | undefined;
+  let reopenedLedger: CostLedger | undefined;
+  try {
+    f.publish("one");
+    const original = f.ledger.reserve.bind(f.ledger);
+    f.ledger.reserve = () => {
+      throw Error("injected failure before reservation");
+    };
+    expect(() => f.board.claim("worker")).toThrow("injected failure before reservation");
+    expect(f.board.status().jobs[0].state).toBe("ready");
+    expect(f.ledger.entries()).toHaveLength(0);
+
+    f.ledger.reserve = (input) => {
+      original(input);
+      throw Error("injected failure after reservation");
+    };
+    expect(() => f.board.claim("worker")).toThrow("injected failure after reservation");
+    expect(f.board.status().jobs[0].state).toBe("ready");
+    expect(f.ledger.entries().map((e) => e.state)).toEqual(["released"]);
+    expect(f.ledger.summary().heldMicroUSD).toBe(0);
+    expect(f.ledger.summary().callsUsed).toBe(0);
+    f.ledger.reserve = original;
+
+    // The same job attempt can be reserved again after the orphan was released.
+    const job = f.board.claim("worker")!;
+    expect(job.attempt).toBe(1);
+    const duplicate = f.ledger.reserve({
+      jobId: job.id,
+      agent: job.agent,
+      workflow: job.workflow,
+      attempt: job.attempt,
+      kind: "primary",
+      boardClaim: true,
+    });
+    expect(duplicate.ok).toBe(true);
+    expect(f.ledger.summary().callsUsed).toBe(1);
+    f.board.close();
+    f.ledger.close();
+
+    // Restart discovers the sidecar automatically and keeps the live reservation.
+    reopened = new Board(f.path, "recovery", { retryMs: 0, maxAttempts: 3 });
+    reopenedLedger = new CostLedger(f.costPath, "recovery");
+    expect(reopened.reconcileCost()).toEqual({
+      released: [],
+      pending: [],
+      settled: [],
+      repaired: [],
+      stopped: [],
+    });
+    reopened.turn(job).reportUsage?.({ promptTokens: 100, completionTokens: 100 });
+    expect(reopened.complete(job, { topic: "out", type: "done", summary: "ok" })).toBe(true);
+    expect(reopenedLedger.summary().spentMicroUSD).toBe(1000);
+    expect(reopenedLedger.summary().heldMicroUSD).toBe(0);
+  } finally {
+    if (reopened) {
+      reopened.close();
+      reopenedLedger?.close();
+    } else {
+      tryClean(f);
+    }
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+function tryClean(f: ReturnType<typeof recoveryFixture>) {
+  try {
+    f.board.close();
+  } catch {}
+  try {
+    f.ledger.close();
+  } catch {}
+}
+
+test("8. failed board update releases reservation; killed process is reconciled after restart", async () => {
+  const f = recoveryFixture({ maxCalls: 1 });
+  let closed = false;
+  try {
+    f.publish("one");
+    sqlRun(
+      f.path,
+      "CREATE TRIGGER injected_claim_failure BEFORE UPDATE ON jobs WHEN NEW.state='running' BEGIN SELECT RAISE(ABORT,'injected board claim failure'); END;",
+    );
+    expect(() => f.board.claim("worker")).toThrow("injected board claim failure");
+    expect(f.board.status().jobs[0].state).toBe("ready");
+    expect(f.ledger.entries().map((e) => e.state)).toEqual(["released"]);
+    expect(f.ledger.summary().heldMicroUSD).toBe(0);
+    sqlRun(f.path, "DROP TRIGGER injected_claim_failure");
+
+    const manual = f.ledger.reserve({ agent: "standalone", jobId: "external", kind: "subtask" });
+    expect(manual.ok).toBe(true);
+    if (manual.ok) f.ledger.settle(manual.id, { promptTokens: 0, completionTokens: 0 });
+    f.ledger.decide("operator", "topup", { addCalls: 2 });
+
+    f.board.close();
+    f.ledger.close();
+    closed = true;
+
+    const childCode = [
+      "import { Board } from " + JSON.stringify(resolve(import.meta.dir, "../src/board.ts")) + ";",
+      "import { CostLedger } from " + JSON.stringify(resolve(import.meta.dir, "../src/cost.ts")) + ";",
+      "const board = new Board(process.argv[2], 'recovery', { retryMs: 0, maxAttempts: 3 });",
+      "const original = CostLedger.prototype.reserve;",
+      "CostLedger.prototype.reserve = function (...args) {",
+      "  const result = original.apply(this, args);",
+      "  if (result.ok) process.kill(process.pid, 'SIGKILL');",
+      "  return result;",
+      "};",
+      "board.claim('worker');",
+    ].join("\n");
+    const script = join(f.dir, "crash.ts");
+    writeFileSync(script, childCode);
+    const child = Bun.spawn([process.execPath, script, f.path], { stdout: "pipe", stderr: "pipe" });
+    await child.exited;
+    expect(child.signalCode).toBe("SIGKILL");
+
+    const check = new CostLedger(f.costPath, "recovery");
+    expect(check.entries().filter((e) => e.state === "reserved")).toHaveLength(1);
+    check.close();
+
+    const board = new Board(f.path, "recovery", { retryMs: 0, maxAttempts: 3 });
+    try {
+      const summary = board.costSummary();
+      expect(summary.heldMicroUSD).toBe(0);
+      expect(summary.callsUsed).toBe(1); // standalone call remains accounted for
+      expect(board.status().jobs[0].state).toBe("ready");
+      const job = board.claim("worker")!;
+      expect(job).not.toBeNull();
+      expect(job.attempt).toBe(1);
+      expect(board.costSummary().heldMicroUSD).toBe(10_000);
+
+      // A dispatched call that loses its lease has unknown cost and stays pending.
+      sqlRun(f.path, "UPDATE jobs SET state=state,expires=0 WHERE state='running'");
+      const expired = board.reconcileCost();
+      expect(expired.pending).toHaveLength(1);
+      expect(board.costSummary().heldMicroUSD).toBe(10_000);
+      const pendingId = expired.pending[0];
+      expect(() =>
+        board.costDecision("worker", "resolve", { id: pendingId, actualMicroUSD: 0 }),
+      ).toThrow("human operator decision required");
+      board.costDecision("operator", "resolve", { id: pendingId, actualMicroUSD: 300 });
+      expect(board.costSummary().heldMicroUSD).toBe(0);
+      expect(board.costSummary().spentMicroUSD).toBe(300);
+    } finally {
+      board.close();
+    }
+  } finally {
+    if (!closed) tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("9. reconciliation repairs running jobs without reservations or stops them; saved receipts settle", () => {
+  const f = recoveryFixture({ maxCalls: 2 });
+  try {
+    f.publish("one");
+    const first = f.board.claim("worker")!;
+    // Simulate a running board job whose reservation is absent.
+    sqlRun(f.costPath, "DELETE FROM cost_claims; DELETE FROM cost_entries;");
+    expect(() => f.board.turn(first)).toThrow("COST_RESERVATION_MISSING");
+    expect(f.board.renew(first)).toBe(false);
+    expect(f.board.reconcileCost().repaired).toEqual([first.id]);
+    expect(f.board.renew(first)).toBe(true);
+    f.board.turn(first).reportUsage?.({ promptTokens: 100, completionTokens: 100 });
+
+    // Simulate board completion committed just before a crash prevented settlement.
+    sqlRun(f.path, "UPDATE jobs SET state='done',token=NULL,expires=NULL WHERE state='running'");
+    expect(f.board.reconcileCost().settled).toHaveLength(1);
+    expect(f.ledger.summary().spentMicroUSD).toBe(1000);
+
+    f.publish("two");
+    const second = f.board.claim("worker")!;
+    sqlRun(f.costPath, "DELETE FROM cost_claims WHERE job='" + second.id + "';");
+    f.ledger.decide("operator", "pause");
+    const report = f.board.reconcileCost();
+    expect(report.stopped).toEqual([second.id]);
+    expect(f.board.status().jobs.find((j) => j.id === second.id)?.state).toBe("ready");
+    expect(f.board.renew(second)).toBe(false);
+    expect(f.ledger.alerts().some((a) => a.kind === "missing reservation")).toBe(true);
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("10. cost database requires explicit initialization and rejects unsupported versions without changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "board-cost-version-"));
+  const path = join(dir, "cost.sqlite");
+  try {
+    expect(() => new CostLedger(path, "p")).toThrow("COST_DB_NOT_INITIALIZED");
+    expect(existsSync(path)).toBe(false);
+    const ledger = CostLedger.create(path, "p");
+    ledger.configure(makePolicy());
+    ledger.close();
+    expect(sqlGet<{ user_version: number }>(path, "PRAGMA user_version").user_version).toBe(1);
+    expect(() => CostLedger.create(path, "p")).toThrow("COST_DB_EXISTS");
+    new CostLedger(path, "p").close();
+
+    for (const version of [0, 2, 99]) {
+      sqlRun(path, "PRAGMA user_version=" + version);
+      const before = readFileSync(path);
+      let caught: unknown;
+      try {
+        new CostLedger(path, "p");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CostStoreError);
+      expect((caught as CostStoreError).code).toBe("COST_SCHEMA_VERSION_MISMATCH");
+      expect(readFileSync(path).equals(before)).toBe(true);
+      expect(sqlGet<{ user_version: number }>(path, "PRAGMA user_version").user_version).toBe(version);
+    }
+    sqlRun(path, "PRAGMA user_version=1; DROP TABLE cost_alerts;");
+    expect(() => new CostLedger(path, "p")).toThrow("COST_DB_INVALID");
+    expect(
+      sqlGet(path, "SELECT name FROM sqlite_master WHERE name='cost_alerts'"),
+    ).toBeNull();
+
+    const empty = join(dir, "empty.sqlite");
+    writeFileSync(empty, "");
+    expect(() => new CostLedger(empty, "p")).toThrow("COST_SCHEMA_VERSION_MISMATCH");
+    expect(readFileSync(empty).length).toBe(0);
+
+    const boardPath = join(dir, "board.sqlite");
+    new Board(boardPath, "p").close();
+    const sidecar = CostLedger.create(costLedgerPath(boardPath), "p");
+    sidecar.configure(makePolicy());
+    sidecar.close();
+    sqlRun(costLedgerPath(boardPath), "PRAGMA user_version=2");
+    expect(() => new Board(boardPath, "p")).toThrow("COST_SCHEMA_VERSION_MISMATCH");
+    expect(sqlGet<{ user_version: number }>(costLedgerPath(boardPath), "PRAGMA user_version").user_version).toBe(2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function migrateCli(...args: string[]) {
+  const result = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../migrate.ts"), ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    code: result.exitCode,
+    stdout: result.stdout.toString(),
+    stderr: result.stderr.toString(),
+  };
+}
+
+test("11. migration backups and rollback restore the cost database together with the board", () => {
+  const f = recoveryFixture();
+  let closed = false;
+  try {
+    f.publish("one");
+    const job = f.board.claim("worker")!;
+    f.board.turn(job).reportUsage?.({ promptTokens: 100, completionTokens: 100 });
+    f.board.complete(job);
+    const pending = f.ledger.reserve({ agent: "worker", kind: "subtask" });
+    if (!pending.ok) throw Error("unreachable");
+    f.ledger.settle(pending.id, null);
+    const beforeEntries = f.ledger.entries();
+    const beforeSummary = f.ledger.summary();
+
+    // Backup includes committed WAL data even while the ledger connection is open.
+    const custom = join(f.dir, "custom.bak");
+    f.board.close();
+    const upgraded = migrateCli("upgrade", f.path, "--to", "6", "--backup", custom);
+    expect(upgraded.stderr).toBe("");
+    expect(upgraded.code).toBe(0);
+    expect(existsSync(custom + ".cost")).toBe(true);
+    expect(existsSync(f.path + ".v5.bak.cost")).toBe(true);
+
+    f.ledger.settle(pending.id, null);
+    f.ledger.decide("operator", "topup", { addCalls: 5, addFeeMicroUSD: 1000 });
+    f.ledger.decide("operator", "resolve", { id: pending.id, actualMicroUSD: 700 });
+    f.ledger.close();
+    closed = true;
+
+    // A missing companion must abort before changing either live database.
+    renameSync(custom + ".cost", custom + ".saved");
+    const missing = migrateCli("rollback", f.path, "--backup", custom);
+    expect(missing.code).not.toBe(0);
+    expect(missing.stderr).toContain("COST_BACKUP_MISSING");
+    expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(6);
+    renameSync(custom + ".saved", custom + ".cost");
+
+    const rolled = migrateCli("rollback", f.path, "--backup", custom);
+    expect(rolled.stderr).toBe("");
+    expect(rolled.code).toBe(0);
+    expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(4);
+    const restored = new CostLedger(f.costPath, "recovery");
+    try {
+      expect(restored.entries()).toEqual(beforeEntries);
+      expect(restored.summary()).toEqual(beforeSummary);
+    } finally {
+      restored.close();
+    }
+
+    // Default stepwise upgrade and rollback --to.
+    const board = new Board(f.path, "recovery");
+    const info = board.migrate({ to: 7 });
+    board.close();
+    expect(info.backup).not.toBeNull();
+    expect(existsSync(info.backup! + ".cost")).toBe(true);
+    const changed = new CostLedger(f.costPath, "recovery");
+    changed.decide("operator", "topup", { addCalls: 3 });
+    changed.close();
+    const step = migrateCli("rollback", f.path, "--to", "6");
+    expect(step.code).toBe(0);
+    const after = new CostLedger(f.costPath, "recovery");
+    try {
+      expect(after.summary()).toEqual(beforeSummary);
+    } finally {
+      after.close();
+    }
+    expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(6);
+  } finally {
+    if (!closed) tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("12. backup reuse accounts for changed costs; restoring a pre-cost backup archives the later ledger", () => {
+  const dir = mkdtempSync(join(tmpdir(), "board-cost-backup-"));
+  const path = join(dir, "board.sqlite");
+  try {
+    const board = new Board(path, "p");
+    board.migrate({ to: 5 });
+    expect(existsSync(path + ".v4.bak.cost")).toBe(false);
+    board.close();
+
+    const ledger = CostLedger.create(costLedgerPath(path), "p");
+    ledger.configure(makePolicy());
+    const first = Store.migrate(path, { to: 6 }).backup!;
+    const r = ledger.reserve({ agent: "a", kind: "primary" });
+    if (!r.ok) throw Error("unreachable");
+    ledger.settle(r.id, { promptTokens: 10, completionTokens: 10 });
+    ledger.close();
+
+    Store.rollbackTo(path, 5, first);
+    const again = Store.migrate(path, { to: 6 }).backup!;
+    expect(again).toBe(first);
+
+    // Roll back to the earlier backup that predates the cost ledger.
+    Store.rollbackTo(path, 4);
+    expect(existsSync(costLedgerPath(path))).toBe(false);
+    const archives = readdirSync(dir).filter((n) => n.startsWith("board.sqlite.cost.sqlite.before-rollback-"));
+    expect(archives).toHaveLength(1);
+    const archived = new CostLedger(join(dir, archives[0]), "p");
+    archived.close();
+
+    const fresh = CostLedger.create(costLedgerPath(path), "p");
+    fresh.configure(makePolicy());
+    fresh.close();
+    const a = Store.migrate(path, { to: 5 }).backup!;
+    expect(a).not.toBe(path + ".v4.bak");
+    Store.rollbackTo(path, 4, a);
+    const changed = new CostLedger(costLedgerPath(path), "p");
+    changed.reserve({ agent: "a", kind: "primary" });
+    changed.close();
+    const b = Store.migrate(path, { to: 5 }).backup!;
+    expect(b).not.toBe(a);
+    expect(sqlGet<{ n: number }>(a + ".cost", "SELECT count(*) n FROM cost_entries").n).toBe(0);
+    expect(sqlGet<{ n: number }>(b + ".cost", "SELECT count(*) n FROM cost_entries").n).toBe(1);
+
+    // An incompatible cost database prevents migration and leaves the board unchanged.
+    sqlRun(costLedgerPath(path), "PRAGMA user_version=9");
+    expect(() => Store.migrate(path, { to: 6 })).toThrow("COST_SCHEMA_VERSION_MISMATCH");
+    expect(sqlGet<{ user_version: number }>(path, "PRAGMA user_version").user_version).toBe(5);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

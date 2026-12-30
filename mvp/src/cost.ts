@@ -1,4 +1,14 @@
 import { Database } from "bun:sqlite";
+import { linkSync, rmSync } from "node:fs";
+import {
+  COST_SCHEMA_VERSION,
+  CostStoreError,
+  checkCostDatabase,
+  costSchema,
+  existsCostFile,
+  openCheckedCost,
+} from "./cost-schema";
+import type { Store } from "./storage";
 import {
   normalizeModelPolicy,
   requestRecord,
@@ -19,6 +29,8 @@ export interface ReserveInput {
   workflow?: string;
   kind: ModelCallKind;
   attempt?: number;
+  /** Board dispatch reservation, idempotent for (jobId, attempt). */
+  boardClaim?: boolean;
   /** Explicit flag for advisor calls; automatic paths never set it. */
   explicit?: boolean;
   params?: Record<string, unknown>;
@@ -45,6 +57,7 @@ interface AccountRow {
   call_limit: number;
   paused: number;
   alerted: number;
+  pause_reason: string | null;
 }
 interface EntryRow {
   id: string;
@@ -57,7 +70,7 @@ interface EntryRow {
   model: string;
   params: string;
   reserved_micro: number;
-  state: "reserved" | "settled" | "pending";
+  state: "reserved" | "settled" | "pending" | "released";
   actual_micro: number | null;
   receipt: string | null;
   created_at: number;
@@ -77,33 +90,24 @@ export interface CostDecision {
   detail: Record<string, unknown>;
 }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS cost_policy (
-  project TEXT PRIMARY KEY, policy TEXT NOT NULL, created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS cost_account (
-  project TEXT PRIMARY KEY, principal_cents INTEGER NOT NULL,
-  fee_limit_micro INTEGER NOT NULL, call_limit INTEGER NOT NULL,
-  paused INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS cost_entries (
-  id TEXT PRIMARY KEY, project TEXT NOT NULL, job TEXT, agent TEXT NOT NULL,
-  workflow TEXT, kind TEXT NOT NULL, attempt INTEGER NOT NULL,
-  provider TEXT NOT NULL, model TEXT NOT NULL, params TEXT NOT NULL,
-  reserved_micro INTEGER NOT NULL, state TEXT NOT NULL,
-  actual_micro INTEGER, receipt TEXT,
-  created_at INTEGER NOT NULL, settled_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS cost_entries_project ON cost_entries(project,state);
-CREATE TABLE IF NOT EXISTS cost_alerts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
-  at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS cost_decisions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
-  at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL
-);
-`;
+export interface ReconcileReport {
+  released: string[];
+  pending: string[];
+  settled: string[];
+  repaired: string[];
+  stopped: string[];
+}
+
+interface BoardJob {
+  id: string;
+  agent: string;
+  workflow: string;
+  state: string;
+  attempt: number;
+  expires: number | null;
+}
+
+const memoryInit = Symbol("cost ledger memory initialization");
 
 function positiveAdd(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
@@ -121,27 +125,72 @@ function positiveAdd(value: unknown, field: string): number {
 export class CostLedger {
   private db: Database;
   readonly project: string;
-  constructor(path: string, project: string) {
+  readonly path: string;
+  /** Open an existing ledger. Never creates or migrates a database unless CostLedger.create is used. */
+  constructor(path: string, project: string, memory?: typeof memoryInit) {
     if (!project || project.length > 160) throw Error("invalid cost project");
     this.project = project;
-    this.db = new Database(path, { create: true, strict: true });
+    this.path = path;
+    if (memory === memoryInit) {
+      this.db = new Database(":memory:", { create: true, strict: true });
+      this.db.exec(costSchema);
+      this.db.exec("PRAGMA user_version=" + COST_SCHEMA_VERSION);
+    } else this.db = openCheckedCost(path);
     try {
-      this.db.exec(
-        "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
-      );
-      this.db.exec(schema);
+      this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
+
+  /** Explicitly initialize a new cost database. Existing files are never overwritten. */
+  static create(path: string, project: string): CostLedger {
+    if (!project || project.length > 160) throw Error("invalid cost project");
+    if (path === ":memory:" || path === "")
+      return new CostLedger(":memory:", project, memoryInit);
+    if (existsCostFile(path))
+      throw new CostStoreError(
+        "COST_DB_EXISTS",
+        "cost database already exists: " + path,
+      );
+    const temp = path + "." + crypto.randomUUID() + ".tmp";
+    try {
+      const db = new Database(temp, { create: true, strict: true });
+      try {
+        db.exec("PRAGMA synchronous=FULL");
+        db.transaction(() => {
+          db.exec(costSchema);
+          db.exec("PRAGMA user_version=" + COST_SCHEMA_VERSION);
+        }).immediate();
+      } finally {
+        db.close();
+      }
+      // Publish only a fully initialized database, without replacing a racing creator.
+      try {
+        linkSync(temp, path);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EEXIST")
+          throw new CostStoreError(
+            "COST_DB_EXISTS",
+            "cost database already exists: " + path,
+          );
+        throw e;
+      }
+    } finally {
+      rmSync(temp, { force: true });
+    }
+    return new CostLedger(path, project);
+  }
+
   private state(): { policy: ModelPolicy; account: AccountRow } {
+    this.checkVersion();
     const saved = this.db
       .query<PolicyRow, [string]>("SELECT policy FROM cost_policy WHERE project=?")
       .get(this.project);
     const account = this.db
       .query<AccountRow, [string]>(
-        "SELECT principal_cents,fee_limit_micro,call_limit,paused,alerted FROM cost_account WHERE project=?",
+        "SELECT principal_cents,fee_limit_micro,call_limit,paused,alerted,pause_reason FROM cost_account WHERE project=?",
       )
       .get(this.project);
     if (!saved || !account) throw Error("cost policy not configured");
@@ -159,7 +208,7 @@ export class CostLedger {
         },
         [string]
       >(
-        `SELECT count(*) calls,
+        `SELECT count(CASE WHEN state<>'released' THEN 1 END) calls,
           coalesce(sum(CASE WHEN state='settled' THEN actual_micro ELSE 0 END),0) settled,
           coalesce(sum(CASE WHEN state IN ('reserved','pending') THEN reserved_micro ELSE 0 END),0) held,
           coalesce(sum(CASE WHEN state='pending' THEN 1 ELSE 0 END),0) pending,
@@ -177,7 +226,11 @@ export class CostLedger {
     this.db.query("UPDATE cost_account SET alerted=1 WHERE project=?").run(this.project);
   }
   private pause(detail: string) {
-    this.db.query("UPDATE cost_account SET paused=1 WHERE project=?").run(this.project);
+    this.db
+      .query(
+        "UPDATE cost_account SET paused=1,pause_reason='exhausted' WHERE project=?",
+      )
+      .run(this.project);
     this.alert("exhausted", detail);
   }
   configure(input: unknown): ModelPolicy {
@@ -217,6 +270,22 @@ export class CostLedger {
     return !!account?.paused;
   }
 
+  /** Open the default persisted sidecar only when this project has configured it. */
+  static discover(boardPath: string, project: string): CostLedger | undefined {
+    if (boardPath === ":memory:" || boardPath === "") return undefined;
+    const path = costLedgerPath(boardPath);
+    if (!existsCostFile(path)) return undefined;
+    const ledger = new CostLedger(path, project);
+    try {
+      if (ledger.db.query("SELECT 1 FROM cost_policy WHERE project=?").get(project)) return ledger;
+      ledger.close();
+      return undefined;
+    } catch (error) {
+      ledger.close();
+      throw error;
+    }
+  }
+
   reserve(input: ReserveInput): ReserveResult {
     if (input.kind === "advisor" && input.explicit !== true)
       return { ok: false, reason: "advisor requires an explicit call", paused: this.isPaused() };
@@ -224,10 +293,34 @@ export class CostLedger {
       if (input[field] !== undefined && (typeof input[field] !== "string" || !input[field]!.trim()))
         throw Error("invalid reservation " + field);
     const attempt = input.attempt ?? 1;
-    if (!Number.isSafeInteger(attempt) || attempt < 1) throw Error("invalid reservation attempt");
+    if (!Number.isSafeInteger(attempt) || attempt < 1)
+      throw Error("invalid reservation attempt");
+    if (input.boardClaim && !input.jobId)
+      throw Error("board claim requires a job id");
     return this.db
       .transaction((): ReserveResult => {
         const { policy, account } = this.state();
+        if (input.boardClaim) {
+          const existing = this.db
+            .query<EntryRow, [string, string, number]>(
+              "SELECT e.* FROM cost_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND c.job=? AND c.attempt=?",
+            )
+            .get(this.project, input.jobId!, attempt);
+          if (existing) {
+            if (
+              existing.state !== "reserved" ||
+              existing.agent !== input.agent ||
+              existing.kind !== input.kind
+            )
+              throw Error("cost reservation conflict for job attempt");
+            return {
+              ok: true,
+              id: existing.id,
+              reservedMicroUSD: existing.reserved_micro,
+              params: JSON.parse(existing.params) as Record<string, unknown>,
+            };
+          }
+        }
         if (input.kind === "advisor" && policy.advisor !== "explicit")
           return { ok: false, reason: "advisor disabled by host policy", paused: !!account.paused };
         if (account.paused) return { ok: false, reason: "inference paused", paused: true };
@@ -264,9 +357,218 @@ export class CostLedger {
             policy.maxCallMicroUSD,
             Date.now(),
           );
-        return { ok: true, id, reservedMicroUSD: policy.maxCallMicroUSD, params };
+        if (input.boardClaim)
+          this.db
+            .query(
+              "INSERT INTO cost_claims(project,job,attempt,entry) VALUES (?,?,?,?)",
+            )
+            .run(this.project, input.jobId!, attempt, id);
+        return {
+          ok: true,
+          id,
+          reservedMicroUSD: policy.maxCallMicroUSD,
+          params,
+        };
       })
       .immediate();
+  }
+
+  private checkVersion() {
+    const version = (
+      this.db.query("PRAGMA user_version").get() as { user_version: number }
+    ).user_version;
+    if (version !== COST_SCHEMA_VERSION) checkCostDatabase(this.db);
+  }
+
+  claimEntry(
+    jobId: string,
+    attempt: number,
+  ): { id: string; state: string } | null {
+    this.checkVersion();
+    return this.db
+      .query<{ id: string; state: string }, [string, string, number]>(
+        "SELECT e.id,e.state FROM cost_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND c.job=? AND c.attempt=?",
+      )
+      .get(this.project, jobId, attempt);
+  }
+
+  requireClaim(jobId: string, attempt: number): string {
+    const entry = this.claimEntry(jobId, attempt);
+    if (!entry || (entry.state !== "reserved" && entry.state !== "pending"))
+      throw Error(
+        "COST_RESERVATION_MISSING: running job has no active cost reservation",
+      );
+    return entry.id;
+  }
+
+  /** Persist usage before the board finishes, so reconciliation can settle after a crash. */
+  saveClaimReceipt(jobId: string, attempt: number, receipt: UsageReceipt) {
+    this.db
+      .transaction(() => {
+        const entry = this.claimEntry(jobId, attempt);
+        if (!entry)
+          throw Error(
+            "COST_RESERVATION_MISSING: running job has no cost reservation",
+          );
+        const saved = {
+          promptTokens: receipt.promptTokens,
+          completionTokens: receipt.completionTokens,
+          ...(receipt.provider !== undefined
+            ? { provider: receipt.provider }
+            : {}),
+          ...(receipt.model !== undefined ? { model: receipt.model } : {}),
+        };
+        this.db
+          .query(
+            "UPDATE cost_entries SET receipt=? WHERE project=? AND id=? AND state='reserved'",
+          )
+          .run(JSON.stringify(saved), this.project, entry.id);
+      })
+      .immediate();
+  }
+
+  private openClaims() {
+    return this.db
+      .query<EntryRow & { claim_job: string; claim_attempt: number }, [string]>(
+        "SELECT e.*,c.job AS claim_job,c.attempt AS claim_attempt FROM cost_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND e.state='reserved' ORDER BY e.rowid",
+      )
+      .all(this.project);
+  }
+
+  needsReconcile(board: Store): boolean {
+    this.checkVersion();
+    const now = Date.now();
+    for (const c of this.openClaims()) {
+      const j = board.one<BoardJob>(
+        "SELECT id,agent,workflow,state,attempt,expires FROM jobs WHERE project=? AND id=?",
+        board.project,
+        c.claim_job,
+      );
+      if (
+        !j ||
+        j.attempt !== c.claim_attempt ||
+        j.state !== "running" ||
+        (j.expires ?? 0) <= now
+      )
+        return true;
+    }
+    const running = board.all<{ id: string; attempt: number }>(
+      "SELECT id,attempt FROM jobs WHERE project=? AND state='running'",
+      board.project,
+    );
+    return running.some((j) => !this.claimEntry(j.id, j.attempt));
+  }
+
+  /**
+   * Caller must hold the board write transaction. Every board claim reserves inside
+   * that same lock, so an in-flight claim cannot be mistaken for an orphan.
+   */
+  reconcile(board: Store): ReconcileReport {
+    this.checkVersion();
+    const report: ReconcileReport = {
+      released: [],
+      pending: [],
+      settled: [],
+      repaired: [],
+      stopped: [],
+    };
+    for (const entry of this.openClaims()) {
+      const job = board.one<BoardJob>(
+        "SELECT id,agent,workflow,state,attempt,expires FROM jobs WHERE project=? AND id=?",
+        board.project,
+        entry.claim_job,
+      );
+      if (!job || job.attempt < entry.claim_attempt) {
+        // The board transaction never committed this attempt: nothing was dispatched.
+        this.db
+          .transaction(() => {
+            this.db
+              .query(
+                "UPDATE cost_entries SET state='released',actual_micro=0,receipt=?,settled_at=? WHERE id=?",
+              )
+              .run(
+                JSON.stringify({ reason: "claim not committed" }),
+                Date.now(),
+                entry.id,
+              );
+            this.db
+              .query(
+                "DELETE FROM cost_claims WHERE project=? AND job=? AND attempt=?",
+              )
+              .run(this.project, entry.claim_job, entry.claim_attempt);
+            const { policy, account } = this.state();
+            if (account.paused && account.pause_reason === "exhausted") {
+              const totals = this.totals();
+              if (
+                totals.calls < account.call_limit &&
+                totals.settled + totals.held + policy.maxCallMicroUSD <=
+                  account.fee_limit_micro
+              )
+                this.db
+                  .query(
+                    "UPDATE cost_account SET paused=0,alerted=0,pause_reason=NULL WHERE project=?",
+                  )
+                  .run(this.project);
+            }
+          })
+          .immediate();
+        report.released.push(entry.id);
+        continue;
+      }
+      const active =
+        job.attempt === entry.claim_attempt &&
+        job.state === "running" &&
+        (job.expires ?? 0) > Date.now();
+      if (active) continue;
+      // A dispatched call without a receipt has unknown cost: keep holding its funds.
+      const saved = entry.receipt
+        ? (JSON.parse(entry.receipt) as UsageReceipt)
+        : null;
+      const result = this.settle(entry.id, saved);
+      if (result?.state === "settled") report.settled.push(entry.id);
+      else report.pending.push(entry.id);
+    }
+
+    const running = board.all<BoardJob>(
+      "SELECT id,agent,workflow,state,attempt,expires FROM jobs WHERE project=? AND state='running'",
+      board.project,
+    );
+    for (const job of running) {
+      if (this.claimEntry(job.id, job.attempt)) continue;
+      if ((job.expires ?? 0) > Date.now()) {
+        const result = this.reserve({
+          jobId: job.id,
+          agent: job.agent,
+          workflow: job.workflow,
+          attempt: Math.max(1, job.attempt),
+          kind: job.attempt > 1 ? "retry" : "primary",
+          boardClaim: true,
+          params: { entry: "reconcile", attempt: job.attempt },
+        });
+        if (result.ok) {
+          report.repaired.push(job.id);
+          continue;
+        }
+      }
+      const dead = job.attempt >= board.policy.maxAttempts;
+      board.run(
+        "UPDATE jobs SET state=?,due=?,reason=?,token=NULL,expires=NULL WHERE project=? AND id=? AND state='running' AND attempt=?",
+        dead ? "dead" : "ready",
+        Date.now(),
+        "missing cost reservation",
+        board.project,
+        job.id,
+        job.attempt,
+      );
+      board.record("cost_unreserved", job.agent, job.id, String(job.attempt));
+      this.alert(
+        "missing reservation",
+        "stopped running job without cost reservation: " + job.id,
+        false,
+      );
+      report.stopped.push(job.id);
+    }
+    return report;
   }
 
   settle(id: string, receipt?: UsageReceipt | null): Settlement | null {
@@ -279,6 +581,14 @@ export class CostLedger {
           )
           .get(this.project, id);
         if (!row) return null;
+        if (row.state === "released")
+          return {
+            state: "settled",
+            actualMicroUSD: 0,
+            releasedMicroUSD: 0,
+            overrunMicroUSD: 0,
+            reason: "released before dispatch",
+          };
         if (row.state === "settled")
           return {
             state: "settled",
@@ -355,7 +665,11 @@ export class CostLedger {
         const { account } = this.state();
         const totals = this.totals();
         if (totals.settled + totals.held > account.fee_limit_micro) {
-          this.db.query("UPDATE cost_account SET paused=1 WHERE project=?").run(this.project);
+          this.db
+            .query(
+              "UPDATE cost_account SET paused=1,pause_reason='overrun' WHERE project=?",
+            )
+            .run(this.project);
           this.alert("overrun", "settled cost exceeded fee limit");
         }
         return {
@@ -444,15 +758,48 @@ export class CostLedger {
           if (!addFee && !addCalls) throw Error("topup requires allowance");
           this.db
             .query(
-              "UPDATE cost_account SET fee_limit_micro=fee_limit_micro+?,call_limit=call_limit+?,paused=0,alerted=0 WHERE project=?",
+              "UPDATE cost_account SET fee_limit_micro=fee_limit_micro+?,call_limit=call_limit+?,paused=0,alerted=0,pause_reason=NULL WHERE project=?",
             )
             .run(addFee, addCalls, this.project);
         } else if (action === "pause") {
-          this.db.query("UPDATE cost_account SET paused=1 WHERE project=?").run(this.project);
+          this.db
+            .query(
+              "UPDATE cost_account SET paused=1,pause_reason='manual' WHERE project=?",
+            )
+            .run(this.project);
         } else if (action === "resume") {
           this.db
-            .query("UPDATE cost_account SET paused=0,alerted=0 WHERE project=?")
+            .query(
+              "UPDATE cost_account SET paused=0,alerted=0,pause_reason=NULL WHERE project=?",
+            )
             .run(this.project);
+        } else if (action === "resolve") {
+          // Human reconciliation of an interrupted or uncertain dispatched call.
+          const id = detail.id;
+          if (typeof id !== "string" || !id) throw Error("invalid decision id");
+          if (detail.actualMicroUSD === undefined)
+            throw Error("resolve requires actualMicroUSD");
+          const actual = positiveAdd(detail.actualMicroUSD, "actualMicroUSD");
+          const row = this.db
+            .query<EntryRow, [string, string]>(
+              "SELECT * FROM cost_entries WHERE project=? AND id=?",
+            )
+            .get(this.project, id);
+          if (!row || row.state !== "pending")
+            throw Error("only pending cost entries can be resolved");
+          this.db
+            .query(
+              "UPDATE cost_entries SET state='settled',actual_micro=?,receipt=?,settled_at=? WHERE id=?",
+            )
+            .run(
+              actual,
+              JSON.stringify({
+                resolvedBy: actor,
+                previous: row.receipt ? JSON.parse(row.receipt) : null,
+              }),
+              Date.now(),
+              id,
+            );
         } else {
           throw Error("invalid cost decision");
         }
