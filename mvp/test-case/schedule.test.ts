@@ -681,8 +681,13 @@ test("optional #2 contract binding dispatches tasks idempotently and rejects rev
       role: "dispatcher",
       generation: schedAppt.generation,
     });
-    expect(() => board.tickSchedules(bj(2026, 4, 21, 21, 0))).toThrow("STALE_GENERATION");
-    expect(board.scheduleFires("contract-daily")).toHaveLength(1);
+    expect(board.tickSchedules(bj(2026, 4, 21, 21, 0))).toEqual([]);
+    expect(board.scheduleFires("contract-daily")).toHaveLength(2);
+    expect(board.scheduleFires("contract-daily")[1]).toMatchObject({
+      slot: "2026-04-21",
+      mode: "skipped",
+      factId: null,
+    });
     expect(
       board.contracts.actionForTask("secondhand-shop", "shop-org", "schedule:contract-daily:2026-04-21"),
     ).toBeNull();
@@ -1167,3 +1172,192 @@ test("schedule-host CLI shuts down after a tick that is waiting for the database
     rmSync(dir, { recursive: true, force: true });
   }
 }, 15000);
+
+function skipAudits(board: Board, scheduleId: string) {
+  return board
+    .audit()
+    .filter((a) => a.action === "schedule_skip" && a.ref === scheduleId)
+    .map((a) => JSON.parse(a.detail) as { slot: string; reason: string; mode: string });
+}
+
+test("revoked contract schedule is skipped once without blocking another schedule and resumes after reappointment", () => {
+  const { dir, path, board } = makeTempBoard();
+  try {
+    setupShop(board);
+    const c = board.contracts;
+    c.createOrganization({
+      v: 2,
+      project: "secondhand-shop",
+      org: "shop-org",
+      by: "boss",
+      roles: { dispatcher: ["dispatch"], worker: ["submit"] },
+    });
+    const appointed = c.appoint({
+      v: 2,
+      project: "secondhand-shop",
+      org: "shop-org",
+      by: "boss",
+      role: "dispatcher",
+      agent: "scheduler",
+    });
+    c.appoint({
+      v: 2,
+      project: "secondhand-shop",
+      org: "shop-org",
+      by: "boss",
+      role: "worker",
+      agent: "operator",
+    });
+    // "a-revoked" sorts before "b-healthy", so the failing schedule runs first.
+    for (const id of ["a-revoked", "b-healthy"]) {
+      board.defineSchedule(
+        {
+          id,
+          agent: "scheduler",
+          timezone: BJ,
+          at: "21:00",
+          result: { topic: "schedule", type: "daily_report_due", summary: id + " {{date}}" },
+          ...(id === "a-revoked" ? { contract: { org: "shop-org", role: "worker" } } : {}),
+        },
+        bj(2026, 4, 20, 18, 0),
+      );
+    }
+    c.revoke({
+      v: 2,
+      project: "secondhand-shop",
+      org: "shop-org",
+      by: "boss",
+      role: "dispatcher",
+      generation: appointed.generation,
+    });
+
+    const fired = board.tickSchedules(bj(2026, 4, 20, 21, 0));
+    expect(fired.map((f) => [f.schedule, f.slot, f.mode])).toEqual([
+      ["b-healthy", "2026-04-20", "scheduled"],
+    ]);
+    board.dispatch();
+    expect(board.status().jobs.filter((j) => j.agent === "operator")).toHaveLength(1);
+    expect(board.scheduleFires("a-revoked")).toEqual([
+      {
+        schedule: "a-revoked",
+        slot: "2026-04-20",
+        scheduledAt: bj(2026, 4, 20, 21, 0),
+        firedAt: bj(2026, 4, 20, 21, 0),
+        factId: null,
+        mode: "skipped",
+      },
+    ]);
+    const audits = skipAudits(board, "a-revoked");
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ slot: "2026-04-20", mode: "skipped" });
+    expect(audits[0].reason).toContain("dispatch appointment revoked");
+    expect(board.schedules().find((s) => s.id === "a-revoked")).toMatchObject({
+      enabled: true,
+      nextAt: bj(2026, 4, 21, 21, 0),
+    });
+
+    for (const at of [
+      bj(2026, 4, 20, 21, 0, 1),
+      bj(2026, 4, 20, 22, 0),
+      bj(2026, 4, 20, 20, 0),
+      bj(2026, 4, 21, 20, 59),
+    ])
+      expect(board.tickSchedules(at)).toEqual([]);
+    expect(board.scheduleFires("a-revoked")).toHaveLength(1);
+    expect(skipAudits(board, "a-revoked")).toEqual(audits);
+
+    // The skipped record survives a restart.
+    const reopened = new Board(path, "secondhand-shop");
+    try {
+      expect(reopened.tickSchedules(bj(2026, 4, 21, 20, 59))).toEqual([]);
+      reopened.contracts.appoint({
+        v: 2,
+        project: "secondhand-shop",
+        org: "shop-org",
+        by: "boss",
+        role: "dispatcher",
+        agent: "scheduler",
+      });
+      expect(reopened.tickSchedules(bj(2026, 4, 21, 20, 59, 59))).toEqual([]);
+      const next = reopened.tickSchedules(bj(2026, 4, 21, 21, 0));
+      expect(next.map((f) => [f.schedule, f.slot, f.mode])).toEqual([
+        ["a-revoked", "2026-04-21", "scheduled"],
+        ["b-healthy", "2026-04-21", "scheduled"],
+      ]);
+      expect(
+        reopened.contracts.report("secondhand-shop", "shop-org", "schedule:a-revoked:2026-04-21")
+          .attemptsCount,
+      ).toBe(1);
+      expect(
+        reopened.contracts.actionForTask("secondhand-shop", "shop-org", "schedule:a-revoked:2026-04-20"),
+      ).toBeNull();
+      expect(reopened.scheduleFires("a-revoked").map((f) => f.mode)).toEqual(["skipped", "scheduled"]);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unexpected failure rolls back only its own schedule, records the reason and advances it", () => {
+  const { dir, path, board } = makeTempBoard();
+  const db = new Database(path, { strict: true });
+  try {
+    setupShop(board);
+    for (const id of ["a-broken", "b-healthy", "c-corrupt"]) {
+      board.defineSchedule(
+        {
+          id,
+          agent: "scheduler",
+          timezone: BJ,
+          at: "21:00",
+          result: { topic: "schedule", type: "daily_report_due", summary: id + " {{date}}" },
+        },
+        bj(2026, 4, 20, 18, 0),
+      );
+    }
+    // Fail after the event and audit-related writes, when the fire receipt is inserted.
+    db.exec(`
+      CREATE TRIGGER inject_schedule_failure BEFORE INSERT ON schedule_fires
+      WHEN NEW.schedule='a-broken' AND NEW.mode<>'skipped'
+      BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END;
+    `);
+    db.query("UPDATE schedules SET spec='not-json' WHERE id='c-corrupt'").run();
+
+    const fired = board.tickSchedules(bj(2026, 4, 20, 21, 0));
+    expect(fired.map((f) => f.schedule)).toEqual(["b-healthy"]);
+    expect(board.history().map((f) => f.summary)).toEqual(["b-healthy 2026-04-20"]);
+    expect(board.scheduleFires("a-broken")).toMatchObject([
+      { slot: "2026-04-20", mode: "skipped", factId: null, scheduledAt: bj(2026, 4, 20, 21, 0) },
+    ]);
+    expect(skipAudits(board, "a-broken")).toMatchObject([
+      { slot: "2026-04-20", reason: "unexpected error: injected schedule failure" },
+    ]);
+    expect(board.scheduleFires("c-corrupt")).toMatchObject([{ mode: "skipped", factId: null }]);
+    expect(skipAudits(board, "c-corrupt")[0].reason).toContain("unexpected error:");
+    expect(board.audit().filter((a) => a.action === "schedule")).toHaveLength(1);
+    expect(board.schedules.bind(board)).toThrow(); // corrupt row is still stored
+
+    const before = { fires: board.scheduleFires(), audit: board.audit() };
+    expect(board.tickSchedules(bj(2026, 4, 20, 21, 0, 1))).toEqual([]);
+    expect(board.tickSchedules(bj(2026, 4, 20, 22, 0))).toEqual([]);
+    expect({ fires: board.scheduleFires(), audit: board.audit() }).toEqual(before);
+    expect(
+      db.query("SELECT enabled,next_at FROM schedules WHERE id='a-broken'").get(),
+    ).toEqual({ enabled: 1, next_at: bj(2026, 4, 21, 21, 0) });
+
+    db.exec("DROP TRIGGER inject_schedule_failure");
+    db.query("DELETE FROM schedules WHERE id='c-corrupt'").run();
+    const next = board.tickSchedules(bj(2026, 4, 21, 21, 0));
+    expect(next.map((f) => [f.schedule, f.mode])).toEqual([
+      ["a-broken", "scheduled"],
+      ["b-healthy", "scheduled"],
+    ]);
+  } finally {
+    db.close();
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

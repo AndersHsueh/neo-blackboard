@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand, type Store } from "./storage";
 import { append, name, normalizeResult, principal } from "./contracts";
-import type { ContractsV2 } from "./contracts-v2";
+import { ContractError, type ContractsV2 } from "./contracts-v2";
 import type { Result } from "./types";
 
 export type CatchUp = "once" | "skip";
@@ -172,6 +172,7 @@ function offsetAt(ms: number, timeZone: string) {
 }
 
 /** Convert local wall time to UTC milliseconds in the given timezone. */
+// DST gap: a nonexistent local time converges to an adjacent time; e.g. America/New_York moves it after the jump, while Europe/Berlin moves it before the jump.
 export function localToUtc(
   year: number,
   month: number,
@@ -466,6 +467,209 @@ function recordSkipped(s: Store, spec: ScheduleSpec, occ: Occurrence, now: numbe
  * only the latest missed slot fires (mode="catch_up", recording original scheduled_at);
  * earlier missed slots are recorded in schedule_fires with mode="skipped" and no fact.
  */
+class SkipError extends Error {}
+class SavepointLostError extends Error {}
+
+function failureReason(error: unknown): string {
+  let detail: string;
+  try {
+    detail = error instanceof Error ? error.message : String(error);
+  } catch {
+    detail = "unknown error";
+  }
+  detail = detail.slice(0, 500);
+  if (error instanceof SkipError) return detail;
+  if (error instanceof ContractError && error.code === "STALE_GENERATION")
+    return "stale generation: " + detail;
+  return "unexpected error: " + detail;
+}
+
+/** Record a failed occurrence after rolling back that schedule's partial writes. */
+function recordFailedSchedule(s: Store, row: RawRow, now: number, error: unknown) {
+  let spec: ScheduleSpec | undefined;
+  try {
+    const parsed = JSON.parse(row.spec);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) spec = parsed as ScheduleSpec;
+  } catch {
+    // The raw row still identifies the schedule.
+  }
+
+  let due: Occurrence[] = [];
+  let nextAt: number;
+  try {
+    if (!spec) throw Error("invalid stored schedule");
+    if (row.next_at !== null) due = collectDueOccurrences(spec, row.next_at, now);
+    nextAt = nextOccurrenceAfter(spec, now).at;
+    if (!Number.isSafeInteger(nextAt) || nextAt <= now) throw Error("invalid next occurrence");
+  } catch {
+    // A corrupt stored definition cannot compute its calendar. Defer only this schedule.
+    due = [];
+    nextAt = now + 86_400_000;
+  }
+  if (!due.length) {
+    const at = row.next_at !== null && row.next_at <= now ? row.next_at : now;
+    due = [{ at, slot: "failed:" + at }];
+  }
+  for (const occ of due) {
+    s.run(
+      "INSERT OR IGNORE INTO schedule_fires(project,schedule,slot,scheduled_at,fired_at,fact,mode) VALUES (?,?,?,?,?,NULL,'skipped')",
+      s.project,
+      row.id,
+      occ.slot,
+      occ.at,
+      now,
+    );
+  }
+  // Keep the schedule enabled so a later appointment or transient recovery applies next time.
+  s.run(
+    "UPDATE schedules SET next_at=?, updated_at=? WHERE project=? AND id=?",
+    nextAt,
+    now,
+    s.project,
+    row.id,
+  );
+  const latest = due[due.length - 1];
+  s.record(
+    "schedule_skip",
+    typeof spec?.agent === "string" ? spec.agent : null,
+    row.id,
+    JSON.stringify({
+      slot: latest.slot,
+      scheduledAt: latest.at,
+      mode: "skipped",
+      reason: failureReason(error),
+      nextAt,
+    }),
+  );
+}
+
+function tickOneSchedule(
+  s: Store,
+  row: RawRow,
+  now: number,
+  fired: ScheduleFire[],
+  getContracts?: () => ContractsV2,
+) {
+  // Do not touch or reparse a schedule before its next occurrence.
+  if (row.next_at !== null && now < row.next_at) return;
+  const spec = JSON.parse(row.spec) as ScheduleSpec;
+  let nextAt = row.next_at;
+  if (nextAt === null) {
+    nextAt = nextOccurrenceAfter(spec, now).at;
+    advance(s, spec, nextAt, now);
+    return;
+  }
+  if (now < nextAt) return;
+
+  const due = collectDueOccurrences(spec, nextAt, now);
+  if (!due.length) {
+    advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
+    return;
+  }
+
+  const latest = due[due.length - 1];
+  const earlier = due.slice(0, -1);
+
+  if (spec.catchUp === "skip" && now - latest.at > ON_TIME_GRACE_MS) {
+    for (const occ of due) recordSkipped(s, spec, occ, now);
+    advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
+    s.record("schedule_skip", spec.agent, spec.id, "missed");
+    return;
+  }
+
+  if (!authorActive(s, spec.agent)) {
+    for (const occ of due) recordSkipped(s, spec, occ, now);
+    advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
+    s.record("schedule_skip", spec.agent, spec.id, "agent inactive");
+    return;
+  }
+
+  // Record earlier missed occurrences as skipped (no fact emitted).
+  for (const occ of earlier) recordSkipped(s, spec, occ, now);
+
+  const exists = s.one(
+    "SELECT 1 FROM schedule_fires WHERE project=? AND schedule=? AND slot=?",
+    s.project,
+    spec.id,
+    latest.slot,
+  );
+  if (!exists) {
+    const contracts = spec.contract ? getContracts?.() : undefined;
+    if (spec.contract && !contracts) throw Error("contracts unavailable");
+    let appt: ReturnType<ContractsV2["requireAgentCapability"]> | null = null;
+    if (spec.contract) {
+      try {
+        appt = contracts!.requireAgentCapability(
+          s.project,
+          spec.contract.org,
+          spec.agent,
+          "dispatch",
+        );
+      } catch (error) {
+        if (
+          error instanceof ContractError &&
+          (error.code === "STALE_GENERATION" || error.code === "FORBIDDEN")
+        ) {
+          const reason =
+            error.code === "STALE_GENERATION"
+              ? "dispatch appointment revoked"
+              : "dispatch appointment missing";
+          throw new SkipError(reason + ": " + error.message);
+        }
+        throw error;
+      }
+    }
+
+    const summary = renderTemplate(spec.result.summary, latest.slot, latest.at, 16384);
+    const result: Result = { ...spec.result, summary };
+    const fact = append(s, spec.agent, result, "schedule:" + spec.id + ":" + latest.slot);
+
+    if (spec.contract && contracts && appt) {
+      const key = contractKey(spec.contract.prefix ?? "schedule", spec.id, latest.slot);
+      const title = spec.contract.title
+        ? renderTemplate(spec.contract.title, latest.slot, latest.at, 512)
+        : summary.slice(0, 512);
+      contracts.dispatch({
+        v: 2,
+        project: s.project,
+        org: spec.contract.org,
+        actor: { agent: spec.agent, role: appt.role, generation: appt.generation },
+        action: key,
+        task: key,
+        title,
+        role: spec.contract.role,
+        workflow: fact.workflow,
+        event: fact.id,
+      });
+    }
+
+    const mode: ScheduleFire["mode"] =
+      now - latest.at <= ON_TIME_GRACE_MS ? "scheduled" : "catch_up";
+    s.run(
+      "INSERT INTO schedule_fires(project,schedule,slot,scheduled_at,fired_at,fact,mode) VALUES (?,?,?,?,?,?,?)",
+      s.project,
+      spec.id,
+      latest.slot,
+      latest.at,
+      now,
+      fact.id,
+      mode,
+    );
+    s.record("schedule", spec.agent, fact.id, spec.id + ":" + latest.slot + ":" + mode);
+    fired.push({
+      schedule: spec.id,
+      slot: latest.slot,
+      scheduledAt: latest.at,
+      firedAt: now,
+      factId: fact.id,
+      mode,
+    });
+  }
+
+  advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
+}
+
+/** Each schedule has its own savepoint: a failure skips only that schedule's occurrence. */
 export function tickSchedules(
   s: Store,
   now = Date.now(),
@@ -477,103 +681,41 @@ export function tickSchedules(
     "SELECT * FROM schedules WHERE project=? AND enabled=1 ORDER BY id",
     s.project,
   );
+  const db = s.database();
   const fired: ScheduleFire[] = [];
-  for (const row of rows) {
-    const spec = JSON.parse(row.spec) as ScheduleSpec;
-    let nextAt = row.next_at;
-    if (nextAt === null) {
-      nextAt = nextOccurrenceAfter(spec, now).at;
-      advance(s, spec, nextAt, now);
-      continue;
-    }
-    if (now < nextAt) continue;
 
-    const due = collectDueOccurrences(spec, nextAt, now);
-    if (!due.length) {
-      advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
-      continue;
-    }
-
-    const latest = due[due.length - 1];
-    const earlier = due.slice(0, -1);
-
-    if (spec.catchUp === "skip" && now - latest.at > ON_TIME_GRACE_MS) {
-      for (const occ of due) recordSkipped(s, spec, occ, now);
-      advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
-      s.record("schedule_skip", spec.agent, spec.id, "missed");
-      continue;
-    }
-
-    if (!authorActive(s, spec.agent)) {
-      for (const occ of due) recordSkipped(s, spec, occ, now);
-      advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
-      s.record("schedule_skip", spec.agent, spec.id, "agent inactive");
-      continue;
-    }
-
-    // Record earlier missed occurrences as skipped (no fact emitted).
-    for (const occ of earlier) recordSkipped(s, spec, occ, now);
-
-    const exists = s.one(
-      "SELECT 1 FROM schedule_fires WHERE project=? AND schedule=? AND slot=?",
-      s.project,
-      spec.id,
-      latest.slot,
-    );
-    if (!exists) {
-      const contracts = spec.contract ? getContracts?.() : undefined;
-      if (spec.contract && !contracts) throw Error("contracts unavailable");
-      const appt = spec.contract
-        ? contracts!.requireAgentCapability(s.project, spec.contract.org, spec.agent, "dispatch")
-        : null;
-
-      const summary = renderTemplate(spec.result.summary, latest.slot, latest.at, 16384);
-      const result: Result = { ...spec.result, summary };
-      const fact = append(s, spec.agent, result, "schedule:" + spec.id + ":" + latest.slot);
-
-      if (spec.contract && contracts && appt) {
-        const key = contractKey(spec.contract.prefix ?? "schedule", spec.id, latest.slot);
-        const title = spec.contract.title
-          ? renderTemplate(spec.contract.title, latest.slot, latest.at, 512)
-          : summary.slice(0, 512);
-        contracts.dispatch({
-          v: 2,
-          project: s.project,
-          org: spec.contract.org,
-          actor: { agent: spec.agent, role: appt.role, generation: appt.generation },
-          action: key,
-          task: key,
-          title,
-          role: spec.contract.role,
-          workflow: fact.workflow,
-          event: fact.id,
-        });
+  const isolated = (fn: () => void) => {
+    db.exec("SAVEPOINT schedule_tick");
+    try {
+      fn();
+      db.exec("RELEASE SAVEPOINT schedule_tick");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK TO SAVEPOINT schedule_tick");
+        db.exec("RELEASE SAVEPOINT schedule_tick");
+      } catch {
+        throw new SavepointLostError(failureReason(error));
       }
-
-      const mode: ScheduleFire["mode"] =
-        now - latest.at <= ON_TIME_GRACE_MS ? "scheduled" : "catch_up";
-      s.run(
-        "INSERT INTO schedule_fires(project,schedule,slot,scheduled_at,fired_at,fact,mode) VALUES (?,?,?,?,?,?,?)",
-        s.project,
-        spec.id,
-        latest.slot,
-        latest.at,
-        now,
-        fact.id,
-        mode,
-      );
-      s.record("schedule", spec.agent, fact.id, spec.id + ":" + latest.slot + ":" + mode);
-      fired.push({
-        schedule: spec.id,
-        slot: latest.slot,
-        scheduledAt: latest.at,
-        firedAt: now,
-        factId: fact.id,
-        mode,
-      });
+      throw error;
     }
+  };
 
-    advance(s, spec, nextOccurrenceAfter(spec, now).at, now);
+  for (const row of rows) {
+    const local: ScheduleFire[] = [];
+    try {
+      isolated(() => tickOneSchedule(s, row, now, local, getContracts));
+      fired.push(...local);
+    } catch (error) {
+      if (error instanceof SavepointLostError) throw error;
+      try {
+        isolated(() => recordFailedSchedule(s, row, now, error));
+      } catch (recoveryError) {
+        if (recoveryError instanceof SavepointLostError) throw recoveryError;
+        console.error(
+          "schedule failure could not be recorded (" + row.id + "): " + failureReason(recoveryError),
+        );
+      }
+    }
   }
   return fired;
 }
