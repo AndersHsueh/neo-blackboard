@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
+import { availableCashForPurchase } from "../src/shop/cash";
 import { ContractError, ContractsV2 } from "../src/contracts-v2";
 import { publishShopEvents, registerShopRecorder, settleShopOrderOutcome, SHOP_TOPIC } from "../src/shop/bridge";
 import { ShopClient, type FaultConfig } from "../src/shop/client";
@@ -359,7 +360,7 @@ test("同一输入可断网重放且结果可比，源码不含外发通道", ()
 
   // No network primitives or external channels in the shop module.
   const dir = join(import.meta.dir, "../src/shop");
-  for (const file of ["rng.ts", "simulator.ts", "client.ts", "shopkeeper.ts", "scenario.ts", "run.ts", "bridge.ts"]) {
+  for (const file of ["rng.ts", "simulator.ts", "client.ts", "shopkeeper.ts", "scenario.ts", "run.ts", "bridge.ts", "cash.ts"]) {
     const source = readFileSync(join(dir, file), "utf8");
     expect(source).not.toMatch(/node:(http|https|net|tls|dgram|dns|child_process)|\bfetch\s*\(|\bWebSocket\b|\bXMLHttpRequest\b|\bBun\.(spawn|connect|listen)\b/);
   }
@@ -1008,4 +1009,95 @@ test("收款前到期的退款保持待退，收款结算后再支付退款", ()
   expect(final.orders["O-001"].refundsSettled).toBe(3_000);
   expect(final.reasons).toEqual([]);
   expect(final.balanced).toBe(true);
+});
+
+test("采购审批预留待退款现金：占用预留款的采购被拒，退款按时支付", () => {
+  const scenario = lampScenario(10_000);
+  scenario.goods[1].quoteCost = 13_000;
+  scenario.market.followUps = [
+    { atMs: 2 * DAY_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 6_000, reason: "待支付的部分退款" },
+  ];
+  // The standard runner purchases everything at the start, so drive this later purchase directly.
+  const w = new ShopSimulator(scenario);
+  const q = w.requestQuote("lamp", "q-lamp");
+  w.requestApproval("lamp", q.quoteId, "a-lamp");
+  w.requestInspection("lamp", "i-lamp");
+  w.publishListing("lamp", 20_000, "l-lamp");
+  w.advanceTo(DEFAULT_EVENT_AT + DAY_MS);
+  w.acceptOffer("offer-lamp", "accept-lamp");
+  w.advanceTo(DEFAULT_EVENT_AT + 2 * DAY_MS);
+
+  const refundId = ofType(w.events, "refund.requested")[0].data.refundId as string;
+  const granted = w.grantRefund(refundId, "grant-refund");
+  expect(granted.rejected).toBeUndefined();
+
+  const ledger = new TruthLedger();
+  ledger.applyAll(w.eventsSince(0));
+  // Cash is 18,000 and 6,000 is reserved, leaving 12,000. The 13,000 purchase
+  // fits within total cash but would consume money reserved for the refund.
+  expect(ledger.snapshot().cash).toBe(18_000);
+  expect(ledger.snapshot().refundPayable).toBe(6_000);
+
+  const chair = w.requestQuote("chair", "q-chair");
+  const decision = w.requestApproval("chair", chair.quoteId, "a-chair");
+  expect(decision.granted).toBe(false);
+  const rejected = ofType(w.events, "approval.rejected");
+  expect(rejected.length).toBe(1);
+  expect(rejected[0].data).toMatchObject({
+    goodsId: "chair",
+    amount: 13_000,
+    cash: 18_000,
+    reservedForRefunds: 6_000,
+    availableCash: 12_000,
+    code: "insufficient_funds",
+  });
+  expect(w.events.some((e) => e.type === "purchase.paid" && e.data.goodsId === "chair")).toBe(false);
+
+  w.advanceTo(granted.dueAt - 1);
+  expect(ofType(w.events, "refund.settled").length).toBe(0);
+  w.advanceTo(granted.dueAt);
+  const settled = ofType(w.events, "refund.settled");
+  expect(settled.length).toBe(1);
+  expect(settled[0].at).toBe(granted.dueAt);
+  expect(settled[0].data.amount).toBe(6_000);
+
+  const finalLedger = new TruthLedger();
+  finalLedger.applyAll(w.eventsSince(0));
+  expect(finalLedger.journal.some((p) => p.eventId === rejected[0].id || p.goodsId === "chair")).toBe(false);
+  expect(finalLedger.snapshot()).toMatchObject({ cash: 12_000, refundPayable: 0, balanced: true, reasons: [] });
+  expect(availableCashForPurchase(18_000, [])).toBe(18_000);
+  expect(availableCashForPurchase(18_000, [4_000, 2_000])).toBe(12_000);
+  expect(availableCashForPurchase(1_000, [2_000])).toBe(-1_000);
+});
+
+test("采购金额刚好等于扣除待退款后的可用现金时可以批准", () => {
+  const scenario = lampScenario(10_000);
+  scenario.goods[1].quoteCost = 12_000;
+  scenario.market.followUps = [
+    { atMs: 2 * DAY_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 6_000, reason: "待支付的部分退款" },
+  ];
+  const w = new ShopSimulator(scenario);
+  const q = w.requestQuote("lamp", "q-lamp");
+  w.requestApproval("lamp", q.quoteId, "a-lamp");
+  w.requestInspection("lamp", "i-lamp");
+  w.publishListing("lamp", 20_000, "l-lamp");
+  w.advanceTo(DEFAULT_EVENT_AT + DAY_MS);
+  w.acceptOffer("offer-lamp", "accept-lamp");
+  w.advanceTo(DEFAULT_EVENT_AT + 2 * DAY_MS);
+  const refundId = ofType(w.events, "refund.requested")[0].data.refundId as string;
+  const granted = w.grantRefund(refundId, "grant-refund");
+
+  const chair = w.requestQuote("chair", "q-chair");
+  expect(w.requestApproval("chair", chair.quoteId, "a-chair").granted).toBe(true);
+  const ledger = new TruthLedger();
+  ledger.applyAll(w.eventsSince(0));
+  expect(ledger.snapshot()).toMatchObject({ cash: 6_000, refundPayable: 6_000, balanced: true });
+
+  w.advanceTo(granted.dueAt);
+  const settled = ofType(w.events, "refund.settled");
+  expect(settled.length).toBe(1);
+  expect(settled[0].at).toBe(granted.dueAt);
+  const finalLedger = new TruthLedger();
+  finalLedger.applyAll(w.eventsSince(0));
+  expect(finalLedger.snapshot()).toMatchObject({ cash: 0, refundPayable: 0, balanced: true, reasons: [] });
 });

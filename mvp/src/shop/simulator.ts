@@ -1,5 +1,6 @@
 // Offline second-hand shop world. Virtual clock + fixed seed + 10,000 yuan capital.
 // No network, no real platform, no payment channel: every effect is a deterministic event.
+import { availableCashForPurchase } from "./cash";
 import { Mulberry32, deriveSeed } from "./rng";
 
 export const INITIAL_CAPITAL_CENTS = 1_000_000; // 10,000.00 yuan
@@ -389,7 +390,11 @@ export class ShopSimulator {
         this.emit("approval.denied", { approvalId, goodsId, quoteId, reason }, [requested.id]);
         return { approvalId, goodsId, quoteId, granted: false, amount: g.spec.quoteCost, reason };
       }
-      if (this.capital < g.spec.quoteCost) {
+      const pendingRefunds = [...this.refunds.values()]
+        .filter((refund) => refund.status === "pending")
+        .map((refund) => refund.amount);
+      const availableCash = availableCashForPurchase(this.capital, pendingRefunds);
+      if (availableCash < g.spec.quoteCost) {
         g.status = "denied";
         const reason = "可用现金不足，拒绝采购";
         this.emit(
@@ -399,7 +404,9 @@ export class ShopSimulator {
             goodsId,
             quoteId,
             amount: g.spec.quoteCost,
-            availableCash: this.capital,
+            availableCash,
+            cash: this.capital,
+            reservedForRefunds: this.capital - availableCash,
             code: "insufficient_funds",
             reason,
           },
