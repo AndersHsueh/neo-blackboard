@@ -591,6 +591,35 @@ export function evaluateOnlineProject(project: string, input: OnlineCollectInput
 //   <跨会话消息 id="..." from="..." session="..." mode="..." sent_at="<ISO>">\n<body>\n</跨会话消息>
 // So the "corresponding tool result" is tied to the call through env.id, and
 // its sent_at gives the time used to require the re-read after the terminal time.
+//
+// Board identity: terminal.ts defaults the room to "Board" and sets the host id
+// to "board-" + room. Room registers that identity with name = room (neo
+// src/mailbox/identity.ts createIdentity). neo Mailbox.resolvePeer accepts the
+// exact session id or the name, so the target must be "Board" or "board-Board".
+// The reply frame's session is the sender profile's session ("board-Board") and
+// from is "@" + sender name ("@Board") (neo src/mailbox/inbound.ts senderLabel).
+const BOARD_NAME = "Board";
+const BOARD_SESSION = "board-" + BOARD_NAME;
+
+// Attributes of the outer frame, in the order formatIncomingFrame writes them.
+const FRAME_HEADER =
+  /^id="([^"]*)" from="([^"]*)" session="([^"]*)" mode="([^"]*)" sent_at="([^"]*)"(?: reply_to="[^"]*")?(?: exec="[^"]*")?$/;
+
+// The board returns one task (STATUS goal task) or the whole goal with tasks[]
+// (STATUS goal). Only the accepted task's own submission.version counts.
+function statusHasAcceptedVersion(result: unknown, goal: string, version: string): boolean {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const obj = result as Record<string, any>;
+  const accepted = (task: any) =>
+    !!task &&
+    typeof task === "object" &&
+    task.state === "ACCEPTED" &&
+    !!task.submission &&
+    typeof task.submission === "object" &&
+    task.submission.version === version;
+  if (Array.isArray(obj.tasks)) return obj.id === goal && obj.tasks.some(accepted);
+  return accepted(obj);
+}
 
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -630,6 +659,8 @@ export function statusRereadAfter(
       } catch {
         continue;
       }
+      const target = typeof args?.target === "string" ? args.target.trim() : "";
+      if (target !== BOARD_NAME && target !== BOARD_SESSION) continue;
       const body = typeof args?.body === "string" ? args.body.trim() : "";
       const statusCmd = /^STATUS(?:\s+(\S+))?(?:\s+(\S+))?$/i.exec(body);
       if (!statusCmd) continue;
@@ -649,14 +680,23 @@ export function statusRereadAfter(
         const text = messageText(reply.content);
         const frame = /<跨会话消息 ([^>]*)>\n([\s\S]*?)\n<\/跨会话消息>/.exec(text);
         if (!frame) continue;
+        const header = FRAME_HEADER.exec(frame[1]!);
+        if (!header) continue;
+        if (header[2] !== "@" + BOARD_NAME || header[3] !== BOARD_SESSION) continue;
         const replyBody = frame[2]!;
-        if (!replyBody.startsWith("白板 STATUS ")) continue;
-        if (!replyBody.includes("\n请求 " + requestId)) continue;
-        const sentAt = /sent_at="([^"]+)"/.exec(frame[1]!);
-        const at = sentAt ? Date.parse(sentAt[1]!) : NaN;
+        const prefix = "白板 STATUS ";
+        if (!replyBody.startsWith(prefix)) continue;
+        const trailer = "\n请求 " + requestId;
+        if (!replyBody.endsWith(trailer)) continue;
+        const at = Date.parse(header[5]!);
         if (!Number.isFinite(at) || at < terminalAt) continue;
-        if (!replyBody.includes(version)) continue;
-        if (!replyBody.includes('"state":"ACCEPTED"')) continue;
+        let result: unknown;
+        try {
+          result = JSON.parse(replyBody.slice(prefix.length, replyBody.length - trailer.length));
+        } catch {
+          continue;
+        }
+        if (!statusHasAcceptedVersion(result, goal, version)) continue;
         return true;
       }
     }

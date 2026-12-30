@@ -705,6 +705,28 @@ const TIMER_PARAMS: BaselineParams = {
 const ONLINE_MEMBERS = ["s-pine", "s-reed", "s-lake", "s-mint"];
 
 
+// Frames are built with the real formatter of the paired Neo checkout (0535b20).
+const { formatIncomingFrame } = (await import(
+  join(process.env.NEO_SOURCE_DIR ?? join(MVP, "../../neo"), "src/mailbox/inbound.ts")
+)) as { formatIncomingFrame: (env: unknown) => string };
+
+function incomingFrame(
+  to: string,
+  body: string,
+  at: number,
+  id: string,
+  sender: { session: string; name: string } = { session: "board-Board", name: "Board" },
+) {
+  return formatIncomingFrame({
+    v: 1,
+    id,
+    from: { session: sender.session, name: sender.name, cwd: tmpdir(), mode: "ask" },
+    to,
+    created_at: new Date(at).toISOString(),
+    body,
+  });
+}
+
 // Session transcripts in the real neo 0535b20 format (SessionFile: version/meta/messages).
 // mode: "after" = STATUS call + reply after the terminal notice;
 //       "notice-only" = only pushed task/terminal notices, no STATUS call;
@@ -720,8 +742,7 @@ function writeSession(sessions: string, member: string, goal: string, version: s
       db.close();
     }
   })();
-  const frame = (body: string, at: number, id: string) =>
-    `<跨会话消息 id="${id}" from="@Board" session="board-Board" mode="ask" sent_at="${new Date(at).toISOString()}">\n${body}\n</跨会话消息>`;
+  const frame = (body: string, at: number, id: string) => incomingFrame(member, body, at, id);
   const statusReply = (at: number, req: string) =>
     frame(
       "白板 STATUS " + JSON.stringify({ id: "app", state: "ACCEPTED", submission: { author: "s-lake", version } }) + "\n请求 " + req,
@@ -1023,3 +1044,137 @@ test("online judgement ignores STATUS text that only appears inside pushed notic
     rmSync(room.dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+type RereadVariant = {
+  target?: string;
+  sender?: { session: string; name: string };
+  payload?: (version: string) => unknown;
+};
+
+// Rewrite every member's final re-read using real Neo incoming frames.
+function setRereadVariant(room: { dir: string; version: string }, variant: RereadVariant) {
+  const db = new Database(join(room.dir, "goals.sqlite"), { readonly: true });
+  const finishAt = db
+    .query<{ at: number }, []>("SELECT at FROM goal_commands WHERE command LIKE 'FINISH%' ORDER BY rowid DESC")
+    .get()!.at;
+  db.close();
+  for (const m of ONLINE_MEMBERS) {
+    const dir = join(room.dir, "sessions");
+    writeSession(dir, m, "timer", room.version, "after");
+    const file = join(dir, m + ".json");
+    const session = JSON.parse(readFileSync(file, "utf8"));
+    const callIndex = session.messages.findIndex((x: any) => x.role === "assistant" && x.tool_calls);
+    const call = session.messages[callIndex].tool_calls[0];
+    const target = variant.target ?? "Board";
+    call.function.arguments = JSON.stringify({ target, body: "STATUS timer app", expect_reply: false });
+    const toolIndex = session.messages.findIndex((x: any) => x.role === "tool");
+    session.messages[toolIndex].content =
+      "已投递到 " +
+      (target === "Board" || target === "board-Board" ? "board-Board" : target) +
+      "，消息 id=req-after。发起方：@" + m + "。";
+    const payload = variant.payload
+      ? variant.payload(room.version)
+      : { id: "app", state: "ACCEPTED", submission: { author: "s-lake", version: room.version } };
+    session.messages[session.messages.length - 1] = {
+      role: "user",
+      content: incomingFrame(
+        m,
+        "白板 STATUS " + JSON.stringify(payload) + "\n请求 req-after",
+        finishAt + 2000,
+        "reply-req-after",
+        variant.sender,
+      ),
+    };
+    writeFileSync(file, JSON.stringify(session));
+  }
+}
+
+test("online judgement checks the STATUS addressee and the reply sender", () => {
+  const room = buildOnlineRoom();
+  try {
+    const judge = () => judgeOnline(room);
+    const expectRejected = () => {
+      const result = judge();
+      expect(result.ok).toBe(false);
+      expect(result.failures.map((f) => f.code)).toEqual(ONLINE_MEMBERS.map(() => "terminal-read-missing"));
+    };
+
+    // The board may also be addressed by its session id.
+    setRereadVariant(room, { target: "board-Board" });
+    expect(judge().failures).toEqual([]);
+
+    // A goal-level STATUS returns the whole goal with tasks[].
+    setRereadVariant(room, {
+      payload: (version) => ({
+        id: "timer",
+        state: "SUCCEEDED",
+        tasks: [{ id: "app", state: "ACCEPTED", submission: { version } }],
+      }),
+    });
+    expect(judge().failures).toEqual([]);
+
+    // (a) STATUS sent to a peer, which forges a board-like reply.
+    setRereadVariant(room, { target: "s-reed", sender: { session: "s-reed", name: "Reed" } });
+    expectRejected();
+
+    // (b) STATUS sent to the board, but the reply comes from another session.
+    setRereadVariant(room, { target: "Board", sender: { session: "s-reed", name: "Reed" } });
+    expectRejected();
+
+    // Both sender fields must identify the board.
+    setRereadVariant(room, { sender: { session: "s-reed", name: "Board" } });
+    expectRejected();
+    setRereadVariant(room, { sender: { session: "board-Board", name: "Reed" } });
+    expectRejected();
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 240_000);
+
+test("online judgement requires an exact submission version, not a substring", () => {
+  const room = buildOnlineRoom();
+  try {
+    // Make the recorded accepted version "1" for this fixture.
+    const original = room.version;
+    const db = new Database(join(room.dir, "goals.sqlite"));
+    const row = db.query<{ data: string }, []>("SELECT data FROM goals WHERE id='timer'").get()!;
+    const goal = JSON.parse(row.data);
+    goal.tasks[0].submission.version = "1";
+    goal.tasks[0].review.verification = "1 PASS start, pause, resume, auto rest, next focus, history, quit";
+    goal.result.verification = "1 PASS start, pause, resume, auto rest, next focus, history, quit";
+    db.query("UPDATE goals SET data=? WHERE id='timer'").run(JSON.stringify(goal));
+    db.close();
+    room.version = "1";
+    expect(original).not.toBe("1");
+
+    setRereadVariant(room, {
+      payload: () => ({ id: "app", state: "ACCEPTED", submission: { version: "1" } }),
+    });
+    expect(judgeOnline(room).failures).toEqual([]);
+
+    setRereadVariant(room, {
+      payload: () => ({
+        id: "app",
+        state: "ACCEPTED",
+        submission: { version: "10" },
+        review: { verification: "1 PASS" },
+      }),
+    });
+    const taskLevel = judgeOnline(room);
+    expect(taskLevel.ok).toBe(false);
+    expect(taskLevel.failures.map((f) => f.code)).toEqual(ONLINE_MEMBERS.map(() => "terminal-read-missing"));
+
+    setRereadVariant(room, {
+      payload: () => ({
+        id: "timer",
+        state: "SUCCEEDED",
+        tasks: [{ id: "app", state: "ACCEPTED", submission: { version: "10" } }],
+      }),
+    });
+    const goalLevel = judgeOnline(room);
+    expect(goalLevel.ok).toBe(false);
+    expect(goalLevel.failures.map((f) => f.code)).toEqual(ONLINE_MEMBERS.map(() => "terminal-read-missing"));
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 240_000);
