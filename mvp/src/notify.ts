@@ -1,4 +1,5 @@
 import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import type { Database, Statement, SQLQueryBindings as Value } from "bun:sqlite";
 import type { Fact, Subscription } from "./types";
 import type { Store } from "./storage";
 
@@ -194,6 +195,7 @@ export function attach(s: Store, probeOnly = false) {
   const state = target === ":memory:" ? "missing" : inspectSidecar(target);
   const fresh = state === "missing" || state === "empty";
   const db = s.database();
+  dropSidecarStatements(s);
   db.query("ATTACH DATABASE ? AS notify_db").run(target);
   try {
     if (target !== ":memory:") {
@@ -232,15 +234,58 @@ export function attach(s: Store, probeOnly = false) {
       reconcile(s);
     });
     if (!probeOnly || isInitialized(s)) attachedStores.add(s);
-    else db.exec("DETACH DATABASE notify_db");
+    else {
+      db.exec("DETACH DATABASE notify_db");
+      dropSidecarStatements(s);
+    }
   } catch (error) {
     try {
       db.exec("DETACH DATABASE notify_db");
     } catch {
       /* ignore detach error */
     }
+    dropSidecarStatements(s);
     throw error;
   }
+}
+
+/**
+ * Bun caches statements created through db.query() in a small per-connection cache
+ * (about 20 entries). The notify sidecar adds enough distinct statements to overflow it,
+ * which made every board statement recompile on each call. notify therefore keeps its own
+ * prepared statements, created with db.prepare(), outside that cache.
+ * Statements naming notify_db are dropped whenever the sidecar is detached or re-attached.
+ */
+const prepared = new WeakMap<Database, Map<string, Statement>>();
+const sidecarStatements = new WeakSet<Statement>();
+
+function statement(s: Store, sql: string): Statement {
+  const db = s.database();
+  let cache = prepared.get(db);
+  if (!cache) prepared.set(db, (cache = new Map()));
+  let st = cache.get(sql);
+  if (!st) {
+    st = db.prepare(sql);
+    cache.set(sql, st);
+    if (sql.includes("notify_db")) sidecarStatements.add(st);
+  }
+  return st;
+}
+
+function dropSidecarStatements(s: Store) {
+  const cache = prepared.get(s.database());
+  if (!cache) return;
+  for (const [sql, st] of cache) if (sidecarStatements.has(st)) cache.delete(sql);
+}
+
+function qOne<T>(s: Store, sql: string, ...args: Value[]): T | null {
+  return statement(s, sql).get(...(args as never[])) as T | null;
+}
+function qAll<T>(s: Store, sql: string, ...args: Value[]): T[] {
+  return statement(s, sql).all(...(args as never[])) as T[];
+}
+function qRun(s: Store, sql: string, ...args: Value[]): number {
+  return statement(s, sql).run(...(args as never[])).changes;
 }
 
 /**
@@ -248,14 +293,49 @@ export function attach(s: Store, probeOnly = false) {
  * 1. Drop pending rows whose event no longer exists (board rolled back independently).
  * 2. Rebuild work and critical wakes that should exist but have neither a job nor a
  *    pending row, e.g. after the sidecar was deleted. Discussion is never rebuilt.
+ *
+ * Rebuilds are incremental. notify_stats["rebuild_seq"] is the per-project watermark:
+ * the highest seq already checked. It lives in the sidecar, so losing or recreating the
+ * sidecar loses the watermark and forces one full rebuild. A normal flush or claim only
+ * checks events routed after the watermark. Pending rows are released by flush as before.
  */
+const WATERMARK = "rebuild_seq";
+
 export function reconcile(s: Store) {
-  s.run(
+  qRun(s,
     "DELETE FROM notify_db.notify_pending WHERE project=? " +
       "AND NOT EXISTS (SELECT 1 FROM main.events e WHERE e.project=notify_pending.project AND e.id=notify_pending.event)",
     s.project,
   );
-  rebuild(s);
+  const saved = qOne<{ value: number }>(s,
+    "SELECT value FROM notify_db.notify_stats WHERE project=? AND key=?",
+    s.project,
+    WATERMARK,
+  );
+  // Highest seq of the contiguous routed prefix (dispatch routes events in seq order).
+  const prefix = qOne<{ n: number | null }>(s,
+    "SELECT min(seq) n FROM events WHERE project=? AND routed=0",
+    s.project,
+  )!.n;
+  const top =
+    prefix === null
+      ? qOne<{ n: number }>(s,
+          "SELECT coalesce(max(seq),0) n FROM events WHERE project=?",
+          s.project,
+        )!.n
+      : prefix - 1;
+  let from = saved ? saved.value : 0;
+  // A watermark beyond the board history means board.sqlite was rolled back: recheck everything.
+  if (from > top) from = 0;
+  if (saved && from === saved.value && top <= from) return;
+  rebuild(s, from);
+  qRun(s,
+    "INSERT INTO notify_db.notify_stats(project,key,value) VALUES (?,?,?) " +
+      "ON CONFLICT(project,key) DO UPDATE SET value=excluded.value",
+    s.project,
+    WATERMARK,
+    top,
+  );
 }
 
 interface RebuildRule {
@@ -266,33 +346,55 @@ interface RebuildRule {
 }
 
 function hasJob(s: Store, agent: string, event: string) {
-  return !!s.one(
-    "SELECT 1 FROM jobs j, json_each(j.inputs) x WHERE j.project=? AND j.agent=? AND x.value=? LIMIT 1",
+  // Single-filter wakes use dedup event:<id> / critical:<id>; digest jobs list several inputs.
+  // The dedup probe uses the (project,agent,dedup) index; the json scan only covers digests.
+  if (
+    qOne(s,
+      "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup IN (?, ?) LIMIT 1",
+      s.project,
+      agent,
+      "event:" + event,
+      "critical:" + event,
+    )
+  )
+    return true;
+  return !!qOne(s,
+    "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup LIKE 'digest:%' " +
+      "AND EXISTS (SELECT 1 FROM json_each(jobs.inputs) x WHERE x.value=?) LIMIT 1",
     s.project,
     agent,
     event,
   );
+
 }
 
-function rebuild(s: Store) {
+function rebuild(s: Store, from: number) {
   const policy = policyOf(s);
   const now = (policy.now ?? Date.now)();
-  const rules = s.all<RebuildRule>(
+  const rules = qAll<RebuildRule>(s,
     "SELECT agent, after_seq after, through_seq through, spec FROM rules WHERE project=? ORDER BY id",
     s.project,
   );
   if (!rules.length) return;
   const modes = new Map(
-    s
-      .all<{ agent: string; mode: string; discard: number }>(
+    qAll<{ agent: string; mode: string; discard: number }>(s,
         "SELECT agent, mode, discard_through discard FROM agents WHERE project=?",
         s.project,
       )
       .map((a) => [a.agent, a]),
   );
-  const events = s.all<{ seq: number; fact: string }>(
-    "SELECT seq, fact FROM events WHERE project=? AND routed=1 ORDER BY seq",
+  // Load shed markers once instead of probing audit_log (indexed only by project) per event.
+  const shed = new Set(
+    qAll<{ agent: string | null; ref: string | null }>(s,
+        "SELECT agent, ref FROM audit_log WHERE project=? AND action='notify_shed'",
+        s.project,
+      )
+      .map((r) => r.agent + "\u0000" + r.ref),
+  );
+  const events = qAll<{ seq: number; fact: string }>(s,
+    "SELECT seq, fact FROM events WHERE project=? AND routed=1 AND seq>? ORDER BY seq",
     s.project,
+    from,
   );
   for (const { seq, fact } of events) {
     const event = JSON.parse(fact) as Fact;
@@ -313,7 +415,7 @@ function rebuild(s: Store) {
     for (const agent of agents) {
       if (hasJob(s, agent, event.id)) continue;
       if (
-        s.one(
+        qOne(s,
           "SELECT 1 FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
           s.project,
           agent,
@@ -322,15 +424,7 @@ function rebuild(s: Store) {
       )
         continue;
       // Intentionally shed by pendingLimit: recorded in board.sqlite, so it survives sidecar loss.
-      if (
-        s.one(
-          "SELECT 1 FROM audit_log WHERE project=? AND action='notify_shed' AND agent=? AND ref=?",
-          s.project,
-          agent,
-          event.id,
-        )
-      )
-        continue;
+      if (shed.has(agent + "\u0000" + event.id)) continue;
       if (tier === "critical") {
         enqueue(s, agent, event.workflow, "critical:" + event.id, [event.id]);
         s.record("notify_rebuild", agent, event.id, "critical");
@@ -413,7 +507,7 @@ export interface PendingRow {
 }
 
 function countActive(s: Store, agent: string) {
-  return s.one<{ n: number }>(
+  return qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running')",
     s.project,
     agent,
@@ -421,7 +515,7 @@ function countActive(s: Store, agent: string) {
 }
 
 function countReady(s: Store, agent: string | null) {
-  return s.one<{ n: number }>(
+  return qOne<{ n: number }>(s,
     agent === null
       ? "SELECT count(*) n FROM jobs WHERE project=? AND state='ready'"
       : "SELECT count(*) n FROM jobs WHERE project=? AND agent=? AND state='ready'",
@@ -430,7 +524,7 @@ function countReady(s: Store, agent: string | null) {
 }
 
 function pendingCount(s: Store, agent: string) {
-  return s.one<{ n: number }>(
+  return qOne<{ n: number }>(s,
     "SELECT count(*) n FROM notify_db.notify_pending WHERE project=? AND agent=?",
     s.project,
     agent,
@@ -438,12 +532,12 @@ function pendingCount(s: Store, agent: string) {
 }
 
 function ensureMember(s: Store, agent: string) {
-  s.run(
+  qRun(s,
     "INSERT OR IGNORE INTO notify_db.notify_member(project,agent) VALUES (?,?)",
     s.project,
     agent,
   );
-  return s.one<{ level: number; backoff_until: number; last_grant: number }>(
+  return qOne<{ level: number; backoff_until: number; last_grant: number }>(s,
     "SELECT level,backoff_until,last_grant FROM notify_db.notify_member WHERE project=? AND agent=?",
     s.project,
     agent,
@@ -451,11 +545,11 @@ function ensureMember(s: Store, agent: string) {
 }
 
 function touchGrant(s: Store, agent: string) {
-  const next = s.one<{ n: number }>(
+  const next = qOne<{ n: number }>(s,
     "SELECT coalesce(max(last_grant),0)+1 n FROM notify_db.notify_member WHERE project=?",
     s.project,
   )!.n;
-  s.run(
+  qRun(s,
     "INSERT INTO notify_db.notify_member(project,agent,level,backoff_until,last_grant) VALUES (?,?,0,0,?) " +
       "ON CONFLICT(project,agent) DO UPDATE SET level=0,backoff_until=0,last_grant=excluded.last_grant",
     s.project,
@@ -472,7 +566,7 @@ function bumpBackoff(s: Store, agent: string, policy: Policy, now: number) {
     policy.backoffMs * 2 ** Math.min(level - 1, 20),
   );
   const until = now + delay;
-  s.run(
+  qRun(s,
     "UPDATE notify_db.notify_member SET level=?,backoff_until=? WHERE project=? AND agent=?",
     level,
     until,
@@ -490,7 +584,7 @@ function enqueue(
   inputs: string[],
 ) {
   const job = crypto.randomUUID();
-  const inserted = s.run(
+  const inserted = qRun(s,
     "INSERT INTO jobs(id,project,agent,workflow,dedup,inputs,state,due) " +
       "VALUES (?,?,?,?,?,?,'ready',?) ON CONFLICT(project,agent,dedup) DO NOTHING",
     job,
@@ -510,7 +604,7 @@ function enqueue(
 
 function markReason(s: Store, row: PendingRow, reason: string) {
   if (row.reason === reason) return;
-  s.run(
+  qRun(s,
     "UPDATE notify_db.notify_pending SET reason=? WHERE project=? AND agent=? AND event=?",
     reason,
     s.project,
@@ -536,7 +630,7 @@ function defer(
     if (tier === "work") s.record("notify_shed", agent, event.id, reason);
     return false;
   }
-  const inserted = s.run(
+  const inserted = qRun(s,
     "INSERT OR IGNORE INTO notify_db.notify_pending(project,agent,event,tier,workflow,topic,type,goal,at,reason) " +
       "VALUES (?,?,?,?,?,?,?,?,?,?)",
     s.project,
@@ -562,7 +656,7 @@ function saturation(s: Store, policy: Policy, agent: string): string | null {
 
 function cleanupSeen(s: Store, policy: Policy, now: number) {
   if (policy.dedupWindowMs > 0)
-    s.run(
+    qRun(s,
       "DELETE FROM notify_db.notify_seen WHERE project=? AND at<?",
       s.project,
       now - policy.dedupWindowMs * 2,
@@ -570,7 +664,7 @@ function cleanupSeen(s: Store, policy: Policy, now: number) {
 }
 
 function bump(s: Store, key: string, value: number) {
-  s.run(
+  qRun(s,
     "INSERT INTO notify_db.notify_stats(project,key,value) VALUES (?,?,?) " +
       "ON CONFLICT(project,key) DO UPDATE SET value=max(value,excluded.value)",
     s.project,
@@ -581,15 +675,15 @@ function bump(s: Store, key: string, value: number) {
 
 export function observe(s: Store) {
   if (!attachedStores.has(s)) return;
-  const ready = s.one<{ n: number }>(
+  const ready = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND state='ready'",
     s.project,
   )!.n;
-  const running = s.one<{ n: number }>(
+  const running = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND state='running'",
     s.project,
   )!.n;
-  const pending = s.one<{ n: number }>(
+  const pending = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM notify_db.notify_pending WHERE project=?",
     s.project,
   )!.n;
@@ -637,7 +731,7 @@ export function routeEvent(s: Store, event: Fact, agents: string[]) {
   let duplicate = false;
   const digest = canonicalDiscussion(event.summary);
   if (policy.dedupWindowMs > 0) {
-    const seen = s.one<{ at: number }>(
+    const seen = qOne<{ at: number }>(s,
       "SELECT at FROM notify_db.notify_seen WHERE project=? AND workflow=? AND type=? AND digest=?",
       s.project,
       event.workflow,
@@ -646,7 +740,7 @@ export function routeEvent(s: Store, event: Fact, agents: string[]) {
     );
     if (seen && now - seen.at <= policy.dedupWindowMs) duplicate = true;
     else
-      s.run(
+      qRun(s,
         "INSERT OR REPLACE INTO notify_db.notify_seen(project,workflow,type,digest,at) VALUES (?,?,?,?,?)",
         s.project,
         event.workflow,
@@ -666,7 +760,7 @@ export function routeEvent(s: Store, event: Fact, agents: string[]) {
 }
 
 function pendingRows(s: Store, agent: string): PendingRow[] {
-  return s.all<PendingRow>(
+  return qAll<PendingRow>(s,
     "SELECT agent,event,tier,workflow,topic,type,goal,at,reason FROM notify_db.notify_pending " +
       "WHERE project=? AND agent=? ORDER BY CASE tier WHEN 'work' THEN 0 ELSE 1 END, at, rowid",
     s.project,
@@ -684,8 +778,9 @@ function grantOne(
   agent: string,
   now: number,
   backedOffThisFlush: Set<string>,
+  grantedThisFlush: Set<string>,
 ): boolean {
-  const principal = s.one<{ mode: string }>(
+  const principal = qOne<{ mode: string }>(s,
     "SELECT mode FROM agents WHERE project=? AND agent=?",
     s.project,
     agent,
@@ -695,7 +790,7 @@ function grantOne(
   if (!rows.length) return false;
   if (principal.mode === "stopped") {
     for (const row of rows) {
-      s.run(
+      qRun(s,
         "DELETE FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
         s.project,
         agent,
@@ -714,7 +809,11 @@ function grantOne(
   const agentReady = countReady(s, agent);
   if (agentReady >= policy.memberQueue) {
     for (const row of rows) markReason(s, row, "member_queue");
-    if (!backedOffThisFlush.has(agent)) {
+    // Back off only when the member was already at its cap before this flush granted it a
+    // wake. If this flush itself filled the queue, the next flush sees the cap and backs off
+    // only if the member still has not consumed that wake. Otherwise a member that completes
+    // its job immediately would be held back by a backoff it never caused.
+    if (!grantedThisFlush.has(agent) && !backedOffThisFlush.has(agent)) {
       backedOffThisFlush.add(agent);
       bumpBackoff(s, agent, policy, now);
     }
@@ -728,7 +827,7 @@ function grantOne(
   const firstWork = rows.find((r) => r.tier === "work");
   if (firstWork) {
     enqueue(s, agent, firstWork.workflow, "event:" + firstWork.event, [firstWork.event]);
-    s.run(
+    qRun(s,
       "DELETE FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
       s.project,
       agent,
@@ -768,7 +867,7 @@ function grantOne(
         chunk.map((row) => row.event),
       );
       for (const row of chunk)
-        s.run(
+        qRun(s,
           "DELETE FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
           s.project,
           agent,
@@ -788,9 +887,10 @@ export function flush(s: Store, at?: number): number {
   cleanupSeen(s, policy, now);
   reconcile(s);
   const backedOffThisFlush = new Set<string>();
+  const grantedThisFlush = new Set<string>();
   let granted = 0;
   while (true) {
-    const agents = s.all<{ agent: string }>(
+    const agents = qAll<{ agent: string }>(s,
       "SELECT p.agent agent FROM notify_db.notify_pending p " +
         "LEFT JOIN notify_db.notify_member m ON m.project=p.project AND m.agent=p.agent " +
         "WHERE p.project=? GROUP BY p.agent ORDER BY coalesce(m.last_grant,0), p.agent",
@@ -799,7 +899,8 @@ export function flush(s: Store, at?: number): number {
     if (!agents.length) break;
     let roundGranted = 0;
     for (const { agent } of agents) {
-      if (grantOne(s, policy, agent, now, backedOffThisFlush)) {
+      if (grantOne(s, policy, agent, now, backedOffThisFlush, grantedThisFlush)) {
+        grantedThisFlush.add(agent);
         roundGranted++;
         granted++;
       }
@@ -813,7 +914,7 @@ export function flush(s: Store, at?: number): number {
 /** Suppressed or buffered notifications (still readable from the event store). */
 export function buffered(s: Store, agent?: string): PendingRow[] {
   if (!attachedStores.has(s)) return [];
-  return s.all<PendingRow>(
+  return qAll<PendingRow>(s,
     agent === undefined
       ? "SELECT agent,event,tier,workflow,topic,type,goal,at,reason FROM notify_db.notify_pending WHERE project=? ORDER BY at,rowid"
       : "SELECT agent,event,tier,workflow,topic,type,goal,at,reason FROM notify_db.notify_pending WHERE project=? AND agent=? ORDER BY at,rowid",
@@ -824,7 +925,7 @@ export function buffered(s: Store, agent?: string): PendingRow[] {
 /** Drop buffered discussion of an ended goal so it cannot resurrect after terminal. */
 export function endDiscussion(s: Store, goal: string, host: string) {
   if (!attachedStores.has(s)) return 0;
-  const rows = s.all<{ agent: string; event: string }>(
+  const rows = qAll<{ agent: string; event: string }>(s,
     "SELECT p.agent agent,p.event event FROM notify_db.notify_pending p JOIN main.events e ON e.id=p.event " +
       "WHERE p.project=? AND p.tier='discussion' AND json_extract(e.fact,'$.topic')='room' " +
       "AND json_extract(e.fact,'$.goal')=? AND e.author<>?",
@@ -833,7 +934,7 @@ export function endDiscussion(s: Store, goal: string, host: string) {
     host,
   );
   for (const row of rows) {
-    s.run(
+    qRun(s,
       "DELETE FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
       s.project,
       row.agent,
@@ -884,8 +985,7 @@ const priorityExpr =
 export function report(s: Store): NotifyReport {
   const stats = attachedStores.has(s)
     ? new Map(
-        s
-          .all<{ key: string; value: number }>(
+        qAll<{ key: string; value: number }>(s,
             "SELECT key,value FROM notify_db.notify_stats WHERE project=?",
             s.project,
           )
@@ -893,19 +993,19 @@ export function report(s: Store): NotifyReport {
       )
     : new Map<string, number>();
   const suppressed: Record<string, number> = {};
-  for (const row of s.all<{ detail: string; n: number }>(
+  for (const row of qAll<{ detail: string; n: number }>(s,
     "SELECT detail,count(*) n FROM audit_log WHERE project=? AND action='suppress' GROUP BY detail",
     s.project,
   ))
     suppressed[row.detail] = row.n;
-  const rows = s.all<{
+  const rows = qAll<{
     job: string;
     agent: string;
     priority: number;
     due: number;
     claimed: number;
     fact: string;
-  }>(
+  }>(s,
     "SELECT j.id job,j.agent agent," +
       priorityExpr +
       " priority,j.due due,min(a.at) claimed,e.fact fact " +
@@ -929,25 +1029,25 @@ export function report(s: Store): NotifyReport {
     };
   });
   const critical = deliveries.filter((d) => d.tier === "critical");
-  const totalCritical = s.one<{ n: number }>(
+  const totalCritical = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%'",
     s.project,
   )!.n;
-  const ready = s.one<{ n: number }>(
+  const ready = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND state='ready'",
     s.project,
   )!.n;
-  const running = s.one<{ n: number }>(
+  const running = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND state='running'",
     s.project,
   )!.n;
   const pending = attachedStores.has(s)
-    ? s.one<{ n: number }>(
+    ? qOne<{ n: number }>(s,
         "SELECT count(*) n FROM notify_db.notify_pending WHERE project=?",
         s.project,
       )!.n
     : 0;
-  const undelivered = s.one<{ n: number }>(
+  const undelivered = qOne<{ n: number }>(s,
     "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%' AND state IN ('ready','running')",
     s.project,
   )!.n;
@@ -962,7 +1062,7 @@ export function report(s: Store): NotifyReport {
       peakPending: stats.get("peak_pending") ?? pending,
     },
     suppressed,
-    modelCalls: s.one<{ n: number }>(
+    modelCalls: qOne<{ n: number }>(s,
       "SELECT count(*) n FROM audit_log WHERE project=? AND action='claim'",
       s.project,
     )!.n,
