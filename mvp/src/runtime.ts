@@ -108,6 +108,7 @@ export class Runtime {
     // eligibility inside the transaction, including lease expiry and retry due time.
     const candidates = new Set(jobs.map((j) => j.agent));
     for (const agent of candidates) {
+      if (this.board.inferencePaused()) break;
       const handler = this.handlers.get(agent);
       if (!handler || this.running.has(agent) || modes.get(agent) !== "active") continue;
       const job = this.board.claim(agent);
@@ -126,6 +127,7 @@ export class Runtime {
     if (jobs.length) {
       const current = this.board.liveStatus();
       if (current.pending) return this.wake();
+      if (this.board.inferencePaused()) return this.idle.resolve();
       const active = new Set(current.agents.filter((a) => a.mode === "active").map((a) => a.agent));
       if (current.jobs.some((j) => this.handlers.has(j.agent) && active.has(j.agent))) return;
     }

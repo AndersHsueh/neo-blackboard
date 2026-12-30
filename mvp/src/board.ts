@@ -1,5 +1,15 @@
 import * as supervision from "./supervision";
-import type { Fact, Grant, Job, Mode, Result, Subscription, TurnContext } from "./types";
+import type {
+  Fact,
+  Grant,
+  Job,
+  Mode,
+  Result,
+  Subscription,
+  TurnContext,
+  UsageReceipt,
+} from "./types";
+import type { CostLedger } from "./cost";
 import { Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
 import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
@@ -39,6 +49,9 @@ export class Board {
   private turns = new WeakMap<Job, inbox.PendingTurn>();
   private listeners = new Set<() => void>();
   private watcher?: FSWatcher;
+  private ledger?: CostLedger;
+  private reservations = new Map<string, string>();
+  private receipts = new Map<string, UsageReceipt>();
   constructor(
     private readonly path: string,
     readonly project: string,
@@ -83,6 +96,24 @@ export class Board {
   }
   get leaseMs() {
     return this.s.policy.leaseMs;
+  }
+  /** Attach the separate inference-fee ledger. Principal and fees stay isolated. */
+  attachCost(ledger: CostLedger) {
+    if (ledger.project !== this.project) throw Error("cost ledger project mismatch");
+    this.ledger = ledger;
+  }
+  costSummary() {
+    if (!this.ledger) throw Error("cost ledger not attached");
+    return this.ledger.summary();
+  }
+  costDecision(actor: string, action: string, detail: Record<string, unknown> = {}) {
+    if (!this.ledger) throw Error("cost ledger not attached");
+    const summary = this.ledger.decide(actor, action, detail);
+    this.wake();
+    return summary;
+  }
+  inferencePaused() {
+    return this.ledger?.isPaused() ?? false;
   }
   // Watch the directory since SQLite may replace its WAL. A notification is only
   // a hint. Runtime still scans for missed writes, expired leases and retries.
@@ -271,7 +302,38 @@ export class Board {
     });
   }
   claim(agent: string, priorityAuthor?: string, onlyPriority = false) {
-    return this.s.write(() => inbox.claim(this.s, agent, priorityAuthor, onlyPriority));
+    const ledger = this.ledger;
+    return this.s.write(() => {
+      let denied: string | undefined;
+      const job = inbox.claim(
+        this.s,
+        agent,
+        priorityAuthor,
+        onlyPriority,
+        ledger
+          ? {
+              reserve: (info) => {
+                const result = ledger.reserve({
+                  jobId: info.jobId,
+                  agent: info.agent,
+                  workflow: info.workflow,
+                  kind: info.kind,
+                  attempt: info.attempt,
+                  params: { entry: "board", attempt: info.attempt },
+                });
+                if (!result.ok) {
+                  denied = result.reason;
+                  return false;
+                }
+                this.reservations.set(info.jobId, result.id);
+                return true;
+              },
+            }
+          : undefined,
+      );
+      if (denied) this.s.record("cost_paused", agent, null, denied);
+      return job;
+    });
   }
   checkpoint(agent: string): string | null {
     principal(this.s, agent);
@@ -296,7 +358,29 @@ export class Board {
         pending.checkpoint = path;
       },
       take: (filter) => this.s.read(() => inbox.take(this.s, job, pending, filter)),
+      reportUsage: (receipt) => {
+        if (
+          !receipt ||
+          !Number.isSafeInteger(receipt.promptTokens) ||
+          !Number.isSafeInteger(receipt.completionTokens) ||
+          receipt.promptTokens < 0 ||
+          receipt.completionTokens < 0
+        )
+          throw Error("invalid usage receipt");
+        this.receipts.set(job.id, {
+          promptTokens: receipt.promptTokens,
+          completionTokens: receipt.completionTokens,
+          ...(receipt.provider !== undefined ? { provider: receipt.provider } : {}),
+          ...(receipt.model !== undefined ? { model: receipt.model } : {}),
+        });
+      },
     };
+  }
+  private settleInvocation(jobId: string, receipt: UsageReceipt | null) {
+    const reservation = this.reservations.get(jobId);
+    this.reservations.delete(jobId);
+    this.receipts.delete(jobId);
+    if (reservation && this.ledger) this.ledger.settle(reservation, receipt);
   }
   renew(job: Job) {
     return this.s.write(() => {
@@ -306,12 +390,15 @@ export class Board {
     });
   }
   complete(job: Job, result?: Result | void) {
+    const receipt = this.receipts.get(job.id) ?? null;
     const ok = this.s.write(() => inbox.finish(this.s, job, result, this.turns.get(job)));
     this.turns.delete(job);
+    this.settleInvocation(job.id, receipt);
     this.wake();
     return ok;
   }
   fail(job: Job, reason: string) {
+    const receipt = this.receipts.get(job.id) ?? null;
     const ok = this.s.write(() => {
       const row = inbox.owned(this.s, job);
       if (!row) return false;
@@ -319,6 +406,8 @@ export class Board {
       return true;
     });
     this.turns.delete(job);
+    // A failed turn with no usage receipt keeps its reservation pending.
+    this.settleInvocation(job.id, receipt);
     this.wake();
     return ok;
   }

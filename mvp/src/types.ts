@@ -45,11 +45,19 @@ export interface Job {
   until: number;
 }
 export type Input = Omit<Job, "token" | "until">;
+export interface UsageReceipt {
+  promptTokens: number;
+  completionTokens: number;
+  provider?: string;
+  model?: string;
+}
 /** Host-only capabilities. Never serialize this object to a model or a child process. */
 export interface TurnContext {
   checkpoint(): string | null;
   saveCheckpoint(path: string): void;
   take(filter: Required<Filter>): Fact | null;
+  /** Report the provider's actual usage so the host can settle its fee reservation. */
+  reportUsage?(receipt: UsageReceipt): void;
 }
 export type Handler = (
   input: Input,

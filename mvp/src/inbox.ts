@@ -43,11 +43,21 @@ export function reject(s: Store, row: Row, reason: string, terminal = false) {
   );
   s.record(dead ? "dead" : "retry", row.agent, row.id, reason);
 }
+export interface ClaimReservation {
+  reserve(info: {
+    jobId: string;
+    agent: string;
+    workflow: string;
+    attempt: number;
+    kind: "primary" | "retry";
+  }): boolean;
+}
 export function claim(
   s: Store,
   agent: string,
   priorityAuthor?: string,
   onlyPriority = false,
+  reservation?: ClaimReservation,
 ): Job | null {
   const { grant, mode } = principal(s, agent);
   if (mode !== "active") return null;
@@ -95,6 +105,19 @@ export function claim(
         continue;
       }
     }
+    // Reserve the conservative model-call upper bound before dispatch. A denial
+    // leaves the job ready (paused), never dead, so a human top-up can resume it.
+    if (
+      reservation &&
+      !reservation.reserve({
+        jobId: row.id,
+        agent,
+        workflow: row.workflow,
+        attempt: row.attempt + 1,
+        kind: row.attempt > 0 ? "retry" : "primary",
+      })
+    )
+      return null;
     const token = crypto.randomUUID(),
       until = Date.now() + s.policy.leaseMs;
     s.run(

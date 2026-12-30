@@ -3,6 +3,7 @@ import { join, basename, dirname } from "node:path";
 import { mkdirSync, openSync, fsyncSync, closeSync } from "node:fs";
 import type { Fact } from "../types";
 import type { Command, Reply, Request } from "./wire";
+import { applyPolicyToConfig, normalizeModelPolicy, type ModelPolicy } from "../policy";
 
 process.umask(0o077);
 const src = process.env.NEO_SOURCE_DIR!;
@@ -13,14 +14,24 @@ const [{ Agent }, { Console: NeoConsole }, sessions, tools, config] = await Prom
 );
 const cwd = process.cwd();
 const cfg = config.loadConfig({ cwd }, { settingsDir: process.env.BOARD_SETTINGS_DIR });
-if (
+// Host-fixed model policy. The direct worker must resolve the same main model
+// as the ordinary CLI, with auto model selection, advisor and failover disabled.
+const hostPolicy: ModelPolicy | undefined = process.env.BOARD_MODEL_POLICY
+  ? normalizeModelPolicy(JSON.parse(process.env.BOARD_MODEL_POLICY))
+  : undefined;
+if (hostPolicy) {
+  applyPolicyToConfig(cfg, hostPolicy, "primary", (c, provider, opts) =>
+    config.switchProvider(c, provider, opts),
+  );
+} else if (
   process.env.BOARD_PROVIDER &&
   !config.switchProvider(cfg, process.env.BOARD_PROVIDER, { manual: true }).ok
 )
   throw Error("unknown provider");
 cfg.hooks = {};
 cfg.maxToolIterations = 4;
-cfg.retry.maxAttempts = 2;
+// Internal retries bypass the board reservation ledger; keep them at 1 when hostPolicy is active.
+cfg.retry.maxAttempts = hostPolicy ? 1 : 2;
 cfg.maxTokens = Math.min(cfg.maxTokens, 2048);
 const ui = new NeoConsole(false, false, { stdoutIsTTY: false, stdinIsTTY: false, write: () => {} });
 let current: string | null = null;
@@ -49,6 +60,8 @@ tools.registerTool({
 });
 let gate: Promise<void>;
 async function run(req: Request) {
+  if (req.advisor && (!hostPolicy || hostPolicy.advisor !== "explicit"))
+    throw Error("advisor denied by host policy");
   const restored = req.checkpoint;
   const reset = !agent || current !== restored;
   let history = agent?.messages.length ?? 0;
@@ -69,13 +82,27 @@ async function run(req: Request) {
     }
     await agent.runSessionStart(restored ? "resume" : "new");
   }
+  // Advisor runs only on an explicit host-approved request; reset every turn.
+  if (hostPolicy)
+    agent.setAdvisorState(
+      req.advisor
+        ? {
+            enabled: true,
+            provider: hostPolicy.advisorProvider,
+            model: hostPolicy.advisorModel,
+          }
+        : { enabled: false },
+    );
   pending = undefined;
   wait = undefined;
   if (req.listen)
     gate = new Promise<void>((resolve) => {
       wait = resolve;
     });
-  agent.opt.toolAllowlist = req.listen ? ["await_board"] : [];
+  agent.opt.toolAllowlist = [
+    ...(req.listen ? ["await_board"] : []),
+    ...(req.advisor ? ["advisor"] : []),
+  ];
   send({
     kind: "start",
     session: meta.id,

@@ -5,6 +5,8 @@ export interface Request {
   prompt: string;
   checkpoint: string | null;
   listen?: Required<Filter>;
+  /** Set only by an explicit host-approved advisor request. */
+  advisor?: boolean;
 }
 export type Command = Request | { kind: "deliver"; fact: Fact };
 export type Reply =
