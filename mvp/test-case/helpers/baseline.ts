@@ -84,6 +84,14 @@ export const BASELINE_SOURCES = [
   "examples/check-timer.ts",
   "examples/check-delivery.ts",
   "examples/sandbox.ts",
+  "examples/run-baseline.ts",
+  "examples/baseline/config.ts",
+  "examples/baseline/network-guard.ts",
+  "examples/baseline/proxy.ts",
+  "examples/baseline/pty.ts",
+  "examples/audit-live.ts",
+  "src/neo/actor.ts",
+  "src/neo/worker.ts",
 ];
 
 export function sourceFingerprint(root: string, files: readonly string[] = BASELINE_SOURCES) {
@@ -468,55 +476,31 @@ export function collectOnlineFacts(input: OnlineCollectInput): BaselineFacts {
       db.close();
     }
   }
-  // STATUS re-reads by each member after the goal ended.
-  const statusByActor = new Map<string, string[]>();
+  // Terminal time: when the FINISH that ended the goal was journaled.
+  let terminalAt: number | undefined;
   if (existsSync(goalsDb)) {
     const db = new Database(goalsDb, { readonly: true });
     try {
       const rows = db
-        .query<{ actor: string; command: string; result: string; at: number }, []>(
-          "SELECT actor, command, result, at FROM goal_commands ORDER BY rowid",
+        .query<{ command: string; result: string; at: number }, []>(
+          "SELECT command, result, at FROM goal_commands ORDER BY rowid",
         )
         .all();
-      const endedAt = rows
+      terminalAt = rows
         .filter((r) => /^FINISH\b/i.test(r.command.trim()) && /SUCCEEDED/.test(r.result))
         .map((r) => r.at)
         .pop();
-      for (const row of rows) {
-        if (!/^STATUS\b/i.test(row.command.trim())) continue;
-        if (endedAt !== undefined && row.at < endedAt) continue;
-        const list = statusByActor.get(row.actor) ?? [];
-        list.push(row.result);
-        statusByActor.set(row.actor, list);
-      }
     } finally {
       db.close();
     }
   }
-  // STATUS is not journaled in goal_commands, so the re-read is looked up in the
-  // member's own Neo session transcript (tool results / received messages).
-  const transcript = (participant: string) => {
-    if (!input.sessionsDir) return "";
-    const file = join(input.sessionsDir, participant + ".json");
-    if (!existsSync(file)) return "";
-    try {
-      return readFileSync(file, "utf8");
-    } catch {
-      return "";
-    }
-  };
   const reads = input.participants.map((participant) => ({
     participant,
     sawTerminal: (delivered.get(participant) ?? []).some((body) => body.includes(terminalBody)),
     sawVersion:
       !!version &&
-      ((statusByActor.get(participant) ?? []).some(
-        (result) => result.includes(version) && result.includes('"state":"ACCEPTED"'),
-      ) ||
-        (() => {
-          const text = transcript(participant);
-          return text.includes(version) && /ACCEPTED/.test(text) && /SUCCEEDED/.test(text);
-        })()),
+      terminalAt !== undefined &&
+      statusRereadAfter(input.sessionsDir, participant, input.goal, version, terminalAt),
   }));
 
   let exported: BaselineFacts["export"];
@@ -583,4 +567,99 @@ export function evaluateOnlineProject(project: string, input: OnlineCollectInput
   const facts = collectOnlineFacts(input);
   const evaluation = evaluateBaseline(facts);
   return { project, ok: evaluation.ok, failures: evaluation.failures, evaluation, facts };
+}
+
+// ---------------------------------------------------------------------------
+// STATUS re-read detection from a member's Neo session transcript.
+//
+// Depends on neo 0535b20 (/workspace/nb-eval/base/neo). Session file format
+// (neo src/session.ts, SessionFile): { version: 1, meta: {...}, messages: Message[] },
+// stored at <stateDir>/sessions/<session id>.json. Message (neo src/llm/types.ts):
+//   assistant tool call: messages[i].role === "assistant",
+//     messages[i].tool_calls[k] = { id, type: "function", function: { name, arguments } }
+//     where arguments is a JSON string.
+//   tool result: messages[j].role === "tool", messages[j].tool_call_id === id,
+//     messages[j].name, messages[j].content.
+// Messages carry no timestamps.
+//
+// A member asks the board for STATUS by calling send_message (neo
+// src/tools/mailbox.ts) with arguments { target: "Board", body: "STATUS ..." }.
+// The tool result only confirms delivery: "已投递到 ..., 消息 id=<env.id>。".
+// The board answers with a mailbox message "白板 STATUS <result>\n请求 <env.id>"
+// (blackboard src/neo/room.ts), injected as a user message framed by
+// formatIncomingFrame (neo src/mailbox/inbound.ts):
+//   <跨会话消息 id="..." from="..." session="..." mode="..." sent_at="<ISO>">\n<body>\n</跨会话消息>
+// So the "corresponding tool result" is tied to the call through env.id, and
+// its sent_at gives the time used to require the re-read after the terminal time.
+
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content
+      .map((part) => (part && typeof part === "object" && (part as any).type === "text" ? String((part as any).text ?? "") : ""))
+      .join("");
+  return "";
+}
+
+export function statusRereadAfter(
+  sessionsDir: string | undefined,
+  participant: string,
+  goal: string,
+  version: string,
+  terminalAt: number,
+): boolean {
+  if (!sessionsDir) return false;
+  const file = join(sessionsDir, participant + ".json");
+  if (!existsSync(file)) return false;
+  let messages: any[];
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed?.messages)) return false;
+    messages = parsed.messages;
+  } catch {
+    return false;
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
+    for (const call of m.tool_calls) {
+      if (call?.type !== "function" || call?.function?.name !== "send_message") continue;
+      let args: any;
+      try {
+        args = JSON.parse(String(call.function.arguments ?? ""));
+      } catch {
+        continue;
+      }
+      const body = typeof args?.body === "string" ? args.body.trim() : "";
+      const statusCmd = /^STATUS(?:\s+(\S+))?(?:\s+(\S+))?$/i.exec(body);
+      if (!statusCmd) continue;
+      if (statusCmd[1] && statusCmd[1] !== goal) continue;
+      // Corresponding tool result: delivery confirmation carrying the message id.
+      const toolResult = messages
+        .slice(i + 1)
+        .find((x) => x?.role === "tool" && x.tool_call_id === call.id && x.name === "send_message");
+      if (!toolResult) continue;
+      const idMatch = /消息 id=([^\s。]+)。/.exec(messageText(toolResult.content));
+      if (!idMatch) continue;
+      const requestId = idMatch[1]!;
+      // Board reply to exactly this request, delivered as an incoming message.
+      for (let j = i + 1; j < messages.length; j++) {
+        const reply = messages[j];
+        if (reply?.role !== "user") continue;
+        const text = messageText(reply.content);
+        const frame = /<跨会话消息 ([^>]*)>\n([\s\S]*?)\n<\/跨会话消息>/.exec(text);
+        if (!frame) continue;
+        const replyBody = frame[2]!;
+        if (!replyBody.startsWith("白板 STATUS ")) continue;
+        if (!replyBody.includes("\n请求 " + requestId)) continue;
+        const sentAt = /sent_at="([^"]+)"/.exec(frame[1]!);
+        const at = sentAt ? Date.parse(sentAt[1]!) : NaN;
+        if (!Number.isFinite(at) || at < terminalAt) continue;
+        if (!replyBody.includes(version)) continue;
+        if (!replyBody.includes('"state":"ACCEPTED"')) continue;
+        return true;
+      }
+    }
+  }
+  return false;
 }

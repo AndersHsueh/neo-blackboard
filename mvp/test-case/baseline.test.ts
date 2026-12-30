@@ -704,6 +704,65 @@ const TIMER_PARAMS: BaselineParams = {
 };
 const ONLINE_MEMBERS = ["s-pine", "s-reed", "s-lake", "s-mint"];
 
+
+// Session transcripts in the real neo 0535b20 format (SessionFile: version/meta/messages).
+// mode: "after" = STATUS call + reply after the terminal notice;
+//       "notice-only" = only pushed task/terminal notices, no STATUS call;
+//       "before" = STATUS call and reply before the terminal time.
+function writeSession(sessions: string, member: string, goal: string, version: string, mode: "after" | "notice-only" | "before") {
+  const finishAt = (() => {
+    const db = new Database(join(sessions, "..", "goals.sqlite"), { readonly: true });
+    try {
+      return db
+        .query<{ at: number }, []>("SELECT at FROM goal_commands WHERE command LIKE 'FINISH%' ORDER BY rowid DESC")
+        .get()!.at;
+    } finally {
+      db.close();
+    }
+  })();
+  const frame = (body: string, at: number, id: string) =>
+    `<跨会话消息 id="${id}" from="@Board" session="board-Board" mode="ask" sent_at="${new Date(at).toISOString()}">\n${body}\n</跨会话消息>`;
+  const statusReply = (at: number, req: string) =>
+    frame(
+      "白板 STATUS " + JSON.stringify({ id: "app", state: "ACCEPTED", submission: { author: "s-lake", version } }) + "\n请求 " + req,
+      at,
+      "reply-" + req,
+    );
+  const call = (req: string) => ({
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      {
+        id: "call_" + req,
+        type: "function",
+        function: { name: "send_message", arguments: JSON.stringify({ target: "Board", body: "STATUS " + goal + " app", expect_reply: false }) },
+      },
+    ],
+  });
+  const delivered = (req: string) => ({
+    role: "tool",
+    tool_call_id: "call_" + req,
+    name: "send_message",
+    content: "已投递到 Board，消息 id=" + req + "。发起方：@" + member + "。",
+  });
+  const terminalNotice = { role: "user", content: frame("Goal " + goal + " SUCCEEDED STATUS " + goal, finishAt + 500, "notice-1") };
+  const taskNotice = { role: "user", content: frame("Goal " + goal + " Task app ACCEPTED " + version + " by s-mint. STATUS " + goal + " app", finishAt - 1000, "notice-0") };
+  let messages: unknown[];
+  if (mode === "after")
+    messages = [taskNotice, terminalNotice, call("req-after"), delivered("req-after"), { role: "user", content: statusReply(finishAt + 2000, "req-after") }];
+  else if (mode === "before")
+    messages = [call("req-before"), delivered("req-before"), { role: "user", content: statusReply(finishAt - 2000, "req-before") }, taskNotice, terminalNotice];
+  else messages = [taskNotice, terminalNotice];
+  writeFileSync(
+    join(sessions, member + ".json"),
+    JSON.stringify({
+      version: 1,
+      meta: { id: member, path: join(sessions, member + ".json"), createdAt: new Date(finishAt - 60000).toISOString(), updatedAt: new Date(finishAt + 3000).toISOString(), model: "fixture", cwd: sessions, turns: 1 },
+      messages,
+    }),
+  );
+}
+
 function buildOnlineRoom(options: { operatorFinish?: boolean } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "baseline-online-")));
   const board = new Board(join(dir, "board.sqlite"), "timer");
@@ -749,16 +808,7 @@ function buildOnlineRoom(options: { operatorFinish?: boolean } = {}) {
   goals.close();
   const sessions = join(dir, "sessions");
   mkdirSync(sessions, { recursive: true });
-  for (const m of ONLINE_MEMBERS)
-    writeFileSync(
-      join(sessions, m + ".json"),
-      JSON.stringify({
-        messages: [
-          { role: "tool", name: "send_message", content: "白板 STATUS timer app " + JSON.stringify({ id: "app", state: "ACCEPTED", submission: { version } }) },
-          { role: "user", content: "Goal timer SUCCEEDED STATUS timer" },
-        ],
-      }),
-    );
+  for (const m of ONLINE_MEMBERS) writeSession(sessions, m, "timer", version, "after");
   const journalPath = join(dir, "events.jsonl");
   const bridgeParams = {
     limit: TIMER_PARAMS.limit,
@@ -927,3 +977,49 @@ test("unsandboxed fallback does not fail a correct delivery whose child leaves a
     expect(Date.now() - started).toBeLessThan(8_000);
   });
 }, 30_000);
+
+test("online judgement fails when members only received notices and never re-read STATUS", () => {
+  const room = buildOnlineRoom();
+  try {
+    for (const m of ONLINE_MEMBERS) writeSession(join(room.dir, "sessions"), m, "timer", room.version, "notice-only");
+    const result = judgeOnline(room);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("terminal-read-missing");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("online judgement ignores a STATUS re-read made before the terminal time", () => {
+  const room = buildOnlineRoom();
+  try {
+    for (const m of ONLINE_MEMBERS) writeSession(join(room.dir, "sessions"), m, "timer", room.version, "before");
+    const result = judgeOnline(room);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("terminal-read-missing");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("online judgement ignores STATUS text that only appears inside pushed notices", () => {
+  const room = buildOnlineRoom();
+  try {
+    // A notice quoting a STATUS reply must not count as the member's own re-read.
+    for (const m of ONLINE_MEMBERS) {
+      writeSession(join(room.dir, "sessions"), m, "timer", room.version, "notice-only");
+      const file = join(room.dir, "sessions", m + ".json");
+      const session = JSON.parse(readFileSync(file, "utf8"));
+      session.messages.push({
+        role: "user",
+        content: "白板 STATUS " + JSON.stringify({ state: "ACCEPTED", version: room.version }) + " SUCCEEDED",
+      });
+      writeFileSync(file, JSON.stringify(session));
+    }
+    const result = judgeOnline(room);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.code)).toContain("terminal-read-missing");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}, 60_000);

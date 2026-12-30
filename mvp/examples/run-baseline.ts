@@ -334,7 +334,7 @@ function gitVersion() {
   const run = (args: string[]) =>
     Bun.spawnSync(["git", ...args], { cwd: ROOT, stdout: "pipe", stderr: "ignore" });
   const head = run(["rev-parse", "HEAD"]);
-  const status = run(["status", "--porcelain", "--untracked-files=no"]);
+  const status = run(["status", "--porcelain", "--untracked-files=all"]);
   return {
     sha: head.exitCode === 0 ? head.stdout.toString().trim() : null,
     dirty: status.exitCode === 0 ? status.stdout.toString().trim().length > 0 : null,
