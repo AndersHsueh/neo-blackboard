@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -755,6 +755,70 @@ test("optional #2 contract binding dispatches tasks idempotently and rejects rev
   }
 });
 
+// Find live Linux processes running a resident test host or schedule-host CLI for these files.
+function remainingResidentHosts(matches: (arg: string) => boolean): number[] {
+  if (process.platform !== "linux") return [];
+  const found: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    try {
+      const args = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
+      const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+      if (stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] === "Z") continue;
+      const resident = args
+        .slice(1)
+        .some((arg) => /\/neo-schedule-[^/]+\/resident-host\.ts$/.test(arg) && matches(arg));
+      const cli = args.includes(resolve(here, "../schedule-host.ts")) && args.some(matches);
+      if (resident || cli) found.push(pid);
+    } catch {
+      // The process exited while scanning.
+    }
+  }
+  return found;
+}
+
+async function stopResidentHosts(
+  proc: { pid: number; exited: Promise<number>; kill: (signal?: NodeJS.Signals) => void },
+  find: () => number[],
+  graceMs = 2000,
+): Promise<void> {
+  const signal = (name: NodeJS.Signals) => {
+    // Send each process one signal; repeated SIGTERM would start shutdown twice.
+    const pids = new Set(find());
+    if (!done) {
+      pids.delete(proc.pid);
+      try {
+        proc.kill(name);
+      } catch {
+        // Already exited.
+      }
+    }
+    for (const pid of pids) {
+      try {
+        process.kill(pid, name);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+  };
+  let done = false;
+  void proc.exited.then(() => {
+    done = true;
+  });
+  const wait = async (ms: number) => {
+    const deadline = Date.now() + ms;
+    while ((!done || find().length > 0) && Date.now() < deadline) await Bun.sleep(20);
+    return done && find().length === 0;
+  };
+  if (done && find().length === 0) return;
+  signal("SIGTERM");
+  if (await wait(graceMs)) return;
+  signal("SIGKILL");
+  if (!(await wait(2000))) throw Error("resident host did not exit after SIGKILL");
+}
+
 test("resident host keeps processing inquiries and the 21:00 daily report after all clients closed", async () => {
   const envVar = "NEO_TEST_HOST_SECRET_" + crypto.randomUUID().replaceAll("-", "").slice(0, 12);
   const secret = "resident-host-secret-0123456789abcdef";
@@ -824,11 +888,13 @@ test("resident host keeps processing inquiries and the 21:00 daily report after 
       ].join("\n"),
     );
 
-    const proc = Bun.spawn(["bun", hostScript], {
+    // Use the actual runtime: "bun" on PATH may be a wrapper that does not forward signals.
+    const proc = Bun.spawn([process.execPath, hostScript], {
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, [envVar]: secret },
     });
+    const remaining = () => remainingResidentHosts((arg) => arg === hostScript);
     try {
       const deadline = Date.now() + 8_000;
       let quotes = 0;
@@ -847,9 +913,11 @@ test("resident host keeps processing inquiries and the 21:00 daily report after 
       expect(quotes).toBe(1);
       expect(reports).toBe(1);
     } finally {
-      proc.kill("SIGTERM");
-      await proc.exited;
+      await stopResidentHosts(proc, remaining);
     }
+    // Normal completion must stop the actual host cleanly on SIGTERM.
+    expect(proc.exitCode).toBe(0);
+    expect(remaining()).toEqual([]);
   } finally {
     delete process.env[envVar];
     rmSync(dir, { recursive: true, force: true });
@@ -1496,3 +1564,69 @@ test("ticks across an autumn repeated local time do not dispatch twice, includin
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The nested run executes every other schedule test; only this recursive check is disabled.
+if (process.platform === "linux" && process.env.NEO_SCHEDULE_LEAK_CHECK !== "1") {
+  test("schedule suite leaves no resident-host processes after it finishes", async () => {
+    const isolated = realpathSync(mkdtempSync(join(tmpdir(), "neo-schedule-leak-")));
+    const remaining = () =>
+      remainingResidentHosts(
+        (arg) =>
+          arg.startsWith(isolated + "/") &&
+          (/\/neo-schedule-[^/]+\/resident-host\.ts$/.test(arg) || arg.endsWith("/board.sqlite")),
+      );
+    const proc = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
+      cwd: here,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        TMPDIR: isolated,
+        TMP: isolated,
+        TEMP: isolated,
+        NEO_SCHEDULE_LEAK_CHECK: "1",
+      },
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, 120_000);
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      const leftovers = remaining();
+      if (code !== 0 || timedOut || leftovers.length > 0) {
+        // Indent nested summaries so the full-test aggregator does not count them twice.
+        const output = (stdout + "\n" + stderr)
+          .split("\n")
+          .map((line) => "    | " + line)
+          .join("\n");
+        throw Error(
+          "nested schedule suite exit=" + code + ", timedOut=" + timedOut +
+            ", leftover resident hosts=" + JSON.stringify(leftovers) + "\n" + output,
+        );
+      }
+      expect(stderr + stdout).toMatch(/[1-9]\d* pass/);
+      expect(leftovers).toEqual([]);
+    } finally {
+      clearTimeout(timer);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        await proc.exited;
+      }
+      // Only processes belonging to this isolated run are cleaned up after recording failure.
+      for (const pid of remaining()) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+      rmSync(isolated, { recursive: true, force: true });
+    }
+  }, 150_000);
+}
