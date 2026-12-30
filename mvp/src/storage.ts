@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COST_BACKUP_MARKER } from "./cost-schema";
+import { COST_BACKUP_MARKER, COST_SCHEMA_VERSION } from "./cost-schema";
 import {
   backupCost,
   backupMarker,
@@ -393,7 +393,7 @@ function pairedBackupMatches(
     if (!cost) return !marked && !present(companion);
     return (
       marked &&
-      sameSnapshot(cost, companion, 1, () =>
+      sameSnapshot(cost, companion, COST_SCHEMA_VERSION, () =>
         cost.transaction(() => snapshotContent(cost)).deferred(),
       )
     );

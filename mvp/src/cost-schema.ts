@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 
-export const COST_SCHEMA_VERSION = 1;
+export const COST_SCHEMA_VERSION = 2;
 /** Written only into a board backup whose matching cost snapshot is <backup>.cost. */
 export const COST_BACKUP_MARKER = 0x4e424331;
 
@@ -38,6 +38,13 @@ CREATE TABLE cost_claims (
   project TEXT NOT NULL, job TEXT NOT NULL, attempt INTEGER NOT NULL,
   entry TEXT NOT NULL UNIQUE, PRIMARY KEY(project,job,attempt)
 );
+CREATE TABLE cost_advisor_claims (
+  project TEXT NOT NULL, job TEXT NOT NULL, attempt INTEGER NOT NULL,
+  entry TEXT NOT NULL UNIQUE, PRIMARY KEY(project,job,attempt)
+);
+CREATE TABLE cost_alert_state (
+  project TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(project,kind)
+);
 CREATE TABLE cost_alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
   at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
@@ -55,6 +62,28 @@ for (const statement of costSchema.split(";")) {
   const sql = normalizeSql(statement);
   const m = sql.match(/^CREATE (?:TABLE|INDEX) (\w+)/);
   if (m) expectedObjects.set(m[1], sql);
+}
+
+const columnCache = new Map<string, string[]>();
+function expectedColumns(table: string): string[] {
+  if (columnCache.size === 0) {
+    const reference = new Database(":memory:");
+    try {
+      reference.exec(costSchema);
+      for (const [name, sql] of expectedObjects) {
+        if (sql.startsWith("CREATE TABLE "))
+          columnCache.set(
+            name,
+            (reference.query('PRAGMA table_info("' + name + '")').all() as { name: string }[]).map(
+              (c) => c.name,
+            ),
+          );
+      }
+    } finally {
+      reference.close();
+    }
+  }
+  return columnCache.get(table) ?? [];
 }
 
 export function existsCostFile(path: string): boolean {
@@ -96,6 +125,23 @@ export function checkCostDatabase(db: Database): void {
         COST_SCHEMA_VERSION +
         "; refusing implicit initialization or migration",
     );
+  for (const [table, sql] of expectedObjects) {
+    if (!sql.startsWith("CREATE TABLE ")) continue;
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+      throw new CostStoreError("COST_SCHEMA_TABLE_MISSING", "cost database is missing table " + table);
+    const columns = new Set(
+      (db.query('PRAGMA table_info("' + table + '")').all() as { name: string }[]).map(
+        (c) => c.name,
+      ),
+    );
+    for (const column of expectedColumns(table)) {
+      if (!columns.has(column))
+        throw new CostStoreError(
+          "COST_SCHEMA_COLUMN_MISSING",
+          "cost database table " + table + " is missing column " + column,
+        );
+    }
+  }
   const actual = new Map(
     objects.map((o) => [o.name, normalizeSql(o.sql ?? "")]),
   );
@@ -105,7 +151,7 @@ export function checkCostDatabase(db: Database): void {
   )
     throw new CostStoreError(
       "COST_DB_INVALID",
-      "cost database schema does not match version 1",
+      "cost database schema does not match version " + COST_SCHEMA_VERSION,
     );
 }
 

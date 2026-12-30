@@ -4,6 +4,7 @@ import { mkdirSync, openSync, fsyncSync, closeSync } from "node:fs";
 import type { Fact } from "../types";
 import type { Command, Reply, Request } from "./wire";
 import { applyPolicyToConfig, normalizeModelPolicy, type ModelPolicy } from "../policy";
+import { trackAdvisorUsage } from "./advisor-usage";
 
 process.umask(0o077);
 const src = process.env.NEO_SOURCE_DIR!;
@@ -112,7 +113,13 @@ async function run(req: Request) {
     state: reset ? (restored ? "restored" : "new") : "idle",
     history,
   });
-  const stats = await agent.send(req.prompt);
+  const advisorTrack = req.advisor && hostPolicy ? trackAdvisorUsage(agent, hostPolicy) : undefined;
+  let stats: Awaited<ReturnType<typeof agent.send>>;
+  try {
+    stats = await agent.send(req.prompt);
+  } finally {
+    advisorTrack?.stop();
+  }
   const last = agent.messages.at(-1);
   if (
     stats.hadError ||
@@ -152,6 +159,7 @@ async function run(req: Request) {
     tools: stats.toolCalls,
     promptTokens: stats.promptTokens,
     completionTokens: stats.completionTokens,
+    ...advisorTrack?.result(),
   });
 }
 function makeAgent(req: Request) {

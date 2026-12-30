@@ -123,6 +123,11 @@ export function neoHandler(
         requestRecord(options.policy, kind, { entry: "cli", argv, env: options.env }),
       );
     }
+    if (options.policy && kind === "advisor")
+      context?.reserveAdvisor?.({
+        provider: options.policy.advisorProvider,
+        model: options.policy.advisorModel,
+      });
     const result = await invoke(argv, prompt, signal, options);
     if (
       !result ||
@@ -146,11 +151,29 @@ export function neoHandler(
     const provider = typeof usage?.provider === "string" ? usage.provider : raw.provider;
     const model = typeof usage?.model === "string" ? usage.model : raw.model;
     if (typeof promptTokens === "number" && typeof completionTokens === "number") {
+      const advisor =
+        kind === "advisor" && options.policy && context?.reserveAdvisor && raw.advisorUsage &&
+        typeof raw.advisorUsage === "object"
+          ? (raw.advisorUsage as Record<string, unknown>)
+          : undefined;
       context?.reportUsage?.({
         promptTokens,
         completionTokens,
         ...(typeof provider === "string" ? { provider } : {}),
         ...(typeof model === "string" ? { model } : {}),
+        ...(advisor && typeof advisor.promptTokens === "number" && typeof advisor.completionTokens === "number"
+          ? {
+              advisorUsage: {
+                promptTokens: advisor.promptTokens,
+                completionTokens: advisor.completionTokens,
+                ...(typeof advisor.provider === "string" ? { provider: advisor.provider } : {}),
+                ...(typeof advisor.model === "string" ? { model: advisor.model } : {}),
+              },
+            }
+          : {}),
+        ...(kind === "advisor" && options.policy && context?.reserveAdvisor && raw.advisorUnused === true && !advisor
+          ? { advisorUnused: true }
+          : {}),
       });
     }
     return { topic: options.topic, type: options.type, summary: result.answer.trim() };

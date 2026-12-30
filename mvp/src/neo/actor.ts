@@ -32,6 +32,8 @@ interface Active {
   provider?: string;
   model?: string;
 }
+const contextCost = (context: TurnContext) => typeof context.reserveAdvisor === "function";
+
 // A single resident Neo process. A different committed pointer invalidates in-memory state.
 export class NeoActor {
   private child?: Bun.Subprocess;
@@ -125,6 +127,8 @@ export class NeoActor {
         completionTokens: message.completionTokens,
         ...(turn.provider !== undefined ? { provider: turn.provider } : {}),
         ...(turn.model !== undefined ? { model: turn.model } : {}),
+        ...(turn.request.advisor && contextCost(turn.context) && message.advisorUsage ? { advisorUsage: message.advisorUsage } : {}),
+        ...(turn.request.advisor && contextCost(turn.context) && message.advisorUnused ? { advisorUnused: true } : {}),
       });
       turn.resolve(message.answer);
     }
@@ -154,6 +158,11 @@ export class NeoActor {
     const checkpoint = context.checkpoint();
     if (checkpoint && !resolve(checkpoint).startsWith(this.dir + sep))
       throw Error("wrong session directory");
+    if (explicitAdvisor)
+      context.reserveAdvisor?.({
+        provider: this.opts.policy!.advisorProvider,
+        model: this.opts.policy!.advisorModel,
+      });
     if (this.opts.policy) {
       this.opts.onRequest?.(
         requestRecord(this.opts.policy, explicitAdvisor ? "advisor" : "primary", {

@@ -20,6 +20,8 @@ export interface ModelPolicy {
   advisorProvider?: string;
   advisorModel?: string;
   advisorReasoningEffort?: string;
+  /** Conservative upper bound for one advisor call, separate from the main model. */
+  advisorMaxCallMicroUSD?: number;
   maxCalls: number;
   maxCallMicroUSD: number;
   feeLimitMicroUSD: number;
@@ -59,6 +61,7 @@ const allowed = new Set([
   "advisorProvider",
   "advisorModel",
   "advisorReasoningEffort",
+  "advisorMaxCallMicroUSD",
   "maxCalls",
   "maxCallMicroUSD",
   "feeLimitMicroUSD",
@@ -132,6 +135,8 @@ export function normalizeModelPolicy(input: unknown): ModelPolicy {
   ) {
     throw Error("advisor binding requires explicit advisor policy");
   }
+  if (advisor !== "explicit" && raw.advisorMaxCallMicroUSD !== undefined)
+    throw Error("advisor reservation requires explicit advisor policy");
   const maxCalls = positiveInt(raw.maxCalls, "maxCalls");
   const maxCallMicroUSD = positiveInt(raw.maxCallMicroUSD, "maxCallMicroUSD");
   const feeLimitMicroUSD = positiveInt(raw.feeLimitMicroUSD, "feeLimitMicroUSD");
@@ -160,6 +165,9 @@ export function normalizeModelPolicy(input: unknown): ModelPolicy {
     advisor,
     ...(advisorProvider ? { advisorProvider, advisorModel } : {}),
     ...(advisorReasoningEffort ? { advisorReasoningEffort } : {}),
+    ...(raw.advisorMaxCallMicroUSD !== undefined
+      ? { advisorMaxCallMicroUSD: positiveInt(raw.advisorMaxCallMicroUSD, "advisorMaxCallMicroUSD") }
+      : {}),
     maxCalls,
     maxCallMicroUSD,
     feeLimitMicroUSD,

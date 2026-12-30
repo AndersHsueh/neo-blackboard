@@ -9,7 +9,7 @@ import type {
   TurnContext,
   UsageReceipt,
 } from "./types";
-import { CostLedger, costLedgerPath } from "./cost";
+import { CostLedger, TurnReceipts, costLedgerPath } from "./cost";
 import { Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
 import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
@@ -51,7 +51,7 @@ export class Board {
   private watcher?: FSWatcher;
   private ledger?: CostLedger;
   private ownedCost?: CostLedger;
-  private receipts = new Map<string, UsageReceipt>();
+  private receipts = new TurnReceipts();
   constructor(
     private readonly path: string,
     readonly project: string,
@@ -139,7 +139,7 @@ export class Board {
     this.discoverCost();
     const ledger = this.ledger;
     if (!ledger) throw Error("cost ledger not attached");
-    return this.s.write(() => ledger.reconcile(this.s));
+    return this.s.write(() => this.receipts.reconcile(ledger, this.s));
   }
   costSummary() {
     if (!this.ledger) throw Error("cost ledger not attached");
@@ -352,7 +352,7 @@ export class Board {
       );
     try {
       return this.s.write(() => {
-        ledger.reconcile(this.s);
+        this.receipts.reconcile(ledger, this.s);
         let denied: string | undefined;
         const job = inbox.claim(this.s, agent, priorityAuthor, onlyPriority, {
           reserve: (info) => {
@@ -420,22 +420,23 @@ export class Board {
           receipt.completionTokens < 0
         )
           throw Error("invalid usage receipt");
-        this.receipts.set(job.token, {
-          promptTokens: receipt.promptTokens,
-          completionTokens: receipt.completionTokens,
-          ...(receipt.provider !== undefined ? { provider: receipt.provider } : {}),
-          ...(receipt.model !== undefined ? { model: receipt.model } : {}),
-        });
+        this.receipts.keep(job, receipt);
         if (this.ledger)
           this.ledger.saveClaimReceipt(job.id, job.attempt, receipt);
       },
+      ...(this.ledger
+        ? {
+            reserveAdvisor: (expected?: { provider?: string; model?: string }) =>
+              this.s.write(() => {
+                if (!inbox.owned(this.s, job)) throw Error("lease lost");
+                this.ledger!.reserveAdvisor(job, expected);
+              }),
+          }
+        : {}),
     };
   }
   private settleInvocation(job: Job, receipt: UsageReceipt | null) {
-    this.receipts.delete(job.token);
-    if (!this.ledger) return;
-    const entry = this.ledger.claimEntry(job.id, job.attempt);
-    if (entry) this.ledger.settle(entry.id, receipt);
+    this.receipts.finish(this.ledger, job, receipt);
   }
   renew(job: Job) {
     return this.s.write(() => {

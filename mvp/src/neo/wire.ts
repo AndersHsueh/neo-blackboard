@@ -1,4 +1,4 @@
-import type { Filter, Fact } from "../types";
+import type { Filter, Fact, UsageReceipt } from "../types";
 export interface Request {
   kind: "turn";
   system: string;
@@ -31,4 +31,6 @@ export type Reply =
       tools: number;
       promptTokens: number;
       completionTokens: number;
+      advisorUsage?: UsageReceipt["advisorUsage"];
+      advisorUnused?: boolean;
     };

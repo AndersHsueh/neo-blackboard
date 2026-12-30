@@ -50,6 +50,15 @@ export interface UsageReceipt {
   completionTokens: number;
   provider?: string;
   model?: string;
+  /** Separate advisor usage for a turn that explicitly enabled the advisor. */
+  advisorUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    provider?: string;
+    model?: string;
+  };
+  /** True only when the host knows that the enabled advisor was never called. */
+  advisorUnused?: boolean;
 }
 /** Host-only capabilities. Never serialize this object to a model or a child process. */
 export interface TurnContext {
@@ -58,6 +67,8 @@ export interface TurnContext {
   take(filter: Required<Filter>): Fact | null;
   /** Report the provider's actual usage so the host can settle its fee reservation. */
   reportUsage?(receipt: UsageReceipt): void;
+  /** Reserve a separate advisor allowance before enabling the advisor for this turn. */
+  reserveAdvisor?(expected?: { provider?: string; model?: string }): void;
 }
 export type Handler = (
   input: Input,

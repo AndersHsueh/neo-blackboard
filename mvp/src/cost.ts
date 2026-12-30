@@ -21,6 +21,34 @@ export interface UsageReceipt {
   completionTokens: number;
   provider?: string;
   model?: string;
+  advisorUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    provider?: string;
+    model?: string;
+  };
+  advisorUnused?: boolean;
+}
+
+/** Advisor calls reserve their own conservative cap. */
+export function reservationAmount(policy: ModelPolicy, kind: ModelCallKind): number {
+  if (kind !== "advisor") return policy.maxCallMicroUSD;
+  if (policy.advisorMaxCallMicroUSD !== undefined) return policy.advisorMaxCallMicroUSD;
+  const advisor = policy.pricing.find(
+    (p) => p.provider === policy.advisorProvider && p.model === policy.advisorModel,
+  );
+  const main = policy.pricing.find(
+    (p) => p.provider === policy.provider && p.model === policy.model,
+  );
+  if (!advisor || !main) return policy.maxCallMicroUSD;
+  let ratio = 0;
+  for (const key of ["input", "output"] as const) {
+    if (main[key] > 0) ratio = Math.max(ratio, advisor[key] / main[key]);
+    else if (advisor[key] > 0) return Math.max(1, Math.ceil(policy.maxCallMicroUSD));
+  }
+  const amount = Math.max(1, Math.ceil(policy.maxCallMicroUSD * ratio));
+  if (!Number.isSafeInteger(amount)) throw Error("invalid advisor reservation amount");
+  return amount;
 }
 
 export interface ReserveInput {
@@ -218,12 +246,28 @@ export class CostLedger {
       .get(this.project)!;
   }
   private alert(kind: string, detail: string, once = true) {
-    const { account } = this.state();
-    if (once && account.alerted) return;
     this.db
-      .query("INSERT INTO cost_alerts(project,at,kind,detail) VALUES (?,?,?,?)")
-      .run(this.project, Date.now(), kind, detail);
-    this.db.query("UPDATE cost_account SET alerted=1 WHERE project=?").run(this.project);
+      .transaction(() => {
+        this.state();
+        const seen = this.db
+          .query("SELECT 1 FROM cost_alert_state WHERE project=? AND kind=?")
+          .get(this.project, kind);
+        if (once && seen) return;
+        this.db
+          .query("INSERT INTO cost_alerts(project,at,kind,detail) VALUES (?,?,?,?)")
+          .run(this.project, Date.now(), kind, detail);
+        if (once)
+          this.db
+            .query("INSERT OR IGNORE INTO cost_alert_state(project,kind) VALUES (?,?)")
+            .run(this.project, kind);
+        if (once)
+          this.db.query("UPDATE cost_account SET alerted=1 WHERE project=?").run(this.project);
+      })
+      .immediate();
+  }
+
+  private resetAlerts() {
+    this.db.query("DELETE FROM cost_alert_state WHERE project=?").run(this.project);
   }
   private pause(detail: string) {
     this.db
@@ -300,17 +344,70 @@ export class CostLedger {
     return this.db
       .transaction((): ReserveResult => {
         const { policy, account } = this.state();
-        if (input.boardClaim) {
-          const existing = this.db
-            .query<EntryRow, [string, string, number]>(
-              "SELECT e.* FROM cost_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND c.job=? AND c.attempt=?",
-            )
-            .get(this.project, input.jobId!, attempt);
+        if (input.jobId !== undefined) {
+          let existing: EntryRow | null;
+          if (input.boardClaim) {
+            const table = input.kind === "advisor" ? "cost_advisor_claims" : "cost_claims";
+            existing = this.db
+              .query<EntryRow, [string, string, number]>(
+                "SELECT e.* FROM " +
+                  table +
+                  " c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND c.job=? AND c.attempt=?",
+              )
+              .get(this.project, input.jobId, attempt);
+          } else {
+            existing =
+              this.db
+                .query<EntryRow, [string, string, number]>(
+                  "SELECT * FROM cost_entries WHERE project=? AND job=? AND attempt=? AND state<>'released' ORDER BY rowid",
+                )
+                .all(this.project, input.jobId, attempt)
+                .find((e) => {
+                  const category = (k: string) => (k === "retry" ? "primary" : k);
+                  return category(e.kind) === category(input.kind);
+                }) ?? null;
+          }
+          if (!existing && input.boardClaim) {
+            // Reuse an existing reservation for this job attempt instead of charging twice.
+            const direct = this.db
+              .query<EntryRow, [string, string, number]>(
+                "SELECT * FROM cost_entries WHERE project=? AND job=? AND attempt=? AND state<>'released' ORDER BY rowid",
+              )
+              .all(this.project, input.jobId, attempt)
+              .find(
+                (e) =>
+                  (input.kind === "advisor"
+                    ? e.kind === "advisor"
+                    : e.kind === "primary" || e.kind === "retry"),
+              );
+            if (direct) {
+              if (account.paused)
+                return { ok: false, reason: "inference paused", paused: true };
+              if (
+                direct.state !== "reserved" ||
+                direct.agent !== input.agent
+              )
+                throw Error("cost reservation conflict for job attempt");
+              const table = input.kind === "advisor" ? "cost_advisor_claims" : "cost_claims";
+              this.db
+                .query("INSERT INTO " + table + "(project,job,attempt,entry) VALUES (?,?,?,?)")
+                .run(this.project, input.jobId, attempt, direct.id);
+              return {
+                ok: true,
+                id: direct.id,
+                reservedMicroUSD: direct.reserved_micro,
+                params: JSON.parse(direct.params) as Record<string, unknown>,
+              };
+            }
+          }
           if (existing) {
             if (
-              existing.state !== "reserved" ||
+              (input.boardClaim && existing.state !== "reserved") ||
               existing.agent !== input.agent ||
-              existing.kind !== input.kind
+              (input.boardClaim
+                ? existing.kind !== input.kind
+                : (existing.kind === "retry" ? "primary" : existing.kind) !==
+                  (input.kind === "retry" ? "primary" : input.kind))
             )
               throw Error("cost reservation conflict for job attempt");
             return {
@@ -329,7 +426,8 @@ export class CostLedger {
           this.pause("call limit reached");
           return { ok: false, reason: "call limit reached", paused: true };
         }
-        if (totals.settled + totals.held + policy.maxCallMicroUSD > account.fee_limit_micro) {
+        const amount = reservationAmount(policy, input.kind);
+        if (totals.settled + totals.held + amount > account.fee_limit_micro) {
           this.pause("fee limit reached");
           return { ok: false, reason: "fee limit reached", paused: true };
         }
@@ -354,19 +452,21 @@ export class CostLedger {
             provider,
             model,
             JSON.stringify(params),
-            policy.maxCallMicroUSD,
+            amount,
             Date.now(),
           );
-        if (input.boardClaim)
+        if (input.boardClaim) {
+          const table = input.kind === "advisor" ? "cost_advisor_claims" : "cost_claims";
           this.db
             .query(
-              "INSERT INTO cost_claims(project,job,attempt,entry) VALUES (?,?,?,?)",
+              "INSERT INTO " + table + "(project,job,attempt,entry) VALUES (?,?,?,?)",
             )
             .run(this.project, input.jobId!, attempt, id);
+        }
         return {
           ok: true,
           id,
-          reservedMicroUSD: policy.maxCallMicroUSD,
+          reservedMicroUSD: amount,
           params,
         };
       })
@@ -407,30 +507,137 @@ export class CostLedger {
       .transaction(() => {
         const entry = this.claimEntry(jobId, attempt);
         if (!entry)
-          throw Error(
-            "COST_RESERVATION_MISSING: running job has no cost reservation",
-          );
-        const saved = {
-          promptTokens: receipt.promptTokens,
-          completionTokens: receipt.completionTokens,
-          ...(receipt.provider !== undefined
-            ? { provider: receipt.provider }
-            : {}),
-          ...(receipt.model !== undefined ? { model: receipt.model } : {}),
-        };
-        this.db
-          .query(
-            "UPDATE cost_entries SET receipt=? WHERE project=? AND id=? AND state='reserved'",
+          throw Error("COST_RESERVATION_MISSING: running job has no cost reservation");
+        const clean = (r: {
+          promptTokens: number;
+          completionTokens: number;
+          provider?: string;
+          model?: string;
+        }) => {
+          if (
+            !r ||
+            !Number.isSafeInteger(r.promptTokens) ||
+            !Number.isSafeInteger(r.completionTokens) ||
+            r.promptTokens < 0 ||
+            r.completionTokens < 0
           )
-          .run(JSON.stringify(saved), this.project, entry.id);
+            throw Error("invalid usage receipt");
+          return JSON.stringify({
+            promptTokens: r.promptTokens,
+            completionTokens: r.completionTokens,
+            ...(r.provider !== undefined ? { provider: r.provider } : {}),
+            ...(r.model !== undefined ? { model: r.model } : {}),
+          });
+        };
+        const write = (id: string, value: string) =>
+          this.db
+            .query(
+              "UPDATE cost_entries SET receipt=? WHERE project=? AND id=? AND state='reserved'",
+            )
+            .run(value, this.project, id);
+        write(entry.id, clean(receipt));
+        const advisor = this.advisorEntry(jobId, attempt);
+        if (receipt.advisorUsage !== undefined || receipt.advisorUnused === true) {
+          if (!advisor) throw Error("COST_RESERVATION_MISSING: advisor call has no reservation");
+          if (receipt.advisorUsage !== undefined && receipt.advisorUnused === true)
+            throw Error("invalid advisor usage receipt");
+          write(
+            advisor.id,
+            receipt.advisorUnused
+              ? JSON.stringify({ advisorUnused: true })
+              : clean(receipt.advisorUsage!),
+          );
+        }
       })
       .immediate();
+  }
+
+  /** Settle one persisted board claim using its durable receipt. */
+  settleClaimEntry(id: string): Settlement | null {
+    const row = this.db
+      .query<{ state: string; receipt: string | null }, [string, string]>(
+        "SELECT state,receipt FROM cost_entries WHERE project=? AND id=?",
+      )
+      .get(this.project, id);
+    if (!row) return null;
+    const saved = row.state === "reserved" && row.receipt ? JSON.parse(row.receipt) : null;
+    if (saved?.advisorUnused === true) {
+      this.db
+        .query(
+          "UPDATE cost_entries SET state='released',actual_micro=0,settled_at=? WHERE project=? AND id=? AND state='reserved'",
+        )
+        .run(Date.now(), this.project, id);
+      return {
+        state: "settled",
+        actualMicroUSD: 0,
+        releasedMicroUSD: 0,
+        overrunMicroUSD: 0,
+        reason: "advisor not used",
+      };
+    }
+    return this.settle(id, saved as UsageReceipt | null);
+  }
+
+  /** Persist the receipt first; main model and advisor are then settled separately. */
+  finishClaims(job: { id: string; attempt: number }, receipt: UsageReceipt | null) {
+    const main = this.claimEntry(job.id, job.attempt);
+    if (main && receipt) this.saveClaimReceipt(job.id, job.attempt, receipt);
+    const advisor = this.advisorEntry(job.id, job.attempt);
+    let failed = false;
+    let failure: unknown;
+    for (const entry of [main, advisor]) {
+      if (!entry) continue;
+      try {
+        // Already finalized entries are idempotent and must not be charged again.
+        if (entry.state === "reserved") this.settleClaimEntry(entry.id);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
+    if (failed) throw failure;
+  }
+
+  advisorEntry(jobId: string, attempt: number): { id: string; state: string } | null {
+    this.checkVersion();
+    return this.db
+      .query<{ id: string; state: string }, [string, string, number]>(
+        "SELECT e.id,e.state FROM cost_advisor_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND c.job=? AND c.attempt=?",
+      )
+      .get(this.project, jobId, attempt);
+  }
+
+  reserveAdvisor(
+    job: { id: string; agent: string; workflow: string; attempt: number },
+    expected: { provider?: string; model?: string } = {},
+  ): string {
+    this.requireClaim(job.id, job.attempt);
+    const { policy } = this.state();
+    if (
+      (expected.provider !== undefined && expected.provider !== policy.advisorProvider) ||
+      (expected.model !== undefined && expected.model !== policy.advisorModel)
+    )
+      throw Error("advisor model differs from the cost ledger policy");
+    const result = this.reserve({
+      jobId: job.id,
+      agent: job.agent,
+      workflow: job.workflow,
+      attempt: job.attempt,
+      kind: "advisor",
+      explicit: true,
+      boardClaim: true,
+      params: { entry: "board-advisor", attempt: job.attempt },
+    });
+    if (!result.ok) throw Error("COST_ADVISOR_DENIED: " + result.reason);
+    return result.id;
   }
 
   private openClaims() {
     return this.db
       .query<EntryRow & { claim_job: string; claim_attempt: number }, [string]>(
-        "SELECT e.*,c.job AS claim_job,c.attempt AS claim_attempt FROM cost_claims c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND e.state='reserved' ORDER BY e.rowid",
+        "SELECT e.*,c.job AS claim_job,c.attempt AS claim_attempt FROM (SELECT project,job,attempt,entry FROM cost_claims UNION ALL SELECT project,job,attempt,entry FROM cost_advisor_claims) c JOIN cost_entries e ON e.id=c.entry WHERE c.project=? AND e.state='reserved' ORDER BY e.rowid",
       )
       .all(this.project);
   }
@@ -491,9 +698,10 @@ export class CostLedger {
                 Date.now(),
                 entry.id,
               );
+            const mapping = entry.kind === "advisor" ? "cost_advisor_claims" : "cost_claims";
             this.db
               .query(
-                "DELETE FROM cost_claims WHERE project=? AND job=? AND attempt=?",
+                "DELETE FROM " + mapping + " WHERE project=? AND job=? AND attempt=?",
               )
               .run(this.project, entry.claim_job, entry.claim_attempt);
             const { policy, account } = this.state();
@@ -503,12 +711,14 @@ export class CostLedger {
                 totals.calls < account.call_limit &&
                 totals.settled + totals.held + policy.maxCallMicroUSD <=
                   account.fee_limit_micro
-              )
+              ) {
                 this.db
                   .query(
                     "UPDATE cost_account SET paused=0,alerted=0,pause_reason=NULL WHERE project=?",
                   )
                   .run(this.project);
+                this.resetAlerts();
+              }
             }
           })
           .immediate();
@@ -521,12 +731,11 @@ export class CostLedger {
         (job.expires ?? 0) > Date.now();
       if (active) continue;
       // A dispatched call without a receipt has unknown cost: keep holding its funds.
-      const saved = entry.receipt
-        ? (JSON.parse(entry.receipt) as UsageReceipt)
-        : null;
-      const result = this.settle(entry.id, saved);
-      if (result?.state === "settled") report.settled.push(entry.id);
-      else report.pending.push(entry.id);
+      const result = this.settleClaimEntry(entry.id);
+      if (result?.state === "settled") {
+        if (result.reason === "advisor not used") report.released.push(entry.id);
+        else report.settled.push(entry.id);
+      } else report.pending.push(entry.id);
     }
 
     const running = board.all<BoardJob>(
@@ -803,6 +1012,7 @@ export class CostLedger {
         } else {
           throw Error("invalid cost decision");
         }
+        if (action === "topup" || action === "resume") this.resetAlerts();
         this.db
           .query(
             "INSERT INTO cost_decisions(project,at,actor,action,detail) VALUES (?,?,?,?,?)",
@@ -814,6 +1024,70 @@ export class CostLedger {
   }
   close() {
     this.db.close();
+  }
+}
+
+type ReceiptJob = { id: string; attempt: number; token: string };
+
+/** In-memory turn receipts are retained until they are durable and settlement succeeds. */
+export class TurnReceipts extends Map<string, UsageReceipt> {
+  private unfinished = new Map<string, ReceiptJob>();
+
+  keep(job: ReceiptJob, receipt: UsageReceipt) {
+    this.set(job.token, {
+      promptTokens: receipt.promptTokens,
+      completionTokens: receipt.completionTokens,
+      ...(receipt.provider !== undefined ? { provider: receipt.provider } : {}),
+      ...(receipt.model !== undefined ? { model: receipt.model } : {}),
+      ...(receipt.advisorUsage !== undefined
+        ? {
+            advisorUsage: {
+              promptTokens: receipt.advisorUsage?.promptTokens,
+              completionTokens: receipt.advisorUsage?.completionTokens,
+              ...(receipt.advisorUsage?.provider !== undefined
+                ? { provider: receipt.advisorUsage.provider }
+                : {}),
+              ...(receipt.advisorUsage?.model !== undefined
+                ? { model: receipt.advisorUsage.model }
+                : {}),
+            },
+          }
+        : {}),
+      ...(receipt.advisorUnused !== undefined ? { advisorUnused: receipt.advisorUnused } : {}),
+    });
+  }
+
+  finish(ledger: CostLedger | undefined, job: ReceiptJob, receipt: UsageReceipt | null) {
+    if (ledger) {
+      try {
+        ledger.finishClaims(job, receipt);
+      } catch (error) {
+        this.unfinished.set(job.token, { id: job.id, attempt: job.attempt, token: job.token });
+        throw error;
+      }
+    }
+    this.delete(job.token);
+    this.unfinished.delete(job.token);
+  }
+
+  reconcile(ledger: CostLedger, board: Store): ReconcileReport {
+    for (const job of this.unfinished.values()) {
+      const receipt = this.get(job.token);
+      if (receipt && ledger.claimEntry(job.id, job.attempt))
+        ledger.saveClaimReceipt(job.id, job.attempt, receipt);
+    }
+    const report = ledger.reconcile(board);
+    for (const [token, job] of this.unfinished) {
+      const entries = [
+        ledger.claimEntry(job.id, job.attempt),
+        ledger.advisorEntry(job.id, job.attempt),
+      ];
+      if (entries.every((e) => !e || e.state !== "reserved")) {
+        this.delete(token);
+        this.unfinished.delete(token);
+      }
+    }
+    return report;
   }
 }
 
