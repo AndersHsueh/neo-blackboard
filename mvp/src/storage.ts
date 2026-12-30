@@ -5,6 +5,7 @@ import {
   existsSync,
   linkSync,
   lstatSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -628,7 +629,28 @@ export class Store {
     if (to >= from)
       throw Error("rollback target v" + to + " must be older than current schema v" + from);
     const backup = backupFile ?? path + ".v" + to + ".bak";
-    if (!existsSync(backup)) throw Error("backup file does not exist: " + backup);
+    if (!existsSync(backup)) {
+      let hint = "";
+      if (backupFile === undefined) {
+        const dir = dirname(backup);
+        const prefix = basename(backup) + ".";
+        const numbered = existsSync(dir)
+          ? readdirSync(dir)
+              .filter(
+                (file) =>
+                  file.startsWith(prefix) && /^[0-9]+$/.test(file.slice(prefix.length)),
+              )
+              .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)))
+              .map((file) => join(dir, file))
+          : [];
+        if (numbered.length)
+          hint =
+            "; 可用 --backup <file> 显式指定快照进行回退（现有编号快照：" +
+            numbered.join(", ") +
+            "）";
+      }
+      throw Error("backup file does not exist: " + backup + hint);
+    }
     const snapVersion = boardVersionOfFile(backup);
     if (snapVersion !== to)
       throw Error(

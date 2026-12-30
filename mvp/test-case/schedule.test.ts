@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -850,3 +850,320 @@ test("resident host keeps processing inquiries and the 21:00 daily report after 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("rollback with only a numbered snapshot names --backup <file> and accepts that snapshot", () => {
+  const { dir, path, board } = makeTempBoard("shop", 4);
+  try {
+    setupShop(board);
+    board.close();
+    Board.migrate(path, { to: 6 });
+    const first = path + ".v6.bak";
+    Board.migrate(path);
+    // Create a second, different v6 snapshot: .v6.bak.1.
+    Board.rollbackTo(path, 6);
+    const b = new Board(path, "shop");
+    b.publish("operator", { topic: "reports", type: "seed", summary: "second v6 state" }, "second");
+    b.close();
+    const second = Board.migrate(path);
+    expect(second.backup).toBe(first + ".1");
+    rmSync(first);
+
+    const failed = cli("rollback", path, "--to", "6");
+    expect(failed.code).not.toBe(0);
+    expect(failed.err).toContain(first);
+    expect(failed.err).toContain("--backup <file>");
+    expect(failed.err).toContain(first + ".1");
+    expect(version(path)).toBe(7);
+
+    const ok = cli("rollback", path, "--to", "6", "--backup", first + ".1");
+    expect(ok.code).toBe(0);
+    expect(version(path)).toBe(6);
+    const restored = new Board(path, "shop");
+    try {
+      expect(restored.history().map((f) => f.summary)).toContain("second v6 state");
+    } finally {
+      restored.close();
+    }
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const hostScript = resolve(repoRoot, "mvp/schedule-host.ts");
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+function collect(stream: ReadableStream<Uint8Array>) {
+  const state = { text: "" };
+  const done = (async () => {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) state.text += decoder.decode(chunk, { stream: true });
+    state.text += decoder.decode();
+  })();
+  return { state, done };
+}
+
+async function until(check: () => boolean, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw Error("timed out waiting for schedule host");
+    await Bun.sleep(20);
+  }
+}
+
+function runningHostProcesses(db: string, group: number): number[] {
+  // Linux process table: members of the spawned process group or commands using this test DB.
+  const found = new Set<number>();
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    try {
+      const cmd = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
+      const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(fields[2]) === group || (cmd.includes(hostScript) && cmd.includes(db)))
+        found.add(pid);
+    } catch {
+      // The process exited while scanning.
+    }
+  }
+  return [...found];
+}
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  test("schedule-host CLI fires real ticks and exits cleanly on " + signal, async () => {
+    const { dir, path, board } = makeTempBoard();
+    let proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    try {
+      setupShop(board);
+      const started = Date.now() - 2 * 86_400_000;
+      board.defineSchedule(
+        {
+          id: "cli-daily",
+          agent: "scheduler",
+          timezone: BJ,
+          at: "21:00",
+          result: { topic: "schedule", type: "daily_report_due", summary: "cli report {{date}}" },
+        },
+        started,
+      );
+      board.close();
+
+      // A short interval means several ticks run; SIGINT uses the default interval and --project.
+      const args = [process.execPath, hostScript, "--db", path];
+      if (signal === "SIGTERM") args.push("--tick-ms", "25");
+      else args.push("--project", "secondhand-shop");
+      proc = Bun.spawn(args, { stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
+      const child = proc;
+      const out = collect(child.stdout);
+      const err = collect(child.stderr);
+
+      await until(() => {
+        if (child.exitCode !== null) throw Error("schedule host exited early: " + err.state.text);
+        return out.state.text.includes('"status":"tick"');
+      });
+      expect(alive(child.pid)).toBe(true);
+
+      // While running, a later external fact is also routed by a subsequent tick.
+      const writer = new Board(path, "secondhand-shop");
+      try {
+        writer.publish(
+          "gateway",
+          { topic: "external", type: "inquiry", summary: "cli inquiry" },
+          "cli-inquiry",
+        );
+      } finally {
+        writer.close();
+      }
+      await until(() => {
+        const db = new Database(path, { readonly: true, strict: true });
+        try {
+          return (db.query("SELECT count(*) n FROM jobs").get() as { n: number }).n === 2;
+        } finally {
+          db.close();
+        }
+      });
+
+      child.kill(signal);
+      const code = await Promise.race([
+        child.exited,
+        Bun.sleep(5000).then(() => {
+          throw Error("schedule host did not exit after " + signal);
+        }),
+      ]);
+      await Promise.all([out.done, err.done]);
+      expect(code).toBe(0);
+      expect(err.state.text).toBe("");
+      expect(out.state.text).toContain('"status":"stopped"');
+      expect(out.state.text).toContain('"signal":"' + signal + '"');
+      expect(alive(child.pid)).toBe(false);
+      if (process.platform === "linux") expect(runningHostProcesses(path, child.pid)).toEqual([]);
+
+      expect(existsSync(path + "-journal")).toBe(false);
+      // The readonly polling connections in this test can leave an empty WAL behind.
+      // A closed host must not leave any uncheckpointed data.
+      if (existsSync(path + "-wal")) expect(readFileSync(path + "-wal").length).toBe(0);
+      const db = new Database(path, { strict: true });
+      try {
+        expect(db.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+        expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        // No connection left holding a lock; the last connection was closed, so WAL is gone.
+        db.exec("BEGIN IMMEDIATE; ROLLBACK");
+        const fires = db
+          .query("SELECT slot,fact,mode FROM schedule_fires ORDER BY scheduled_at")
+          .all() as { slot: string; fact: string | null; mode: string }[];
+        const delivered = fires.filter((f) => f.mode !== "skipped");
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0].mode).toBe("catch_up");
+        expect(fires.length).toBeGreaterThanOrEqual(2);
+        for (const f of fires.filter((x) => x.mode === "skipped")) expect(f.fact).toBeNull();
+        const scheduleFacts = db
+          .query("SELECT id FROM events WHERE json_extract(fact,'$.topic')='schedule'")
+          .all() as { id: string }[];
+        expect(scheduleFacts.map((f) => f.id)).toEqual([delivered[0].fact!]);
+        expect((db.query("SELECT count(*) n FROM events WHERE routed=0").get() as { n: number }).n).toBe(0);
+        expect((db.query("SELECT count(*) n FROM jobs").get() as { n: number }).n).toBe(2);
+        const next = db.query("SELECT next_at FROM schedules WHERE id='cli-daily'").get() as {
+          next_at: number;
+        };
+        expect(next.next_at).toBeGreaterThan(Date.now() - 10_000);
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (proc && proc.exitCode === null) {
+        proc.kill("SIGKILL");
+        await proc.exited;
+      }
+      try {
+        board.close();
+      } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+}
+
+test("schedule-host CLI refuses older databases without upgrading them and does not create missing ones", async () => {
+  for (const v of [4, 5, 6]) {
+    const { dir, path, board } = makeTempBoard("shop", v);
+    try {
+      board.close();
+      const before = readFileSync(path);
+      const filesBefore = readdirSync(dir).sort();
+      const proc = Bun.spawn([process.execPath, hostScript, "--db", path, "--tick-ms", "25"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
+      try {
+        const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+        expect(code).not.toBe(0);
+        expect(code).not.toBeNull();
+        expect(proc.signalCode).toBeNull();
+        expect(stderr).toContain("SCHEMA_UPGRADE_REQUIRED");
+        expect(stderr).toContain("v7");
+        expect(stderr).toContain(migrateScript);
+        expect(stderr).toContain("upgrade");
+        expect(alive(proc.pid)).toBe(false);
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(readFileSync(path).equals(before)).toBe(true);
+      // SQLite may leave an empty WAL and shared-memory index after a read-only open.
+      const wal = path + "-wal";
+      if (existsSync(wal)) expect(readFileSync(wal).length).toBe(0);
+      expect(
+        readdirSync(dir)
+          .filter((f) => f !== "board.sqlite-wal" && f !== "board.sqlite-shm")
+          .sort(),
+      ).toEqual(filesBefore);
+      expect(version(path)).toBe(v);
+      expect(tables(path)).not.toContain("schedules");
+
+      const missing = join(dir, "missing.sqlite");
+      const absent = Bun.spawnSync([process.execPath, hostScript, "--db", missing], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(absent.exitCode).not.toBe(0);
+      expect(existsSync(missing)).toBe(false);
+    } finally {
+      try {
+        board.close();
+      } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}, 15000);
+
+test("schedule-host CLI shuts down after a tick that is waiting for the database write lock", async () => {
+  const { dir, path, board } = makeTempBoard();
+  let proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+  let locker: Database | undefined;
+  try {
+    setupShop(board);
+    board.close();
+    locker = new Database(path, { strict: true });
+    locker.exec("BEGIN IMMEDIATE");
+    // The initial tick is blocked by this write lock. Signal it before it can finish.
+    proc = Bun.spawn([process.execPath, hostScript, "--db", path, "--tick-ms", "25"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+    });
+    const child = proc;
+    const out = collect(child.stdout);
+    const err = collect(child.stderr);
+    await until(() => out.state.text.includes('"status":"started"'));
+    await Bun.sleep(150);
+    child.kill("SIGTERM");
+    await Bun.sleep(150);
+    locker.exec("ROLLBACK");
+    locker.close();
+    locker = undefined;
+    const code = await Promise.race([
+      child.exited,
+      Bun.sleep(5000).then(() => {
+        throw Error("schedule host did not exit");
+      }),
+    ]);
+    await Promise.all([out.done, err.done]);
+    expect(code).toBe(0);
+    expect(err.state.text).toBe("");
+    expect(alive(child.pid)).toBe(false);
+    const db = new Database(path, { readonly: true, strict: true });
+    try {
+      expect(db.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (locker) {
+      try {
+        locker.exec("ROLLBACK");
+      } catch {}
+      locker.close();
+    }
+    if (proc && proc.exitCode === null) {
+      proc.kill("SIGKILL");
+      await proc.exited;
+    }
+    try {
+      board.close();
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15000);

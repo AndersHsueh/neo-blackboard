@@ -167,7 +167,7 @@ function toHandoverEntry(r: HandoverRow): HandoverEntry {
  *
  * Identity, post, generation and revocation live exclusively in contract_appointments
  * (no duplicate identity table). This layer stores only ephemeral session bindings and
- * host-authorized handover notes in board schema v5.
+ * host-authorized handover notes in board schema v6.
  */
 export class Membership {
   readonly project: string;
