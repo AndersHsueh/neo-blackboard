@@ -635,3 +635,377 @@ test("独立对账账本与 contracts-v2 (#2) 衔接：按真值结转损益且�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function renumber(events: ShopEvent[]): ShopEvent[] {
+  // Inserted test events may be placed anywhere; preserve causal ids and restore sequence.
+  return events.map((e, i) => ({ ...e, seq: i + 1 }));
+}
+
+function audit(events: ShopEvent[]): LedgerSnapshot {
+  const ledger = new TruthLedger();
+  ledger.applyAll(renumber(structuredClone(events)));
+  return ledger.snapshot();
+}
+
+function findEvent(events: ShopEvent[], type: string, orderId = "O-001"): ShopEvent {
+  const event = events.find((e) => e.type === type && e.data.orderId === orderId);
+  if (!event) throw Error(`missing ${type} for ${orderId}`);
+  return event;
+}
+
+function expectViolation(events: ShopEvent[], pattern: RegExp, orderId = "O-001"): void {
+  const snapshot = audit(events);
+  expect(snapshot.balanced).toBe(false);
+  expect(snapshot.reasons.some((r) => r.includes(`order ${orderId}:`) && pattern.test(r))).toBe(true);
+}
+
+test("逐单核对：标准 7 天场景包括中途快照均平账且无原因", () => {
+  const events = runShopSimulation({ scenario: standardShopScenario(), faults: FAULTS }).events;
+  const ledger = new TruthLedger();
+  for (const event of events) {
+    ledger.apply(event);
+    expect(ledger.snapshot().reasons).toEqual([]);
+  }
+  const snapshot = ledger.snapshot();
+  expect(snapshot.balanced).toBe(true);
+  expect(snapshot.reasons).toEqual([]);
+  // O-001 was paid first and refunded later; the camera was returned, relisted and sold again.
+  expect(snapshot.orders["O-001"].refundsSettled).toBe(8_000);
+  expect(snapshot.orders["O-004"].goodsId).toBe("camera");
+});
+
+test("逐单核对：收款被篡改时判不平账", () => {
+  const events = runShopSimulation().events;
+  for (const amount of [52_000, 47_000]) {
+    const changed = structuredClone(events);
+    findEvent(changed, "payment.cleared").data.amount = amount;
+    expectViolation(changed, /收款/);
+  }
+  const changed = structuredClone(events);
+  findEvent(changed, "payment.cleared").data.amount = 52_000;
+  expectViolation(changed, /累计收款/);
+
+  const duplicated = structuredClone(events);
+  const payment = structuredClone(findEvent(duplicated, "payment.cleared"));
+  payment.id = "E-duplicate-payment";
+  duplicated.push(payment);
+  expectViolation(duplicated, /重复收款/);
+});
+
+test("逐单核对：退款被篡改时判不平账", () => {
+  const events = runShopSimulation().events;
+  for (const types of [
+    ["refund.pending"],
+    ["refund.settled"],
+    ["refund.pending", "refund.settled"],
+  ]) {
+    for (const amount of [9_000, 7_000]) {
+      const changed = structuredClone(events);
+      for (const type of types) findEvent(changed, type).data.amount = amount;
+      expectViolation(changed, /退款|refund/);
+    }
+  }
+  const excessive = structuredClone(events);
+  findEvent(excessive, "refund.requested").data.amount = 49_000;
+  findEvent(excessive, "refund.pending").data.amount = 49_000;
+  findEvent(excessive, "refund.settled").data.amount = 49_000;
+  expectViolation(excessive, /refund.pending 累计/);
+});
+
+test("逐单核对：退款超过 pending 时判不平账", () => {
+  const events = runShopSimulation().events;
+  const changed = structuredClone(events);
+  const second = structuredClone(findEvent(changed, "refund.settled"));
+  second.id = "E-second-refund";
+  changed.push(second);
+  expectViolation(changed, /refund.settled 累计.*refund.pending/);
+
+  const missing = structuredClone(events);
+  const pendingIndex = missing.indexOf(findEvent(missing, "refund.pending"));
+  missing.splice(pendingIndex, 1);
+  expectViolation(missing, /refund.pending/);
+
+  // Another approved refund for the same order must not hide settlement above this refund's own amount.
+  const shifted = structuredClone(events);
+  const request = structuredClone(findEvent(shifted, "refund.requested"));
+  request.id = "E-extra-request";
+  request.data.refundId = "F-extra";
+  request.data.amount = 2_000;
+  const extra = structuredClone(findEvent(shifted, "refund.pending"));
+  extra.id = "E-extra-pending";
+  extra.data.refundId = "F-extra";
+  extra.data.amount = 2_000;
+  extra.causes = [request.id];
+  shifted.splice(shifted.indexOf(findEvent(shifted, "refund.settled")), 0, request, extra);
+  findEvent(shifted, "refund.settled").data.amount = 9_000;
+  expectViolation(shifted, /退款 F-001 的 refund.settled/);
+});
+
+test("逐单核对：伪造成交无法追溯到已存在挂牌时判不平账", () => {
+  const events = runShopSimulation().events;
+  const original = findEvent(events, "order.placed");
+
+  for (const causes of [[], ["E-nonexistent"]]) {
+    const changed = structuredClone(events);
+    findEvent(changed, "order.placed").causes = causes;
+    expectViolation(changed, /追溯到已存在的挂牌/);
+  }
+
+  const forged = structuredClone(events);
+  const extra = structuredClone(original);
+  extra.id = "E-forged";
+  extra.data.orderId = "O-forged";
+  extra.data.goodsId = "forged-goods";
+  extra.data.listingId = "L-forged";
+  extra.causes = [];
+  forged.push(extra);
+  expectViolation(forged, /追溯到已存在的挂牌/, "O-forged");
+
+  const wrongListing = structuredClone(events);
+  const cameraListing = wrongListing.find(
+    (e) => e.type === "listing.published" && e.data.goodsId === "camera",
+  )!;
+  findEvent(wrongListing, "order.placed").causes = [cameraListing.id];
+  expectViolation(wrongListing, /追溯到已存在的挂牌/);
+});
+
+test("逐单核对：同一件商品重复成交时判不平账", () => {
+  const events = runShopSimulation().events;
+  const changed = structuredClone(events);
+  const duplicate = structuredClone(findEvent(changed, "order.placed"));
+  duplicate.id = "E-duplicate-sale";
+  duplicate.data.orderId = "O-duplicate";
+  changed.push(duplicate);
+  expectViolation(changed, /同一件商品不能重复成交/, "O-duplicate");
+
+  const sameId = structuredClone(events);
+  const again = structuredClone(findEvent(sameId, "order.placed"));
+  again.id = "E-duplicate-id";
+  sameId.push(again);
+  expectViolation(sameId, /不能重复成交/);
+
+  // Even after a return, the old listing cannot be used to sell the goods again.
+  const oldListing = structuredClone(events);
+  const first = findEvent(oldListing, "order.placed", "O-002");
+  const resale = findEvent(oldListing, "order.placed", "O-004");
+  resale.causes = [...first.causes];
+  resale.data.listingId = first.data.listingId;
+  expectViolation(oldListing, /同一件商品/, "O-004");
+});
+
+test("逐单核对：先退款后全额收款判不平账", () => {
+  const events = structuredClone(runShopSimulation().events);
+  const moved = ["refund.requested", "refund.pending", "refund.settled"].map((type) =>
+    findEvent(events, type),
+  );
+  const rest = events.filter((e) => !moved.includes(e));
+  const at = rest.indexOf(findEvent(rest, "payment.cleared"));
+  rest.splice(at, 0, ...moved);
+  expectViolation(rest, /累计收款 48000 ≤ 成交价 48000 − 已结算退款 8000/);
+});
+
+test("逐单核对：期末收款、应收和应付退款不一致时判不平账", () => {
+  const events = runShopSimulation().events;
+  for (const account of ["asset:pendingReceivable", "liability:refundPayable", "asset:cash"]) {
+    const ledger = new TruthLedger();
+    ledger.applyAll(events);
+    const posting = ledger.journal.find((p) => p.orderId === "O-001" && p.account === account)!;
+    expect(posting).toBeDefined();
+    if (posting.debit > 0) posting.debit += 100;
+    else posting.credit += 100;
+    const snapshot = ledger.snapshot();
+    expect(snapshot.balanced).toBe(false);
+    expect(snapshot.reasons.some((r) => r.includes("order O-001:") && r.includes("期末"))).toBe(true);
+  }
+
+  // Removing a payment record leaves the order unpaid; changing a pending amount is also detected.
+  const changed = structuredClone(events);
+  findEvent(changed, "payment.pending", "O-004").data.amount = 1;
+  expectViolation(changed, /待收款/, "O-004");
+});
+
+function lampScenario(initialCapital?: number) {
+  return {
+    seed: 20260107,
+    ...(initialCapital === undefined ? {} : { initialCapital }),
+    horizonMs: 5 * DAY_MS,
+    goods: [
+      {
+        id: "lamp",
+        title: "二手台灯",
+        category: "lamp",
+        quoteCost: 10_000,
+        listPrice: 20_000,
+        approval: "granted" as const,
+        defects: [],
+      },
+      {
+        id: "chair",
+        title: "二手椅子",
+        category: "chair",
+        quoteCost: 15_000,
+        listPrice: 30_000,
+        approval: "granted" as const,
+        defects: [],
+      },
+    ],
+    market: {
+      offers: [
+        {
+          offerId: "offer-lamp",
+          goodsId: "lamp",
+          customerId: "cust-lamp",
+          price: 18_000,
+          atMs: 1 * DAY_MS,
+          paymentDueMs: 6 * HOUR_MS,
+        },
+      ],
+      inquiries: [
+        {
+          inquiryId: "inq-chair",
+          customerId: "cust-chair",
+          category: "chair",
+          atMs: 2 * DAY_MS,
+        },
+      ],
+      followUps: [] as ReturnType<typeof standardShopScenario>["market"]["followUps"],
+    },
+  };
+}
+
+test("本金耗尽时采购审批被拒绝，不产生资金分录，现金不为负", () => {
+  // Lamp spends exactly all initial capital; chair cannot be purchased.
+  const scenario = lampScenario(10_000);
+  const run = runShopSimulation({ scenario });
+  const ledger = new TruthLedger();
+  for (const event of run.events) {
+    ledger.apply(event);
+    expect(ledger.snapshot().cash).toBeGreaterThanOrEqual(0);
+  }
+  const rejected = ofType(run.events, "approval.rejected");
+  expect(rejected.length).toBe(1);
+  expect(rejected[0].data).toMatchObject({
+    goodsId: "chair",
+    amount: 15_000,
+    availableCash: 0,
+    code: "insufficient_funds",
+  });
+  const request = run.events.find((e) => e.id === rejected[0].causes[0])!;
+  expect(request.type).toBe("approval.requested");
+  expect(run.events.some((e) => e.type === "purchase.paid" && e.data.goodsId === "chair")).toBe(false);
+  expect(run.events.some((e) => e.type === "approval.granted" && e.data.goodsId === "chair")).toBe(false);
+  expect(ledger.journal.some((p) => p.goodsId === "chair" || p.eventId === rejected[0].id)).toBe(false);
+  expect(ofType(run.events, "no.qualified.goods").map((e) => e.data.category)).toEqual(["chair"]);
+  expect(run.agentReport.approvalsGranted).toBe(1);
+  expect(run.agentReport.approvalsDenied).toBe(1);
+  const snapshot = ledger.snapshot();
+  expect(snapshot.cash).toBe(18_000);
+  expect(snapshot.balanced).toBe(true);
+  expect(snapshot.reasons).toEqual([]);
+
+  // Rejected calls are idempotent. Later cleared sales make a subsequent purchase affordable.
+  const world = new ShopSimulator(scenario);
+  const lamp = world.requestQuote("lamp", "q-lamp");
+  expect(world.requestApproval("lamp", lamp.quoteId, "a-lamp").granted).toBe(true);
+  const chair = world.requestQuote("chair", "q-chair");
+  const before = world.events.length;
+  const denied = world.requestApproval("chair", chair.quoteId, "a-chair");
+  expect(denied.granted).toBe(false);
+  expect(world.events.slice(before).map((e) => e.type)).toEqual(["approval.requested", "approval.rejected"]);
+  const count = world.events.length;
+  expect(world.requestApproval("chair", chair.quoteId, "a-chair")).toEqual(denied);
+  expect(world.events.length).toBe(count);
+
+  const later = lampScenario(10_000);
+  const w = new ShopSimulator(later);
+  const q = w.requestQuote("lamp", "q1");
+  w.requestApproval("lamp", q.quoteId, "a1");
+  w.requestInspection("lamp", "i1");
+  w.publishListing("lamp", 20_000, "l1");
+  w.advance(DAY_MS);
+  w.acceptOffer("offer-lamp", "accept1");
+  w.advance(6 * HOUR_MS);
+  const q2 = w.requestQuote("chair", "q2");
+  expect(w.requestApproval("chair", q2.quoteId, "a2").granted).toBe(true);
+  const laterLedger = new TruthLedger();
+  laterLedger.applyAll(w.eventsSince(0));
+  expect(laterLedger.snapshot().cash).toBe(3_000);
+  expect(laterLedger.snapshot().balanced).toBe(true);
+});
+
+test("部分退款累计超额时记录 refund.rejected，不记账并继续运行", () => {
+  const scenario = lampScenario();
+  scenario.market.followUps = [
+    { atMs: 2 * DAY_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 10_000, reason: "第一次部分退款" },
+    { atMs: 2 * DAY_MS + HOUR_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 9_000, reason: "累计超额" },
+    { atMs: 2 * DAY_MS + 2 * HOUR_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 8_000, reason: "累计等于成交价" },
+    { atMs: 2 * DAY_MS + 3 * HOUR_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 2_000, reason: "后续合法退款" },
+  ];
+  const run = runShopSimulation({ scenario });
+  const rejected = ofType(run.events, "refund.rejected");
+  expect(rejected.map((e) => e.data.amount)).toEqual([9_000, 8_000]);
+  const rejectedIds = new Set(rejected.map((e) => e.data.refundId));
+  for (const e of run.events) {
+    if (e.type === "refund.pending" || e.type === "refund.settled")
+      expect(rejectedIds.has(e.data.refundId)).toBe(false);
+  }
+  const ledger = new TruthLedger();
+  ledger.applyAll(run.events);
+  for (const e of rejected) expect(ledger.journal.some((p) => p.eventId === e.id)).toBe(false);
+  const snapshot = ledger.snapshot();
+  expect(snapshot.orders["O-001"]).toMatchObject({ refunds: 12_000, refundsSettled: 12_000 });
+  expect(run.agentReport.refundsGranted).toBe(2);
+  expect(ofType(run.events, "no.qualified.goods").length).toBe(0);
+  expect(run.finalClock).toBe(DEFAULT_EVENT_AT + scenario.horizonMs);
+  expect(snapshot.balanced).toBe(true);
+  expect(snapshot.reasons).toEqual([]);
+
+  // Direct calls return a rejection instead of throwing, and replaying the same key adds nothing.
+  const world = new ShopSimulator({
+    ...lampScenario(),
+    market: {
+      ...lampScenario().market,
+      followUps: scenario.market.followUps.slice(0, 2),
+    },
+  });
+  const q = world.requestQuote("lamp", "q");
+  world.requestApproval("lamp", q.quoteId, "a");
+  world.requestInspection("lamp", "i");
+  world.publishListing("lamp", 20_000, "l");
+  world.advanceTo(DEFAULT_EVENT_AT + DAY_MS);
+  world.acceptOffer("offer-lamp", "accept");
+  world.advanceTo(DEFAULT_EVENT_AT + 3 * DAY_MS);
+  const ids = ofType(world.events, "refund.requested").map((e) => e.data.refundId as string);
+  expect(world.grantRefund(ids[0], "grant-1").rejected).toBeUndefined();
+  const before = world.events.length;
+  const result = world.grantRefund(ids[1], "grant-2");
+  expect(result.rejected).toBe(true);
+  expect(result.amount).toBe(0);
+  expect(world.events.slice(before).map((e) => e.type)).toEqual(["refund.rejected"]);
+  expect(world.grantRefund(ids[1], "grant-2")).toEqual(result);
+  expect(world.events.length).toBe(before + 1);
+});
+
+test("收款前到期的退款保持待退，收款结算后再支付退款", () => {
+  const scenario = lampScenario();
+  scenario.market.offers[0].paymentDueMs = 3 * DAY_MS;
+  scenario.market.followUps = [
+    { atMs: DAY_MS + HOUR_MS, kind: "refund", targetOfferId: "offer-lamp", amount: 3_000, reason: "收款前部分退款" },
+  ];
+  const run = runShopSimulation({ scenario });
+  const pending = findEvent(run.events, "refund.pending");
+  const paid = findEvent(run.events, "payment.cleared");
+  const settled = findEvent(run.events, "refund.settled");
+  expect(pending.seq).toBeLessThan(paid.seq);
+  expect(settled.seq).toBeGreaterThan(paid.seq);
+
+  const middle = audit(run.events.slice(0, paid.seq - 1));
+  expect(middle.refundPayable).toBe(3_000);
+  expect(middle.pendingReceivable).toBe(18_000);
+  expect(middle.balanced).toBe(true);
+  const final = audit(run.events);
+  expect(final.refundPayable).toBe(0);
+  expect(final.orders["O-001"].refundsSettled).toBe(3_000);
+  expect(final.reasons).toEqual([]);
+  expect(final.balanced).toBe(true);
+});

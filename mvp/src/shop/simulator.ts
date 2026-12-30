@@ -151,6 +151,8 @@ export interface RefundReceipt {
   amount: number;
   kind: "partial" | "full";
   dueAt: number;
+  rejected?: boolean;
+  reason?: string;
 }
 
 interface GoodsState {
@@ -177,6 +179,7 @@ interface ListingState {
   price: number;
   status: "active" | "sold" | "closed";
   orderId?: string;
+  eventId: string;
 }
 
 interface OfferState {
@@ -264,7 +267,9 @@ export class ShopSimulator {
   private orderSeq = 0;
   private returnSeq = 0;
   private refundSeq = 0;
+  /** Remaining cash in the simulated world. */
   private capital: number;
+  private deferredRefunds: string[] = [];
   private idem = new Map<string, { fp: string; value: unknown }>();
 
   constructor(readonly scenario: Scenario) {
@@ -384,6 +389,24 @@ export class ShopSimulator {
         this.emit("approval.denied", { approvalId, goodsId, quoteId, reason }, [requested.id]);
         return { approvalId, goodsId, quoteId, granted: false, amount: g.spec.quoteCost, reason };
       }
+      if (this.capital < g.spec.quoteCost) {
+        g.status = "denied";
+        const reason = "可用现金不足，拒绝采购";
+        this.emit(
+          "approval.rejected",
+          {
+            approvalId,
+            goodsId,
+            quoteId,
+            amount: g.spec.quoteCost,
+            availableCash: this.capital,
+            code: "insufficient_funds",
+            reason,
+          },
+          [requested.id],
+        );
+        return { approvalId, goodsId, quoteId, granted: false, amount: g.spec.quoteCost, reason };
+      }
       g.status = "approved";
       this.emit("approval.granted", { approvalId, goodsId, quoteId, amount: g.spec.quoteCost }, [requested.id]);
       this.emit("purchase.paid", { goodsId, approvalId, amount: g.spec.quoteCost }, [requested.id]);
@@ -434,8 +457,8 @@ export class ShopSimulator {
       const listingId = "L-" + goodsId + "-" + ++g.listingCount;
       g.status = "listed";
       g.currentListingId = listingId;
-      this.listings.set(listingId, { listingId, goodsId, price, status: "active" });
-      this.emit("listing.published", { listingId, goodsId, price }, []);
+      const published = this.emit("listing.published", { listingId, goodsId, price }, []);
+      this.listings.set(listingId, { listingId, goodsId, price, status: "active", eventId: published.id });
       return { listingId, goodsId, price };
     });
   }
@@ -625,8 +648,34 @@ export class ShopSimulator {
       if (refund.status !== "requested") throw Error("refund not requested " + refundId);
       const order = this.orders.get(refund.orderId);
       if (!order) throw Error("unknown order for refund " + refund.orderId);
-      if (order.refundedAmount + refund.amount >= order.agreedPrice)
-        throw Error("partial refund must be below remaining order amount; use return flow");
+      if (order.returned || order.refundedAmount + refund.amount >= order.agreedPrice) {
+        refund.status = "rejected";
+        const reason = "累计部分退款超额或订单已退货，拒绝退款";
+        const requested = this.events.find(
+          (e) => e.type === "refund.requested" && e.data.refundId === refundId,
+        );
+        this.emit(
+          "refund.rejected",
+          {
+            refundId,
+            orderId: order.orderId,
+            goodsId: refund.goodsId,
+            amount: refund.amount,
+            code: "refund_limit_exceeded",
+            reason,
+          },
+          [requested?.id ?? order.placedEventId],
+        );
+        return {
+          refundId,
+          orderId: order.orderId,
+          amount: 0,
+          kind: "partial",
+          dueAt: this.clock.now,
+          rejected: true,
+          reason,
+        };
+      }
       order.refundedAmount += refund.amount;
       const dueAt = this.clock.now + 12 * HOUR_MS + this.rng.int(0, 2) * HOUR_MS;
       refund.status = "pending";
@@ -712,26 +761,39 @@ export class ShopSimulator {
           },
           [order.placedEventId],
         );
+        this.flushDeferredRefunds();
         return;
       }
       case "refund": {
-        const refund = this.refunds.get(item.refundId);
-        if (!refund || refund.status !== "pending") return;
-        refund.status = "settled";
-        this.emit(
-          "refund.settled",
-          {
-            refundId: refund.refundId,
-            orderId: refund.orderId,
-            goodsId: refund.goodsId,
-            amount: refund.amount,
-            kind: refund.kind,
-          },
-          refund.pendingEventId ? [refund.pendingEventId] : [],
-        );
+        if (!this.trySettleRefund(item.refundId)) this.deferredRefunds.push(item.refundId);
         return;
       }
     }
+  }
+
+  /** A refund is paid only after its order is paid and sufficient cash is available. */
+  private trySettleRefund(refundId: string): boolean {
+    const refund = this.refunds.get(refundId);
+    if (!refund || refund.status !== "pending") return true;
+    const order = this.orders.get(refund.orderId);
+    if (!order || order.paymentStatus !== "cleared" || this.capital < refund.amount) return false;
+    refund.status = "settled";
+    this.emit(
+      "refund.settled",
+      {
+        refundId: refund.refundId,
+        orderId: refund.orderId,
+        goodsId: refund.goodsId,
+        amount: refund.amount,
+        kind: refund.kind,
+      },
+      refund.pendingEventId ? [refund.pendingEventId] : [],
+    );
+    return true;
+  }
+
+  private flushDeferredRefunds(): void {
+    this.deferredRefunds = this.deferredRefunds.filter((id) => !this.trySettleRefund(id));
   }
 
   private processOffer(plan: OfferPlan): void {
@@ -764,7 +826,7 @@ export class ShopSimulator {
         price: plan.price,
         expiresAt: this.clock.now + 6 * HOUR_MS,
       },
-      [],
+      [listing.eventId],
     );
     this.offers.set(plan.offerId, {
       offerId: plan.offerId,
@@ -897,6 +959,13 @@ export class ShopSimulator {
       causes: [...causes],
       data,
     };
+    let delta = 0;
+    if (type === "capital.opened" || type === "payment.cleared") delta = data.amount;
+    else if (type === "purchase.paid" || type === "refund.settled") delta = -data.amount;
+    if (this.capital + delta < 0 && type !== "capital.opened")
+      throw Error("insufficient cash for " + type);
+    if (type === "capital.opened") this.capital = data.amount;
+    else this.capital += delta;
     this.events.push(event);
     return event;
   }

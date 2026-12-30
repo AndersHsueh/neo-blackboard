@@ -245,8 +245,8 @@ export class Shopkeeper {
       const acceptable = withinWindow && event.data.amount < order.agreedPrice;
       const key = "refund:" + event.data.refundId;
       if (acceptable) {
-        this.refundsGranted++;
-        this.call(key, () => this.world.grantRefund(event.data.refundId, key));
+        const receipt = this.call(key, () => this.world.grantRefund(event.data.refundId, key));
+        if (!receipt.rejected) this.refundsGranted++;
       } else {
         this.call(key, () => this.world.rejectRefund(event.data.refundId, key, "不符合部分退款条件"));
       }
