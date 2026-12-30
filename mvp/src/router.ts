@@ -1,4 +1,5 @@
 import { checkRule, name, principal } from "./contracts";
+import * as notify from "./notify";
 import type { Fact, Subscription } from "./types";
 import type { Store } from "./storage";
 
@@ -55,27 +56,28 @@ function route(s: Store, seq: number, event: Fact) {
     seq,
     seq,
   );
+  const single: string[] = [];
   for (const { id, spec } of rules) {
     const { agent, all, name }: Subscription = JSON.parse(spec);
     const slot = all.findIndex(
       (f) => f.topic === event.topic && f.type === event.type && (!f.from || f.from === event.author),
     );
     if (slot < 0) continue;
-    let inputs = [event.id],
-      dedup = "event:" + event.id;
-    if (all.length > 1) {
-      const key = [id, event.workflow] as const;
-      if (!s.run("INSERT OR IGNORE INTO arrivals VALUES (?,?,?,?)", ...key, slot, event.id)) continue;
-      s.record("arrive", agent, event.id, name + "[" + slot + "]");
-      inputs = s
-        .all<{ event: string }>(
-          "SELECT event FROM arrivals WHERE rule=? AND workflow=? ORDER BY slot",
-          ...key,
-        )
-        .map((r) => r.event);
-      if (inputs.length !== all.length) continue;
-      dedup = "join:" + id + ":" + event.workflow;
+    if (all.length === 1) {
+      single.push(agent);
+      continue;
     }
+    const key = [id, event.workflow] as const;
+    if (!s.run("INSERT OR IGNORE INTO arrivals VALUES (?,?,?,?)", ...key, slot, event.id)) continue;
+    s.record("arrive", agent, event.id, name + "[" + slot + "]");
+    const inputs = s
+      .all<{ event: string }>(
+        "SELECT event FROM arrivals WHERE rule=? AND workflow=? ORDER BY slot",
+        ...key,
+      )
+      .map((r) => r.event);
+    if (inputs.length !== all.length) continue;
+    const dedup = "join:" + id + ":" + event.workflow;
     const job = crypto.randomUUID();
     if (
       s.run(
@@ -92,6 +94,7 @@ function route(s: Store, seq: number, event: Fact) {
     )
       s.record("enqueue", agent, job, JSON.stringify(inputs));
   }
+  if (single.length) notify.routeEvent(s, event, [...new Set(single)]);
 }
 export function dispatch(s: Store, limit: number) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw Error("invalid batch size");
@@ -104,5 +107,7 @@ export function dispatch(s: Store, limit: number) {
     route(s, seq, JSON.parse(fact));
     s.run("UPDATE events SET routed=1 WHERE seq=?", seq);
   }
+  notify.flush(s);
+  notify.observe(s);
   return rows.length;
 }

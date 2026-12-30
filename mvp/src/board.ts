@@ -15,6 +15,7 @@ import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
 import * as router from "./router";
 import * as inbox from "./inbox";
+import * as notify from "./notify";
 import * as schedule from "./schedule";
 import * as external from "./external";
 import { watch, type FSWatcher } from "node:fs";
@@ -39,6 +40,7 @@ interface RecordRow {
 export interface BoardOptions extends StoreOptions {
   contractLeaseMs?: number;
   now?: () => number;
+  notify?: notify.NotifyPolicy;
 }
 
 // Privileged host API. Only Input crosses the process boundary.
@@ -57,10 +59,13 @@ export class Board {
     readonly project: string,
     options: BoardOptions = {},
   ) {
-    const { contractLeaseMs, now, ...storeOptions } = options;
+    const { contractLeaseMs, now, notify: notifyPolicy, ...storeOptions } = options;
     this.s = new Store(path, name(project), storeOptions);
     this.contractOptions = { leaseMs: contractLeaseMs, now };
     try {
+      // Corrupt notify sidecars throw here; cost discovery failures also land here.
+      // Either way close the board Store (and any owned cost ledger) before rethrowing.
+      notify.configure(this.s, notifyPolicy);
       this.discoverCost();
     } catch (error) {
       this.ownedCost?.close();
@@ -317,6 +322,7 @@ export class Board {
     return supervision.alerts(this.s, waitMs, now);
   }
   dispatch(limit = 64) {
+    notify.attach(this.s);
     this.discoverCost();
     if (this.ledger?.needsReconcile(this.s)) this.reconcileCost();
     const n = this.s.write(() => router.dispatch(this.s, limit));
@@ -327,6 +333,7 @@ export class Board {
   // facts and the final system notification. No cancellation of running turns.
   closeDiscussion(goal: string, host: string) {
     const s = this.s;
+    notify.attachIfPresent(s);
     return s.write(() => {
       const count = s.run(
         `UPDATE jobs SET state='cancelled',reason='goal ended'
@@ -339,19 +346,23 @@ export class Board {
         host,
         goal,
       );
+      notify.endDiscussion(s, goal, host);
       if (count) s.record("close_discussion", host, goal, String(count));
       return count;
     });
   }
   claim(agent: string, priorityAuthor?: string, onlyPriority = false) {
+    notify.attachIfPresent(this.s);
     this.discoverCost();
     const ledger = this.ledger;
     if (!ledger)
-      return this.s.write(() =>
-        inbox.claim(this.s, agent, priorityAuthor, onlyPriority),
-      );
+      return this.s.write(() => {
+        notify.flush(this.s);
+        return inbox.claim(this.s, agent, priorityAuthor, onlyPriority);
+      });
     try {
       return this.s.write(() => {
+        notify.flush(this.s);
         this.receipts.reconcile(ledger, this.s);
         let denied: string | undefined;
         const job = inbox.claim(this.s, agent, priorityAuthor, onlyPriority, {
@@ -385,6 +396,14 @@ export class Board {
       }
       throw error;
     }
+  }
+  notifyReport() {
+    notify.attachIfPresent(this.s);
+    return this.s.read(() => notify.report(this.s));
+  }
+  bufferedNotifications(agent?: string) {
+    notify.attachIfPresent(this.s);
+    return this.s.read(() => notify.buffered(this.s, agent));
   }
   checkpoint(agent: string): string | null {
     principal(this.s, agent);
