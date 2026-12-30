@@ -151,6 +151,32 @@ const migrations: string[] = [
   CREATE INDEX IF NOT EXISTS member_handover_target
     ON member_handovers(project, org, to_agent, to_generation);
 `,
+  // v6 -> v7: persistent schedules and authenticated external event sources (#6). v1..v6 never change.
+  `
+  CREATE TABLE IF NOT EXISTS schedules (
+    project TEXT NOT NULL, id TEXT NOT NULL, spec TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, next_at INTEGER,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, id)
+  );
+  CREATE INDEX IF NOT EXISTS schedule_due ON schedules(project, enabled, next_at);
+  CREATE TABLE IF NOT EXISTS schedule_fires (
+    project TEXT NOT NULL, schedule TEXT NOT NULL, slot TEXT NOT NULL,
+    scheduled_at INTEGER NOT NULL, fired_at INTEGER NOT NULL,
+    fact TEXT, mode TEXT NOT NULL,
+    PRIMARY KEY(project, schedule, slot)
+  );
+  CREATE TABLE IF NOT EXISTS external_sources (
+    project TEXT NOT NULL, source TEXT NOT NULL, config TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(project, source)
+  );
+  CREATE TABLE IF NOT EXISTS external_events (
+    project TEXT NOT NULL, source TEXT NOT NULL, event TEXT NOT NULL,
+    digest TEXT NOT NULL, fact TEXT NOT NULL, received_at INTEGER NOT NULL,
+    PRIMARY KEY(project, source, event)
+  );
+`,
 ];
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
@@ -159,6 +185,8 @@ export const BOARD_DEFAULT_SCHEMA_VERSION = 4;
 export const BOARD_CONTRACT_SCHEMA_VERSION = 5;
 /** Membership schema; reached only through an explicit Store.migrate call. */
 export const BOARD_MEMBERSHIP_SCHEMA_VERSION = 6;
+/** Schedule & external event schema; reached only through an explicit Store.migrate call. */
+export const BOARD_SCHEDULE_SCHEMA_VERSION = 7;
 /** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 

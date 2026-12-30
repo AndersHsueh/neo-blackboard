@@ -5,6 +5,8 @@ import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
 import * as router from "./router";
 import * as inbox from "./inbox";
+import * as schedule from "./schedule";
+import * as external from "./external";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
@@ -156,6 +158,42 @@ export class Board {
   reply(agent: string, parent: string, result: Result, key: string) {
     if (!key.trim()) throw Error("invalid key");
     const fact = supervision.respond(this.s, agent, parent, result, key);
+    this.wake();
+    return fact;
+  }
+  defineSchedule(input: schedule.ScheduleInput, now = Date.now()) {
+    return this.s.write(() => schedule.defineSchedule(this.s, input, now));
+  }
+  setScheduleEnabled(id: string, enabled: boolean, now = Date.now()) {
+    return this.s.write(() => schedule.setScheduleEnabled(this.s, id, enabled, now));
+  }
+  removeSchedule(id: string, now = Date.now()) {
+    return this.s.write(() => schedule.removeSchedule(this.s, id, now));
+  }
+  schedules() {
+    return this.s.read(() => schedule.listSchedules(this.s));
+  }
+  scheduleFires(id?: string) {
+    return this.s.read(() => schedule.listFires(this.s, id));
+  }
+  // Fire due schedules and wake Runtime only after the transaction commits.
+  tickSchedules(now = Date.now()) {
+    const fired = this.s.write(() => schedule.tickSchedules(this.s, now, () => this.contracts));
+    if (fired.length) this.wake();
+    return fired;
+  }
+  registerExternalSource(input: external.ExternalSourceInput) {
+    return this.s.write(() => external.registerSource(this.s, input));
+  }
+  setExternalSourceEnabled(source: string, enabled: boolean) {
+    return this.s.write(() => external.setSourceEnabled(this.s, source, enabled));
+  }
+  externalSources() {
+    return this.s.read(() => external.listSources(this.s));
+  }
+  // Restricted external entry: authenticated and validated facts join the same outbox.
+  ingestExternalEvent(event: external.SignedExternalEvent, now = Date.now()) {
+    const fact = this.s.write(() => external.ingest(this.s, event, now, () => this.contracts));
     this.wake();
     return fact;
   }

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
+import { BOARD_SCHEMA_VERSION } from "../src/storage";
 import { Goals } from "../src/goals";
 import { ContractError } from "../src/contracts-v2";
 import { Membership } from "../src/neo/membership";
@@ -15,7 +16,7 @@ function makeMigratedBoard(dir: string, filename: string, project: string) {
   expect(init.schemaVersion).toBe(4);
   init.close();
   const mig = Board.migrate(path);
-  expect(mig.to).toBe(6);
+  expect(mig.to).toBe(BOARD_SCHEMA_VERSION);
   return { path, board: new Board(path, project) };
 }
 

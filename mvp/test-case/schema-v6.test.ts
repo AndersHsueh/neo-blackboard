@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as V105 from "./fixtures/storage-v1.0.5";
 import { Board } from "../src/board";
+import { BOARD_SCHEMA_VERSION } from "../src/storage";
 import { Membership } from "../src/neo/membership";
 import { ContractError } from "../src/contracts-v2";
 
@@ -163,10 +164,10 @@ test("v1.0.5-migrated v5 library upgrades alone to v6; v1.0.5 Store still opens 
 
     const status5 = cli("status", path);
     expect(status5.code).toBe(0);
-    expect(JSON.parse(status5.out)).toMatchObject({ schemaVersion: 5, latestSchemaVersion: 6 });
+    expect(JSON.parse(status5.out)).toMatchObject({ schemaVersion: 5, latestSchemaVersion: BOARD_SCHEMA_VERSION });
 
     // v5 -> v6 alone, through the CLI.
-    const up = cli("upgrade", path);
+    const up = cli("upgrade", path, "--to", "6");
     expect(up.code).toBe(0);
     expect(JSON.parse(up.out)).toMatchObject({
       from: 5,
@@ -193,12 +194,12 @@ test("v1.0.5-migrated v5 library upgrades alone to v6; v1.0.5 Store still opens 
       b6.close();
     }
     expect(() => new V105.Store(path, "alpha", {})).toThrow("unsupported schema version");
-    expect(JSON.parse(cli("status", path).out)).toMatchObject({ schemaVersion: 6, latestSchemaVersion: 6 });
+    expect(JSON.parse(cli("status", path).out)).toMatchObject({ schemaVersion: 6, latestSchemaVersion: BOARD_SCHEMA_VERSION });
 
     // Idempotent repeat: no change, snapshots untouched.
     const snap5 = readFileSync(path + ".v5.bak");
     const schema6 = schemaDump(path);
-    expect(Board.migrate(path)).toEqual({ from: 6, to: 6, migrated: false, backup: null });
+    expect(Board.migrate(path, { to: 6 })).toEqual({ from: 6, to: 6, migrated: false, backup: null });
     expect(readFileSync(path + ".v5.bak").equals(snap5)).toBe(true);
     expect(schemaDump(path)).toEqual(schema6);
   } finally {
@@ -211,7 +212,7 @@ test("v4 upgrades stepwise to v6 with per-step snapshots; repeats are idempotent
   try {
     const path = join(dir, "board.sqlite");
     seedV4(path);
-    const up = cli("upgrade", path);
+    const up = cli("upgrade", path, "--to", "6");
     expect(up.code).toBe(0);
     expect(JSON.parse(up.out)).toMatchObject({ from: 4, to: 6, migrated: true, backup: path + ".v4.bak" });
     expect(version(path)).toBe(6);
@@ -224,7 +225,7 @@ test("v4 upgrades stepwise to v6 with per-step snapshots; repeats are idempotent
     const baks = backups(dir, "board.sqlite");
     const v4bak = readFileSync(path + ".v4.bak");
     const v5bak = readFileSync(path + ".v5.bak");
-    const again = cli("upgrade", path);
+    const again = cli("upgrade", path, "--to", "6");
     expect(JSON.parse(again.out)).toEqual({ from: 6, to: 6, migrated: false, backup: null });
     expect(backups(dir, "board.sqlite")).toEqual(baks);
     expect(readFileSync(path + ".v4.bak").equals(v4bak)).toBe(true);
@@ -235,7 +236,7 @@ test("v4 upgrades stepwise to v6 with per-step snapshots; repeats are idempotent
     expect(down.code).not.toBe(0);
     expect(down.err).toContain("rollback");
     expect(version(path)).toBe(6);
-    expect(cli("upgrade", path, "--to", "7").code).not.toBe(0);
+    expect(cli("upgrade", path, "--to", String(BOARD_SCHEMA_VERSION + 1)).code).not.toBe(0);
     expect(cli("upgrade", path, "--to", "x").code).not.toBe(0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -248,7 +249,7 @@ test("rollback walks back stepwise: v6 -> v5 and v6 -> v4, then upgrades again",
     const path = join(dir, "board.sqlite");
     v105ToV5(path);
     const v5Schema = schemaDump(path);
-    expect(cli("upgrade", path).code).toBe(0);
+    expect(cli("upgrade", path, "--to", "6").code).toBe(0);
     expect(version(path)).toBe(6);
 
     // v6 -> v5 using the v5 snapshot.
@@ -266,7 +267,7 @@ test("rollback walks back stepwise: v6 -> v5 and v6 -> v4, then upgrades again",
 
     // v5 -> v6 again reuses the identical v5 snapshot.
     const v5bak = readFileSync(path + ".v5.bak");
-    expect(Board.migrate(path)).toMatchObject({ from: 5, to: 6, migrated: true, backup: path + ".v5.bak" });
+    expect(Board.migrate(path, { to: 6 })).toMatchObject({ from: 5, to: 6, migrated: true, backup: path + ".v5.bak" });
     expect(readFileSync(path + ".v5.bak").equals(v5bak)).toBe(true);
 
     // v6 -> v4 in one go using the v4 snapshot.
@@ -289,8 +290,8 @@ test("rollback walks back stepwise: v6 -> v5 and v6 -> v4, then upgrades again",
     expect(() => Board.rollbackTo(path, 4, path + ".v5.bak")).toThrow("expected v4");
     expect(version(path)).toBe(5);
 
-    // Upgrade again to the latest.
-    expect(cli("upgrade", path).code).toBe(0);
+    // Upgrade again to v6.
+    expect(cli("upgrade", path, "--to", "6").code).toBe(0);
     expect(version(path)).toBe(6);
 
     // Stepwise v6 -> v5 -> v4 through explicit --backup files.

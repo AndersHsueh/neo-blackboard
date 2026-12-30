@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import * as OldStorage from "./fixtures/storage-v1.0.4";
 import { Store } from "../src/storage";
 import { Board } from "../src/board";
+import { BOARD_SCHEMA_VERSION } from "../src/storage";
 import { Goals } from "../src/goals";
 import { neoMailbox, online, Room } from "../src/neo/room";
 import {
@@ -660,7 +661,7 @@ test("integrated Board + Goals + Room: simulated order flows end-to-end with sep
   let clock = 2_000_000;
   const board = new Board(boardPath, "orders", { contractLeaseMs: 60_000, now: () => clock });
   expect(board.schemaVersion).toBe(4);
-  expect(Board.migrate(boardPath).to).toBe(6);
+  expect(Board.migrate(boardPath).to).toBe(BOARD_SCHEMA_VERSION);
   const goals = new Goals(goalsPath, {
     now: () => clock,
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -693,7 +694,7 @@ test("integrated Board + Goals + Room: simulated order flows end-to-end with sep
   );
 
   try {
-    expect(board.schemaVersion).toBe(6);
+    expect(board.schemaVersion).toBe(BOARD_SCHEMA_VERSION);
     // 1. Create org and appoint roles inside board.sqlite (schema v5 contract_* tables)
     board.contracts.createOrganization({
       v: 2,
@@ -874,7 +875,7 @@ test("integrated Board + Goals + Room: forged project and revoked generation are
   const modules = await neoMailbox();
   const board = new Board(boardPath, "orders");
   expect(board.schemaVersion).toBe(4);
-  expect(Board.migrate(boardPath).to).toBe(6);
+  expect(Board.migrate(boardPath).to).toBe(BOARD_SCHEMA_VERSION);
   const evilBoard = new Board(boardPath, "evil");
   const goals = new Goals(goalsPath, {
     contracts: { ledger: board.contracts, project: "orders", org: "shop" },
@@ -1152,7 +1153,7 @@ test("opening v4 boards keeps v4 and remains usable by v1.0.4 code", () => {
       expect(() => memory.contracts).toThrow("SCHEMA_UPGRADE_REQUIRED");
       expect(memory.migrate()).toEqual({
         from: 4,
-        to: 6,
+        to: BOARD_SCHEMA_VERSION,
         migrated: true,
         backup: null,
       });
@@ -1840,7 +1841,7 @@ test("migration rejects a damaged new snapshot, deletes it and leaves the board 
       expect(existsSync(backup)).toBe(false);
       expect(readdirSync(dir).filter((f) => f.includes(".bak"))).toEqual([]);
     }
-    expect(Board.migrate(path).to).toBe(6);
+    expect(Board.migrate(path).to).toBe(BOARD_SCHEMA_VERSION);
     for (const suffix of ["-journal"]) writeFileSync(path + suffix, "stale journal");
     Board.rollback(path, backup);
     expect(existsSync(path + "-journal")).toBe(false);
