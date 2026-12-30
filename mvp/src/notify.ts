@@ -298,6 +298,11 @@ function qRun(s: Store, sql: string, ...args: Value[]): number {
  * the highest seq already checked. It lives in the sidecar, so losing or recreating the
  * sidecar loses the watermark and forces one full rebuild. A normal flush or claim only
  * checks events routed after the watermark. Pending rows are released by flush as before.
+ *
+ * The watermark relies on dispatch routing events in ascending seq order (router.dispatch):
+ * once an event is routed, every earlier event of the project has already been routed.
+ * If events could be routed out of order, advancing the watermark could skip an event that
+ * is routed later, and this logic would have to change.
  */
 const WATERMARK = "rebuild_seq";
 
@@ -312,7 +317,8 @@ export function reconcile(s: Store) {
     s.project,
     WATERMARK,
   );
-  // Highest seq of the contiguous routed prefix (dispatch routes events in seq order).
+  // Highest seq of the contiguous routed prefix. This watermark is valid only because
+  // dispatch routes events in seq order.
   const prefix = qOne<{ n: number | null }>(s,
     "SELECT min(seq) n FROM events WHERE project=? AND routed=0",
     s.project,
@@ -345,9 +351,13 @@ interface RebuildRule {
   spec: string;
 }
 
-function hasJob(s: Store, agent: string, event: string) {
-  // Single-filter wakes use dedup event:<id> / critical:<id>; digest jobs list several inputs.
-  // The dedup probe uses the (project,agent,dedup) index; the json scan only covers digests.
+type DeliveredInputs = Map<string, Set<unknown>>;
+
+// Delivered means any job of this member, whatever its dedup prefix or state, carries the event.
+// The dedup probe uses the (project,agent,dedup) index. On a miss, check the inputs of every
+// other job of the member: join:, digest:, legacy and NULL dedups, and any event:/critical: job
+// whose inputs differ from its dedup. Those inputs are loaded once per member per rebuild.
+function hasJob(s: Store, agent: string, event: string, cache: DeliveredInputs) {
   if (
     qOne(s,
       "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup IN (?, ?) LIMIT 1",
@@ -358,14 +368,21 @@ function hasJob(s: Store, agent: string, event: string) {
     )
   )
     return true;
-  return !!qOne(s,
-    "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup LIKE 'digest:%' " +
-      "AND EXISTS (SELECT 1 FROM json_each(jobs.inputs) x WHERE x.value=?) LIMIT 1",
-    s.project,
-    agent,
-    event,
-  );
-
+  let delivered = cache.get(agent);
+  if (!delivered) {
+    delivered = new Set(
+      qAll<{ value: unknown }>(s,
+        "SELECT x.value AS value FROM jobs j, json_each(j.inputs) x " +
+          "WHERE j.project=? AND j.agent=? AND (" +
+          "j.dedup IS NULL OR " +
+          "(j.dedup IS NOT ('event:' || x.value) AND j.dedup IS NOT ('critical:' || x.value)))",
+        s.project,
+        agent,
+      ).map((r) => r.value),
+    );
+    cache.set(agent, delivered);
+  }
+  return delivered.has(event);
 }
 
 function rebuild(s: Store, from: number) {
@@ -391,6 +408,8 @@ function rebuild(s: Store, from: number) {
       )
       .map((r) => r.agent + "\u0000" + r.ref),
   );
+  // Jobs created later in this rebuild use event:/critical: dedups and are found by the fast path.
+  const delivered: DeliveredInputs = new Map();
   const events = qAll<{ seq: number; fact: string }>(s,
     "SELECT seq, fact FROM events WHERE project=? AND routed=1 AND seq>? ORDER BY seq",
     s.project,
@@ -413,7 +432,7 @@ function rebuild(s: Store, from: number) {
         agents.add(rule.agent);
     }
     for (const agent of agents) {
-      if (hasJob(s, agent, event.id)) continue;
+      if (hasJob(s, agent, event.id, delivered)) continue;
       if (
         qOne(s,
           "SELECT 1 FROM notify_db.notify_pending WHERE project=? AND agent=? AND event=?",
@@ -809,10 +828,9 @@ function grantOne(
   const agentReady = countReady(s, agent);
   if (agentReady >= policy.memberQueue) {
     for (const row of rows) markReason(s, row, "member_queue");
-    // Back off only when the member was already at its cap before this flush granted it a
-    // wake. If this flush itself filled the queue, the next flush sees the cap and backs off
-    // only if the member still has not consumed that wake. Otherwise a member that completes
-    // its job immediately would be held back by a backoff it never caused.
+    // Rule: if this flush released a wake for the member and the queue became full because of
+    // it, do not add another backoff. If the member's queue was already full when this flush
+    // started, back off as before.
     if (!grantedThisFlush.has(agent) && !backedOffThisFlush.has(agent)) {
       backedOffThisFlush.add(agent);
       bumpBackoff(s, agent, policy, now);

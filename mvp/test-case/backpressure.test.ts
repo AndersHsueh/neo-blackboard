@@ -857,3 +857,78 @@ test("notify schema validation rejects missing tables and missing columns", () =
     }
   }
 });
+
+test("a task delivered by a join job is not woken again after the notify sidecar is deleted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-join-"));
+  const dbPath = join(dir, "join.sqlite");
+  const clock = virtual();
+  const notify = { now: clock.now, memberQueue: 1, backoffMs: 1000, maxBackoffMs: 1000 };
+  try {
+    const board = new Board(dbPath, "join", { notify });
+    let t1 = "";
+    let r1 = "";
+    try {
+      board.register({ agent: "host", read: ["room"], publish: ["room"] });
+      board.register({ agent: "dev", read: ["room"], publish: [] });
+      board.subscribe({ agent: "dev", name: "single", all: [{ topic: "room", type: "task" }] });
+      board.subscribe({
+        agent: "dev",
+        name: "joined",
+        all: [
+          { topic: "room", type: "task", from: "host" },
+          { topic: "room", type: "result", from: "host" },
+        ],
+      });
+      const blocker = board.publish("host", { topic: "room", type: "task", summary: "blocker" }, "b").id;
+      board.publish("host", { topic: "room", type: "task", summary: "filler" }, "f");
+      t1 = board.publish("host", { topic: "room", type: "task", summary: "t1" }, "t1").id;
+      board.dispatch(64);
+      expect(board.bufferedNotifications("dev")).toEqual(
+        expect.arrayContaining([expect.objectContaining({ event: t1, reason: "backoff" })]),
+      );
+
+      r1 = board.reply("host", t1, { topic: "room", type: "result", summary: "r1" }, "r1").id;
+      board.dispatch(64);
+      const first = board.claim("dev")!;
+      expect(first.inputs.map((f) => f.id)).toEqual([blocker]);
+      board.complete(first);
+      const joined = board.claim("dev")!;
+      expect(joined.inputs.map((f) => f.id)).toEqual([t1, r1]);
+      board.complete(joined);
+      expect(board.bufferedNotifications("dev").map((r) => r.event)).toContain(t1);
+    } finally {
+      board.close();
+    }
+
+    removeSidecar(notifyStorePath(dbPath));
+    const again = new Board(dbPath, "join", { notify });
+    try {
+      const got: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        clock.advance(1000);
+        again.dispatch(64);
+        got.push(...drainTasks(again, "dev"));
+      }
+      expect(got).not.toContain(t1);
+      expect(again.bufferedNotifications("dev").map((r) => r.event)).not.toContain(t1);
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const containing = db
+          .query(
+            "SELECT j.dedup dedup, j.state state FROM jobs j, json_each(j.inputs) x " +
+              "WHERE j.agent='dev' AND x.value=?",
+          )
+          .all(t1) as { dedup: string; state: string }[];
+        expect(containing).toHaveLength(1);
+        expect(containing[0].dedup.startsWith("join:")).toBe(true);
+        expect(containing[0].state).toBe("done");
+      } finally {
+        db.close();
+      }
+    } finally {
+      again.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
