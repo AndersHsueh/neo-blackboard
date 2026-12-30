@@ -2,6 +2,7 @@ import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { isGoalCommand, goalProtocol, type Goals } from "../goals";
 import { Board } from "../board";
+import { ContractError } from "../contracts-v2";
 import type { Job } from "../types";
 
 export async function neoMailbox() {
@@ -42,6 +43,8 @@ export interface RoomOptions {
   quiet?: boolean;
   discussionLimit?: number;
   exhausted?: () => boolean;
+  /** Optional contracts-v2 org name; enforces revocation and records delivery ACK. */
+  contractOrg?: string;
 }
 export class Room {
   private box;
@@ -122,7 +125,14 @@ export class Room {
       return;
     }
     const text = env.body.trim();
-    const { goals, goal, quiet, discussionLimit } = this.options;
+    const { goals, goal, quiet, discussionLimit, contractOrg } = this.options;
+    if (
+      contractOrg &&
+      !/^(LIST|READ|STATUS|HISTORY)(?:s|$)/i.test(text) &&
+      this.board.contracts.hasRevokedOnly(this.board.project, contractOrg, this.actor(s))
+    ) {
+      throw new ContractError("STALE_GENERATION", "actor " + this.actor(s) + " appointment has been revoked");
+    }
     // Reject excess discussion before reserving a command so handoff, review
     // and terminal operations can still use the remaining budget.
     if (
@@ -251,7 +261,34 @@ ${protocol}
     for (const [s, item] of this.inflight) {
       const { job, mid } = item;
       if (state.findReceipt(this.root, s, mid)) {
-        if (this.board.complete(job)) this.log("收件", this.label(s), job.inputs[0].type, mid);
+        if (this.board.complete(job)) {
+          this.log("收件", this.label(s), job.inputs[0].type, mid);
+          const contractOrg = this.options.contractOrg;
+          if (contractOrg) {
+            const fact = job.inputs[0];
+            const leased = this.board.contracts.findLeasedAttempt(
+              this.board.project,
+              contractOrg,
+              fact.workflow,
+              this.actor(s),
+            );
+            if (leased) {
+              try {
+                this.board.contracts.acknowledge({
+                  v: 2,
+                  project: this.board.project,
+                  org: contractOrg,
+                  action: leased.action,
+                  attemptId: leased.attemptId,
+                  token: leased.token,
+                  eventId: fact.id,
+                });
+              } catch (err) {
+                this.log("契约ACK跳过", this.label(s), leased.action, String(err).slice(0, 120));
+              }
+            }
+          }
+        }
         this.inflight.delete(s);
       } else if (now >= item.renew) {
         const pending =

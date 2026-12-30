@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { name } from "./contracts";
+import { ContractError, type ContractsV2 } from "./contracts-v2";
 
 export const goalProtocol = [
   "GOPEN 目标ID 目标及验收标准；TASK 目标ID 任务ID 工作内容；STATUS [目标ID [任务ID]]。HISTORY 目标ID 任务ID [version] 查询历史交付。",
@@ -15,7 +16,14 @@ export function isGoalCommand(text: string) {
   return verbs.test(text.trim());
 }
 
+export interface GoalContractBinding {
+  ledger: ContractsV2;
+  project: string;
+  org: string;
+}
+
 export type GoalOptions = {
+  contracts?: GoalContractBinding;
   creators?: string[];
   reviewers?: string[];
   fingerprint?: string;
@@ -44,8 +52,26 @@ type Task = {
   description: string;
   rejections?: number;
   state: "OPEN" | "CLAIMED" | "WORKING" | "SUBMITTED" | "ACCEPTED" | "REJECTED";
-  lease?: { owner: string; token: string; expires: number };
-  submission?: { author: string; version: string; artifact: string };
+  lease?: {
+    owner: string;
+    token: string;
+    expires: number;
+    action?: string;
+    attemptId?: string;
+    contractToken?: string;
+    role?: string;
+    generation?: number;
+  };
+  submission?: {
+    author: string;
+    version: string;
+    artifact: string;
+    contractVersion?: number;
+    action?: string;
+    attemptId?: string;
+    role?: string;
+    generation?: number;
+  };
   review?: { actor: string; evidence: string; verification?: string };
 };
 type Goal = {
@@ -289,7 +315,7 @@ export class Goals {
     const g: Goal = JSON.parse(row.data);
     const view = task ? g.tasks.find((t) => t.id === task) : g;
     if (!view) throw Error("unknown task");
-    return JSON.stringify(view, (key, value) => (key === "token" ? undefined : value));
+    return JSON.stringify(view, (key, value) => (key === "token" || key === "contractToken" ? undefined : value));
   }
 
   // Reconstruct from the append-only request journal. Do not expose raw
@@ -533,7 +559,29 @@ export class Goals {
         this.end(g, "SUCCEEDED", body);
         return "SUCCEEDED";
       }
-      t.state = op === "REJECT" || check?.ok === false ? "REJECTED" : "ACCEPTED";
+      const nextState = op === "REJECT" || check?.ok === false ? "REJECTED" : "ACCEPTED";
+      if (this.options.contracts) {
+        const { ledger, project, org } = this.options.contracts;
+        const appt = ledger.activeAppointmentForAgent(project, org, actor, "accept");
+        if (!appt) {
+          if (ledger.hasRevokedOnly(project, org, actor))
+            throw new ContractError("STALE_GENERATION", "reviewer " + actor + " appointment has been revoked");
+          throw new ContractError("FORBIDDEN", "reviewer " + actor + " lacks active accept appointment");
+        }
+        if (t.submission?.action && t.submission.contractVersion !== undefined) {
+          ledger.accept({
+            v: 2,
+            project,
+            org,
+            actor: { agent: actor, role: appt.role, generation: appt.generation },
+            action: t.submission.action,
+            version: t.submission.contractVersion,
+            verdict: nextState === "ACCEPTED" ? "accepted" : "rejected",
+            evidence: body,
+          });
+        }
+      }
+      t.state = nextState;
       t.review = review;
       if (t.state === "ACCEPTED") {
         progress();
@@ -558,8 +606,42 @@ export class Goals {
     if (op === "CLAIM") {
       if (t.state !== "OPEN" && t.state !== "REJECTED" && !(t.lease && t.lease.expires <= now))
         throw Error("task unavailable");
+      let contractLease:
+        | { action: string; attemptId: string; contractToken: string; role: string; generation: number }
+        | undefined;
+      if (this.options.contracts) {
+        const { ledger, project, org } = this.options.contracts;
+        const appt = ledger.activeAppointmentForAgent(project, org, actor, "submit");
+        if (!appt) {
+          if (ledger.hasRevokedOnly(project, org, actor))
+            throw new ContractError("STALE_GENERATION", "actor " + actor + " appointment has been revoked");
+          throw new ContractError("FORBIDDEN", "actor " + actor + " lacks active submit appointment");
+        }
+        const bound = ledger.actionForTask(project, org, task);
+        if (bound) {
+          const att = bound.latestAttempt;
+          if (bound.state !== "dispatched" || !att || att.state === "superseded" || att.state === "submitted")
+            throw new ContractError("STATE_CONFLICT", "action " + bound.action + " requires active dispatched attempt before CLAIM");
+          if (att.agent !== actor)
+            throw new ContractError("FORBIDDEN", "attempt is assigned to " + att.agent);
+          if (att.generation !== appt.generation)
+            throw new ContractError("STALE_GENERATION", "attempt generation is stale");
+          contractLease = {
+            action: bound.action,
+            attemptId: att.attemptId,
+            contractToken: att.token,
+            role: att.role,
+            generation: att.generation,
+          };
+        }
+      }
       t.state = "CLAIMED";
-      t.lease = { owner: actor, token: crypto.randomUUID(), expires: now + this.config.leaseMs };
+      t.lease = {
+        owner: actor,
+        token: crypto.randomUUID(),
+        expires: now + this.config.leaseMs,
+        ...contractLease,
+      };
       return "CLAIMED token=" + t.lease.token;
     }
     const l = t.lease;
@@ -570,10 +652,42 @@ export class Goals {
       t.state = "OPEN";
     } else if (op === "SUBMIT") {
       if (t.state !== "WORKING") throw Error("START required");
+      let contractMeta:
+        | { contractVersion: number; action: string; attemptId: string; role: string; generation: number }
+        | undefined;
+      if (this.options.contracts) {
+        const { ledger, project, org } = this.options.contracts;
+        if (l.action && l.attemptId && l.contractToken) {
+          const submitted = ledger.submit({
+            v: 2,
+            project,
+            org,
+            action: l.action,
+            attemptId: l.attemptId,
+            token: l.contractToken,
+            artifact: body,
+            summary: body,
+          });
+          contractMeta = {
+            contractVersion: submitted.version,
+            action: l.action,
+            attemptId: l.attemptId,
+            role: submitted.role ?? l.role ?? "",
+            generation: submitted.generation ?? l.generation ?? 0,
+          };
+        } else {
+          const appt = ledger.activeAppointmentForAgent(project, org, actor, "submit");
+          if (!appt) {
+            if (ledger.hasRevokedOnly(project, org, actor))
+              throw new ContractError("STALE_GENERATION", "actor " + actor + " appointment has been revoked");
+            throw new ContractError("FORBIDDEN", "actor " + actor + " lacks active submit appointment");
+          }
+        }
+      }
       delete t.lease;
       delete t.review;
       t.state = "SUBMITTED";
-      t.submission = { author: actor, artifact: body, version: crypto.randomUUID() };
+      t.submission = { author: actor, artifact: body, version: crypto.randomUUID(), ...contractMeta };
       progress();
       return "SUBMITTED version=" + t.submission.version;
     } else {

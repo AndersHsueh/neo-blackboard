@@ -1,6 +1,6 @@
 # 白板架构与运行机制
 
-> 最后更新:2026-12-29
+> 最后更新:2026-12-30
 
 ## 摘要
 
@@ -39,6 +39,7 @@ flowchart TB
 | [runtime.ts](../mvp/src/runtime.ts) | 合并通知、补扫、调度、续租、超时、取消 | 不解释业务事件内容 |
 | [process.ts](../mvp/src/process.ts) | JSON 子进程和 Neo CLI 协议 | 由宿主配置命令、环境和权限 |
 | [demo.ts](../mvp/src/demo.ts) 与 [cli.ts](../mvp/cli.ts) | 角色、示例业务和运维入口 | 业务工作流可以替换，核心模块不依赖示例 |
+| [contracts-v2.ts](../mvp/src/contracts-v2.ts) | 组织、任命代次、任务、业务动作、尝试租约、提交、验收、损益契约与迁移 | 白板 schema v5（`contract_*` 表）接入 Board/Goals/Room，亦兼容独立 v1→v2 迁移 |
 
 ## 一次发布如何完成
 
@@ -162,6 +163,48 @@ flowchart LR
 终端用 PUB 开新话题，用 REPLY 带父事件。白板依据库中事实确定项目、目标、父链和深度。受管房间使用 `--goal` 绑定目标。房间和成员的命令计数跨重启累计，连开根事件也会消耗额度。命令额度用完后拒绝并通知，操作者核实后可以增加上限。目标命令预算和期限另行检查。终局阻止受管房间的新讨论和该目标的新工作，Neo 已在执行的模型请求与已排队的信件仍可能产生费用。
 
 [项目待办](../mvp/approvals.ts) 汇总待审知识、发布中断记录和当前工作区策略下未过期的合并请求。工作区策略显式绑定项目。查询不代替审批，决定仍由知识库与集成模块分别校验，其他 Neo 工具保留终端权限提示。详见 [工作区与审批](../mvp/WORKSPACES.md)。
+
+## 组织、任务、执行尝试与业务动作契约（v2）
+
+[contracts-v2.ts](../mvp/src/contracts-v2.ts) 定义带版本的**创建、任命、派发、提交、验收、撤权**六类契约（每份契约必须带 `v: 2`；`v: 1` 及未知版本一律拒绝写入，`UNSUPPORTED_VERSION`；旧记录只作为只读历史保留）。白板存储 [storage.ts](../mvp/src/storage.ts) 升级至 **schema v5**，在白板主库内新增 8 张 `contract_*` 表，由 `board.contracts` 直接附着在同一 SQLite 连接上并写入白板 `audit_log`；同时保留独立契约库模式（兼容旧 v1 契约库迁移）。[goals.ts](../mvp/src/goals.ts)（通过可选 `contracts` 绑定）在 `CLAIM/SUBMIT/ACCEPT/REJECT` 时校验实时任命代次并同步写入提交与审阅记录；[room.ts](../mvp/src/neo/room.ts)（通过可选 `contractOrg`）在成员收到 Neo 投递回执完成 `board.complete` 时自动记录契约投递 ACK，并拦截已撤权成员的写命令。
+
+### 标识与其签发方
+
+| 字段 | 签发方 | 唯一性范围 | 说明 |
+|---|---|---|---|
+| `project_id` | 宿主（与 Board 项目同名） | 每个白板库 | 契约封套自带 `project`，与账本不一致即 `PROJECT_MISMATCH` |
+| `agent_id` | 宿主注册（白板 agents） | 每项目 | 契约层不新建 agent，只记录任命与签署者 |
+| `role_id` | 创建契约的创建者（creator） | 每 org | 角色能力集 `dispatch / submit / accept / settle` 在创建时声明并固化为策略 |
+| 任命代次 `generation` | 账本派生 | 每 (project, org, role) | 每次任命在已消耗代次上 +1；同一角色同一时刻至多一个未撤销任命（部分唯一索引） |
+| `event_id` | 白板 `publish/complete`（UUID） | 全局 | 派发/ACK 可引用；配置 `boardDb` 时回查 events 表校验项目归属，否则 `PROJECT_MISMATCH`/`UNKNOWN_EVENT` |
+| `workflow` | 白板（根事件 ID） | 全局 | 派发时从 event 行推导；显式传入不一致即 `WORKFLOW_MISMATCH` |
+| `task_id` | 派发契约调用方命名，账本登记 | 每 (project, org) | 一个 task 只绑定一个业务动作 |
+| `action_id` | 业务调用方声明的稳定幂等键 | 每 (project, org) | **重试只复用 action_id**；换 task 或换目标角色即 `ACTION_CONFLICT` |
+| `attempt` / `attempt_id` | 账本（序号 + UUID） | 序号每 action；UUID 全局 | 同一 action 每次派发/重试 attempt 递增，attempt_id 与租约 token 全新生成 |
+| 租约 `token` / `lease_until` | 账本（UUID + 期限） | 每 attempt | 只出现在派发返回值中；`report`/`history` 永不回显 token |
+| 成果版本 `version` | 账本派生 | 每 (project, org, task) | 提交即递增；验收绑定最新版本，否则 `STALE_VERSION` |
+| 验收记录 | 独立验收角色签署 | 每 (task, version) 一条 | 提交者不能验收自己的成果（`SELF_REVIEW`） |
+| 业务结果 `profit` | 账本按 `revenue - cost`（整数最小单位）计算 | 每 (project, org, action) 一条 | 只在已验收后登记；重复相同数值幂等，不同数值 `OUTCOME_CONFLICT` |
+
+### 状态转换
+
+- **任命**：`live → revoked`（创建者发起；带旧 generation 撤权 → `STALE_GENERATION`）。撤权不删行，只写 `revoked_at/revoked_by`；再次任命产生 `generation + 1`。持有已撤销代次的派发、ACK、提交、验收、结算全部 `STALE_GENERATION`。
+- **动作/任务**：`dispatched → submitted → accepted | rejected`；`rejected → dispatched`（重新派发 = 新 attempt）；`accepted → settled`（登记损益）。只有 `dispatched` 或 `rejected` 可重试；`submitted/accepted/settled` 重试一律 `STATE_CONFLICT`。
+- **尝试**：`leased → acked → submitted`，重试时旧尝试置 `superseded`。租约校验 `token` 匹配且 `now < lease_until`，否则 `LEASE_INVALID`；重试/过期后旧 token 立即失效。
+- **三种结果互不等价**：`acknowledge` 只记录投递 ACK（引用的白板事件须在同一 workflow），不改验收，不产生损益；`accept` 只绑定提交版本；`settle` 要求存在 `accepted` 验收记录，否则 `NOT_ACCEPTED`。`report()` 分别返回 `ack`、`acceptance`、`outcome` 三个字段。
+
+### 错误码与兼容策略
+
+错误统一抛 `ContractError`，消息前缀即错误码：`INVALID_CONTRACT`、`UNSUPPORTED_VERSION`、`PROJECT_MISMATCH`、`UNKNOWN_ORG`、`UNKNOWN_ROLE`、`UNKNOWN_AGENT`、`UNKNOWN_EVENT`、`WORKFLOW_MISMATCH`、`UNKNOWN_TASK`、`UNKNOWN_ACTION`、`STALE_GENERATION`、`FORBIDDEN`、`ACTION_CONFLICT`、`TASK_CONFLICT`、`STATE_CONFLICT`、`LEASE_INVALID`、`STALE_VERSION`、`SELF_REVIEW`、`NOT_ACCEPTED`、`OUTCOME_CONFLICT`。兼容策略：白板主库用 `PRAGMA user_version` 管理（由 v4 升级到 v5，新增 `contract_*` 表，不改动既有 11 张白板表），独立契约库用独立 `PRAGMA user_version` 管理（当前 v2）；比当前更新的文件一律拒绝打开（fail closed）；旧白板库 v4 的历史 `events`/`jobs`/`audit_log` 与旧独立契约库 v1 的历史行（无 `action/attempt_id/generation/actor_generation`）原样保留可读，`history()` 对 v1 行标记 `legacy: true`。
+
+### 迁移与回退
+
+提供两条可演练的迁移与回退路径（均须先在副本上演练，不得假设生产库可重建）：
+
+1. **白板主库 v4 → v5（`storage.ts` / `Board`）**：打开旧白板库（`0 < user_version < 5`）前，在事务外用 `VACUUM INTO` 生成一致快照（默认 `<board.sqlite>.v<from>.bak`，可用 `backupFile` 指定，已存在时不覆盖），随后在单一 `BEGIN IMMEDIATE` 事务内追加 8 张 `contract_*` 表和 `contract_live_appointment` 索引并将 `PRAGMA user_version` 置为 5。重复打开已是 v5 的库时幂等不迁移。回退路径：停止所有白板写入进程并关闭连接 → 调用 `Board.rollback(path, backupFile)`（或用备份快照覆盖主库并删除 `-wal`/`-shm`）→ 库恢复为 v4，所有历史数据无损，旧程序可直接读取，新程序再次打开可重跑迁移。
+2. **独立契约库 v1 → v2（`ContractsV2`）**：把单行 `roles` 重建为按代次保存的 `appointments`（保留 generation 1），对 `tasks/submissions/reviews` 只做末列追加，再新建 `actions/attempts/outcomes`。迁移前用 `VACUUM INTO` 生成一致快照（默认 `<db>.v1.bak`，可用 `backupFile` 指定）；回退调用 `ContractsV2.rollback(path, backupFile)`。
+
+两条路径的完整演练见 [contracts-v2.test.ts](../mvp/test-case/contracts-v2.test.ts)。在线验证（真实模型/远端服务）不纳入离线套件；如需进行须单独记录版本、输入、结果与人工介入，不公开凭证与原始私有会话。
 
 ## 升级与排障
 

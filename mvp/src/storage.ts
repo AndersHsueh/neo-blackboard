@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings as Value } from "bun:sqlite";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
 
 export interface Options {
   leaseMs?: number;
@@ -6,8 +7,26 @@ export interface Options {
   retryMs?: number;
   maxDepth?: number;
   maxEvents?: number;
+  /** Optional snapshot path when upgrading an existing board database. */
+  backupFile?: string;
 }
-const defaults = { leaseMs: 30_000, maxAttempts: 3, retryMs: 200, maxDepth: 16, maxEvents: 128 };
+type PolicyKey = "leaseMs" | "maxAttempts" | "retryMs" | "maxDepth" | "maxEvents";
+export type PolicyOptions = Record<PolicyKey, number>;
+
+export interface StoreMigrationInfo {
+  from: number;
+  to: number;
+  migrated: boolean;
+  backup: string | null;
+}
+
+const defaults: PolicyOptions = {
+  leaseMs: 30_000,
+  maxAttempts: 3,
+  retryMs: 200,
+  maxDepth: 16,
+  maxEvents: 128,
+};
 
 // A schema change gets its own forward migration. Never silently open a newer file.
 const migrations = [
@@ -67,11 +86,62 @@ const migrations = [
   );
   CREATE INDEX IF NOT EXISTS commands_by_actor ON commands(project,actor);
 `,
+  `
+  CREATE TABLE IF NOT EXISTS contract_orgs(
+    project TEXT NOT NULL, org TEXT NOT NULL, creator TEXT NOT NULL, roles TEXT NOT NULL,
+    created_at INTEGER NOT NULL, PRIMARY KEY(project, org)
+  );
+  CREATE TABLE IF NOT EXISTS contract_appointments(
+    project TEXT NOT NULL, org TEXT NOT NULL, role TEXT NOT NULL, agent TEXT NOT NULL,
+    generation INTEGER NOT NULL, appointed_by TEXT NOT NULL, appointed_at INTEGER NOT NULL,
+    revoked_at INTEGER, revoked_by TEXT, PRIMARY KEY(project, org, role, generation)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS contract_live_appointment
+    ON contract_appointments(project, org, role) WHERE revoked_at IS NULL;
+  CREATE TABLE IF NOT EXISTS contract_tasks(
+    project TEXT NOT NULL, org TEXT NOT NULL, task TEXT NOT NULL, role TEXT NOT NULL, title TEXT NOT NULL,
+    workflow TEXT, event TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL, action TEXT,
+    PRIMARY KEY(project, org, task)
+  );
+  CREATE TABLE IF NOT EXISTS contract_actions(
+    project TEXT NOT NULL, org TEXT NOT NULL, action TEXT NOT NULL, task TEXT NOT NULL,
+    state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org, action)
+  );
+  CREATE TABLE IF NOT EXISTS contract_attempts(
+    attempt_id TEXT PRIMARY KEY, project TEXT NOT NULL, org TEXT NOT NULL, action TEXT NOT NULL,
+    attempt INTEGER NOT NULL, agent TEXT NOT NULL, role TEXT NOT NULL, generation INTEGER NOT NULL,
+    token TEXT NOT NULL, lease_until INTEGER NOT NULL, state TEXT NOT NULL,
+    acked_event TEXT, acked_at INTEGER, created_at INTEGER NOT NULL,
+    UNIQUE(project, org, action, attempt)
+  );
+  CREATE TABLE IF NOT EXISTS contract_submissions(
+    project TEXT NOT NULL, org TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL,
+    author TEXT NOT NULL, artifact TEXT NOT NULL, at INTEGER NOT NULL,
+    action TEXT, attempt_id TEXT, role TEXT, generation INTEGER, summary TEXT,
+    PRIMARY KEY(project, org, task, version)
+  );
+  CREATE TABLE IF NOT EXISTS contract_reviews(
+    project TEXT NOT NULL, org TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL,
+    actor TEXT NOT NULL, verdict TEXT NOT NULL, evidence TEXT NOT NULL, at INTEGER NOT NULL,
+    actor_generation INTEGER, PRIMARY KEY(project, org, task, version)
+  );
+  CREATE TABLE IF NOT EXISTS contract_outcomes(
+    project TEXT NOT NULL, org TEXT NOT NULL, action TEXT NOT NULL, task TEXT NOT NULL,
+    version INTEGER NOT NULL, revenue INTEGER NOT NULL, cost INTEGER NOT NULL, profit INTEGER NOT NULL,
+    currency TEXT NOT NULL, evidence TEXT NOT NULL, recorded_by TEXT NOT NULL, recorded_role TEXT NOT NULL,
+    recorded_generation INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(project, org, action)
+  );
+`,
 ];
+
+export const BOARD_SCHEMA_VERSION = migrations.length;
 
 export class Store {
   private db: Database;
-  readonly policy: Required<Options>;
+  readonly policy: PolicyOptions;
+  readonly schemaVersion = migrations.length;
+  readonly migration: StoreMigrationInfo;
   constructor(
     path: string,
     readonly project: string,
@@ -82,8 +152,19 @@ export class Store {
       this.db.exec(
         "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON",
       );
+      const preVersion = this.one<{ user_version: number }>("PRAGMA user_version")!.user_version;
+      if (preVersion > migrations.length) throw Error("unsupported schema version");
+      let backup: string | null = null;
+      if (preVersion > 0 && preVersion < migrations.length && path !== ":memory:") {
+        backup = opts.backupFile ?? path + ".v" + preVersion + ".bak";
+        if (!existsSync(backup)) {
+          this.db.query("VACUUM INTO ?").run(backup);
+        }
+      }
+      let from = preVersion;
       this.policy = this.write(() => {
         const version = this.one<{ user_version: number }>("PRAGMA user_version")!.user_version;
+        from = version;
         if (version > migrations.length) throw Error("unsupported schema version");
         for (const migration of migrations.slice(version)) this.db.exec(migration);
         if (version < migrations.length) this.db.exec("PRAGMA user_version=" + migrations.length);
@@ -91,10 +172,16 @@ export class Store {
           "SELECT policy FROM projects WHERE project=?",
           project,
         );
-        const policy: Required<Options> = saved
+        const policy: PolicyOptions = saved
           ? JSON.parse(saved.policy)
-          : { ...defaults, ...opts };
-        for (const k of Object.keys(defaults) as (keyof Options)[]) {
+          : {
+              leaseMs: opts.leaseMs ?? defaults.leaseMs,
+              maxAttempts: opts.maxAttempts ?? defaults.maxAttempts,
+              retryMs: opts.retryMs ?? defaults.retryMs,
+              maxDepth: opts.maxDepth ?? defaults.maxDepth,
+              maxEvents: opts.maxEvents ?? defaults.maxEvents,
+            };
+        for (const k of Object.keys(defaults) as PolicyKey[]) {
           if (
             !Number.isSafeInteger(policy[k]) ||
             policy[k] < (k === "retryMs" || k === "maxDepth" ? 0 : 1)
@@ -106,10 +193,20 @@ export class Store {
         if (!saved) this.run("INSERT INTO projects VALUES (?,?)", project, JSON.stringify(policy));
         return policy;
       });
+      this.migration = {
+        from,
+        to: migrations.length,
+        migrated: from < migrations.length,
+        backup: from > 0 && from < migrations.length ? backup : null,
+      };
     } catch (error) {
       this.close();
       throw error;
     }
+  }
+  /** Internal handle for co-located schema modules (e.g. ContractsV2.attach). */
+  database(): Database {
+    return this.db;
   }
   one<T>(sql: string, ...args: Value[]) {
     return this.db.query(sql).get(...args) as T | null;
@@ -136,6 +233,12 @@ export class Store {
       ref,
       detail,
     );
+  }
+  /** Restore a board database from its pre-migration snapshot. Close writers first. */
+  static rollback(path: string, backupFile: string) {
+    if (!existsSync(backupFile)) throw Error("backup file does not exist: " + backupFile);
+    copyFileSync(backupFile, path);
+    for (const suffix of ["-wal", "-shm"]) rmSync(path + suffix, { force: true });
   }
   close() {
     this.db.close();

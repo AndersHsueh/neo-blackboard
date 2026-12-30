@@ -1,6 +1,7 @@
 import * as supervision from "./supervision";
 import type { Fact, Grant, Job, Mode, Result, Subscription, TurnContext } from "./types";
-import { Store, type Options } from "./storage";
+import { Store, type Options as StoreOptions } from "./storage";
+import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
 import * as router from "./router";
 import * as inbox from "./inbox";
@@ -23,18 +24,37 @@ interface RecordRow {
   detail: string;
 }
 
+export interface BoardOptions extends StoreOptions {
+  contractLeaseMs?: number;
+  now?: () => number;
+}
+
 // Privileged host API. Only Input crosses the process boundary.
 export class Board {
   private s: Store;
+  readonly contracts: ContractsV2;
   private turns = new WeakMap<Job, inbox.PendingTurn>();
   private listeners = new Set<() => void>();
   private watcher?: FSWatcher;
   constructor(
     private readonly path: string,
     readonly project: string,
-    options: Options = {},
+    options: BoardOptions = {},
   ) {
     this.s = new Store(path, name(project), options);
+    this.contracts = ContractsV2.attach(this.s, {
+      leaseMs: options.contractLeaseMs,
+      now: options.now,
+    });
+  }
+  get schemaVersion() {
+    return this.s.schemaVersion;
+  }
+  get migration() {
+    return this.s.migration;
+  }
+  static rollback(path: string, backupFile: string) {
+    Store.rollback(path, backupFile);
   }
   get leaseMs() {
     return this.s.policy.leaseMs;
