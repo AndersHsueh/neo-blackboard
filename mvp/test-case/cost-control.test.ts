@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { recoverCostRestore } from "../src/cost-backup";
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1590,5 +1593,386 @@ test("20. insufficient advisor fee or call allowance denies dispatch and pauses 
       tryClean(f);
       rmSync(f.dir, { recursive: true, force: true });
     }
+  }
+});
+
+function fileHash(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+type RestoreJournal = Record<string, any>;
+
+function signJournal(journal: RestoreJournal): RestoreJournal {
+  const entries = Object.entries(journal)
+    .filter(([key]) => key !== "checksum")
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    ...journal,
+    checksum: createHash("sha256").update(JSON.stringify(entries)).digest("hex"),
+  };
+}
+
+/** Run a real rollback and kill it after replacing the cost database, before replacing the board. */
+function interruptedRestore(withOriginalCost = true) {
+  const f = recoveryFixture();
+  f.publish("before-backup");
+  f.board.close();
+  f.ledger.close();
+  const backup = join(f.dir, "backup.sqlite");
+  Store.migrate(f.path, { to: 5, backupFile: backup });
+
+  if (withOriginalCost) {
+    const ledger = new CostLedger(f.costPath, "recovery");
+    ledger.reserve({ agent: "worker", kind: "subtask" });
+    ledger.close();
+  } else {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) rmSync(f.costPath + suffix, { force: true });
+  }
+  const beforeVersion = sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version;
+
+  const preload = join(f.dir, "kill-restore.cjs");
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('fs');",
+      "const original = fs.renameSync;",
+      "fs.renameSync = function(a, b) {",
+      "  if (b === process.env.RESTORE_BOARD && String(a).endsWith('.restore.tmp')) process.kill(process.pid, 'SIGKILL');",
+      "  return original(a, b);",
+      "};",
+    ].join("\n"),
+  );
+  const child = Bun.spawnSync(
+    [
+      process.execPath,
+      "--preload",
+      preload,
+      resolve(import.meta.dir, "../migrate.ts"),
+      "rollback",
+      f.path,
+      "--backup",
+      backup,
+    ],
+    { env: { ...process.env, RESTORE_BOARD: f.path }, stdout: "pipe", stderr: "pipe" },
+  );
+  expect(child.signalCode).toBe("SIGKILL");
+  const marker = f.path + ".cost-restore";
+  expect(existsSync(marker)).toBe(true);
+  return { ...f, backup, marker, beforeVersion };
+}
+
+function expectRestored(f: ReturnType<typeof interruptedRestore>, withOriginalCost = true) {
+  expect(existsSync(f.marker)).toBe(false);
+  expect(existsSync(f.path + ".cost-restore-board")).toBe(false);
+  expect(existsSync(f.path + ".cost-restore-cost")).toBe(false);
+  expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(
+    f.beforeVersion,
+  );
+  expect(sqlGet<{ n: number }>(f.path, "SELECT count(*) n FROM jobs").n).toBe(1);
+  if (withOriginalCost) {
+    const ledger = new CostLedger(f.costPath, "recovery");
+    try {
+      expect(ledger.entries().map((e) => e.kind)).toEqual(["subtask"]);
+    } finally {
+      ledger.close();
+    }
+  } else {
+    expect(existsSync(f.costPath)).toBe(false);
+  }
+}
+
+test("21. invalid restore journals are rejected by Store, direct recovery and rollback without changing databases", () => {
+  const f = interruptedRestore();
+  const pristine = mkdtempSync(join(tmpdir(), "board-restore-pristine-"));
+  const reset = (from: string) => {
+    for (const name of readdirSync(f.dir)) rmSync(join(f.dir, name), { recursive: true, force: true });
+    for (const name of readdirSync(from)) {
+      const src = join(from, name);
+      if (lstatSync(src).isFile()) writeFileSync(join(f.dir, name), readFileSync(src));
+    }
+  };
+  try {
+    for (const name of readdirSync(f.dir))
+      writeFileSync(join(pristine, name), readFileSync(join(f.dir, name)));
+    const readMarker = () => JSON.parse(readFileSync(f.marker, "utf8")) as RestoreJournal;
+    const writeMarker = (value: unknown) => writeFileSync(f.marker, JSON.stringify(signJournal(value as RestoreJournal)));
+    const saved = {
+      board: f.path + ".cost-restore-board",
+      cost: f.path + ".cost-restore-cost",
+    };
+
+    const cases: { name: string; change: () => void }[] = [
+      { name: "empty object", change: () => writeFileSync(f.marker, "{}") },
+      { name: "legacy journal without snapshots", change: () => writeFileSync(f.marker, '{"hadBoard":true,"hadCost":true}') },
+      { name: "invalid JSON", change: () => writeFileSync(f.marker, "{") },
+      { name: "unknown source", change: () => writeMarker({ ...readMarker(), format: "unknown" }) },
+      { name: "different database", change: () => writeMarker({ ...readMarker(), target: f.path + ".other" }) },
+      { name: "missing board snapshot", change: () => rmSync(saved.board) },
+      { name: "missing cost snapshot", change: () => rmSync(saved.cost) },
+      {
+        name: "missing both snapshots",
+        change: () => {
+          rmSync(saved.board);
+          rmSync(saved.cost);
+        },
+      },
+      { name: "corrupted board snapshot", change: () => writeFileSync(saved.board, "corrupted") },
+      {
+        name: "corrupted board snapshot with matching hashes",
+        change: () => corruptRestoreSnapshot(f, "board"),
+      },
+      {
+        name: "corrupted cost snapshot with matching hashes",
+        change: () => corruptRestoreSnapshot(f, "cost"),
+      },
+      { name: "string hadBoard", change: () => writeMarker({ ...readMarker(), hadBoard: "false" }) },
+      { name: "number hadCost", change: () => writeMarker({ ...readMarker(), hadCost: 1 }) },
+      { name: "null hadBoard", change: () => writeMarker({ ...readMarker(), hadBoard: null }) },
+      { name: "invalid metadata", change: () => writeMarker({ ...readMarker(), cost: "invalid" }) },
+      {
+        name: "forged deletion without checksum",
+        change: () =>
+          writeFileSync(
+            f.marker,
+            JSON.stringify({ ...readMarker(), hadBoard: false, hadCost: false, board: null, cost: null }),
+          ),
+      },
+      {
+        name: "forged deletion with existing snapshots",
+        change: () => writeMarker({ ...readMarker(), hadBoard: false, hadCost: false, board: null, cost: null }),
+      },
+    ];
+
+    for (const c of cases) {
+      for (const entry of ["store", "direct", "rollback"] as const) {
+        reset(pristine);
+        c.change();
+        const boardBefore = fileHash(f.path);
+        const costBefore = fileHash(f.costPath);
+        const markerBefore = readFileSync(f.marker);
+        let error = "";
+        if (entry === "rollback") {
+          const result = migrateCli("rollback", f.path, "--backup", f.backup);
+          expect(result.code).not.toBe(0);
+          error = result.stderr;
+        } else {
+          try {
+            if (entry === "store") {
+              const store = new Store(f.path, "recovery", { retryMs: 0, maxAttempts: 3 });
+              store.close();
+            } else recoverCostRestore(f.path);
+          } catch (e) {
+            error = e instanceof Error ? e.message : String(e);
+          }
+        }
+        expect({ case: c.name, entry, error: error.split(":")[0].replace(/^.*?(COST_RESTORE_INVALID).*$/, "$1") })
+          .toEqual({ case: c.name, entry, error: "COST_RESTORE_INVALID" });
+        expect(fileHash(f.path)).toBe(boardBefore);
+        expect(fileHash(f.costPath)).toBe(costBefore);
+        expect(existsSync(f.marker)).toBe(true);
+        expect(readFileSync(f.marker).equals(markerBefore)).toBe(true);
+      }
+    }
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+    rmSync(pristine, { recursive: true, force: true });
+  }
+});
+
+function corruptRestoreSnapshot(
+  f: ReturnType<typeof interruptedRestore>,
+  kind: "board" | "cost",
+) {
+  const saved = f.path + ".cost-restore-" + kind;
+  const data = readFileSync(saved);
+  // Keep the SQLite file header, but destroy the first schema page.
+  data.fill(0xff, 100, Math.min(data.length, 4096));
+  for (const suffix of ["-wal", "-shm", "-journal"]) rmSync(saved + suffix, { force: true });
+  writeFileSync(saved, data);
+  const journal = JSON.parse(readFileSync(f.marker, "utf8")) as RestoreJournal;
+  journal[kind] = { db: fileHash(saved), wal: null, shm: null, journal: null };
+  writeFileSync(f.marker, JSON.stringify(signJournal(journal)));
+}
+
+test("22. valid interrupted restores recover both databases through every recovery entry", () => {
+  for (const entry of ["store", "direct", "rollback"] as const) {
+    const f = interruptedRestore();
+    try {
+      if (entry === "store") {
+        new Store(f.path, "recovery", { retryMs: 0, maxAttempts: 3 }).close();
+        expectRestored(f);
+      } else if (entry === "direct") {
+        recoverCostRestore(f.path);
+        expectRestored(f);
+      } else {
+        // Stop once rollback has recovered the interrupted restore, before it starts another one.
+        const preload = join(f.dir, "observe-recovery.cjs");
+        writeFileSync(
+          preload,
+          [
+            "const fs = require('fs');",
+            "const original = fs.rmSync;",
+            "fs.rmSync = function(p, ...args) {",
+            "  const result = original(p, ...args);",
+            "  if (p === process.env.RESTORE_BOARD + '.cost-restore') process.kill(process.pid, 'SIGKILL');",
+            "  return result;",
+            "};",
+          ].join("\n"),
+        );
+        const child = Bun.spawnSync(
+          [
+            process.execPath,
+            "--preload",
+            preload,
+            resolve(import.meta.dir, "../migrate.ts"),
+            "rollback",
+            f.path,
+            "--backup",
+            f.backup,
+          ],
+          { env: { ...process.env, RESTORE_BOARD: f.path }, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(child.signalCode).toBe("SIGKILL");
+        expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(
+          f.beforeVersion,
+        );
+        expect(sqlGet<{ n: number }>(f.path, "SELECT count(*) n FROM jobs").n).toBe(1);
+        const ledger = new CostLedger(f.costPath, "recovery");
+        try {
+          expect(ledger.entries().map((e) => e.kind)).toEqual(["subtask"]);
+        } finally {
+          ledger.close();
+        }
+        const again = migrateCli("rollback", f.path, "--backup", f.backup);
+        expect(again.code).toBe(0);
+        expect(sqlGet<{ user_version: number }>(f.path, "PRAGMA user_version").user_version).toBe(4);
+      }
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  }
+
+  // If the cost database did not exist before the interrupted restore, recovery removes the restored one.
+  const f = interruptedRestore(false);
+  try {
+    expect(existsSync(f.costPath)).toBe(true);
+    recoverCostRestore(f.path);
+    expectRestored(f, false);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("23. reconciliation without budget returns the job to ready and pauses until topup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "board-cost-repair-pause-"));
+  const path = join(dir, "board.sqlite");
+  const board = new Board(path, "repair", { retryMs: 0, maxAttempts: 1 });
+  let ledger: CostLedger | undefined;
+  try {
+    board.register({ agent: "boss", read: ["out"], publish: ["work"] });
+    board.register({ agent: "worker", read: ["work"], publish: ["out"] });
+    board.subscribe({ agent: "worker", name: "do", all: [{ topic: "work", type: "task" }] });
+    board.publish("boss", { topic: "work", type: "task", summary: "one" }, "one");
+    board.dispatch();
+    const unfunded = board.claim("worker")!;
+    expect(unfunded).not.toBeNull();
+    expect(unfunded.attempt).toBe(1);
+
+    ledger = CostLedger.create(costLedgerPath(path), "repair");
+    ledger.configure(makePolicy({ maxCalls: 1 }));
+    const used = ledger.reserve({ agent: "standalone", kind: "subtask" });
+    if (!used.ok) throw Error("unreachable");
+    ledger.settle(used.id, { promptTokens: 1, completionTokens: 1 });
+
+    board.attachCost(ledger);
+    expect(sqlGet(path, "SELECT state,token,expires FROM jobs")).toEqual({
+      state: "ready",
+      token: null,
+      expires: null,
+    });
+    expect(board.renew(unfunded)).toBe(false);
+    expect(board.inferencePaused()).toBe(true);
+    expect(ledger.alerts().some((a) => a.kind === "exhausted")).toBe(true);
+    expect(board.claim("worker")).toBeNull();
+
+    board.costDecision("operator", "topup", { addCalls: 1 });
+    expect(board.inferencePaused()).toBe(false);
+    const resumed = board.claim("worker")!;
+    expect(resumed).not.toBeNull();
+    expect(resumed.id).toBe(unfunded.id);
+    expect(ledger.claimEntry(resumed.id, resumed.attempt)?.state).toBe("reserved");
+    board.turn(resumed).reportUsage?.({ promptTokens: 10, completionTokens: 10 });
+    expect(board.complete(resumed, { topic: "out", type: "done", summary: "continued" })).toBe(true);
+    expect(board.status().jobs[0].state).toBe("done");
+  } finally {
+    board.close();
+    ledger?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("24. reconciliation marks an unreserved job dead only when its lease expired and attempts are exhausted", () => {
+  for (const maxAttempts of [1, 2]) {
+    const dir = mkdtempSync(join(tmpdir(), "board-cost-repair-expired-"));
+    const path = join(dir, "board.sqlite");
+    const board = new Board(path, "repair", { retryMs: 0, maxAttempts });
+    let ledger: CostLedger | undefined;
+    try {
+      board.register({ agent: "boss", read: ["out"], publish: ["work"] });
+      board.register({ agent: "worker", read: ["work"], publish: ["out"] });
+      board.subscribe({ agent: "worker", name: "do", all: [{ topic: "work", type: "task" }] });
+      board.publish("boss", { topic: "work", type: "task", summary: "one" }, "one");
+      board.dispatch();
+      expect(board.claim("worker")).not.toBeNull();
+      sqlRun(path, "UPDATE jobs SET expires=0 WHERE state='running'");
+      ledger = CostLedger.create(costLedgerPath(path), "repair");
+      ledger.configure(makePolicy({ maxCalls: 1 }));
+      board.attachCost(ledger);
+      expect(board.status().jobs[0].state).toBe(maxAttempts === 1 ? "dead" : "ready");
+    } finally {
+      board.close();
+      ledger?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("25. manual resolution above the fee limit pauses inference and records an overrun alert", () => {
+  const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 15_000 });
+  try {
+    const first = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!first.ok) throw Error("unreachable");
+    f.ledger.settle(first.id, null);
+    f.ledger.decide("operator", "resolve", { id: first.id, actualMicroUSD: 15_000 });
+    expect(f.ledger.isPaused()).toBe(false);
+    expect(f.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(0);
+
+    // Use another fixture because the first settlement consumed the full fee limit.
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+
+  const g = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 15_000 });
+  try {
+    const pending = g.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!pending.ok) throw Error("unreachable");
+    g.ledger.settle(pending.id, null);
+    const summary = g.board.costDecision("operator", "resolve", {
+      id: pending.id,
+      actualMicroUSD: 16_000,
+    });
+    expect(summary.paused).toBe(true);
+    expect(summary.spentMicroUSD).toBe(16_000);
+    expect(summary.principalCents).toBe(1_000_000);
+    expect(sqlGet(g.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "overrun",
+    });
+    expect(g.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+    expect(g.ledger.reserve({ agent: "worker", kind: "primary" }).ok).toBe(false);
+  } finally {
+    tryClean(g);
+    rmSync(g.dir, { recursive: true, force: true });
   }
 });

@@ -744,7 +744,8 @@ export class CostLedger {
     );
     for (const job of running) {
       if (this.claimEntry(job.id, job.attempt)) continue;
-      if ((job.expires ?? 0) > Date.now()) {
+      const active = (job.expires ?? 0) > Date.now();
+      if (active) {
         const result = this.reserve({
           jobId: job.id,
           agent: job.agent,
@@ -758,8 +759,14 @@ export class CostLedger {
           report.repaired.push(job.id);
           continue;
         }
+        if (!this.isPaused()) {
+          this.db
+            .transaction(() => this.pause("missing cost reservation: " + result.reason))
+            .immediate();
+        }
       }
-      const dead = job.attempt >= board.policy.maxAttempts;
+      // Only an expired lease with no remaining attempts makes the job dead.
+      const dead = !active && job.attempt >= board.policy.maxAttempts;
       board.run(
         "UPDATE jobs SET state=?,due=?,reason=?,token=NULL,expires=NULL WHERE project=? AND id=? AND state='running' AND attempt=?",
         dead ? "dead" : "ready",
@@ -1009,6 +1016,16 @@ export class CostLedger {
               Date.now(),
               id,
             );
+          const { account } = this.state();
+          const totals = this.totals();
+          if (totals.settled + totals.held > account.fee_limit_micro) {
+            this.db
+              .query(
+                "UPDATE cost_account SET paused=1,pause_reason='overrun' WHERE project=?",
+              )
+              .run(this.project);
+            this.alert("overrun", "settled cost exceeded fee limit");
+          }
         } else {
           throw Error("invalid cost decision");
         }
