@@ -1101,3 +1101,189 @@ test("采购金额刚好等于扣除待退款后的可用现金时可以批准",
   finalLedger.applyAll(w.eventsSince(0));
   expect(finalLedger.snapshot()).toMatchObject({ cash: 0, refundPayable: 0, balanced: true, reasons: [] });
 });
+
+test("成本核对：成交成本改小或改大时判不平账", () => {
+  for (const cost of [20_000, 35_000]) {
+    const events = structuredClone(runShopSimulation().events);
+    findEvent(events, "order.placed", "O-001").data.cost = cost;
+    expectViolation(events, /order\.placed.*成本.*必须等于商品 bike 当时的库存成本 30000/);
+  }
+  const events = structuredClone(runShopSimulation().events);
+  findEvent(events, "order.placed", "O-001").data.cost = 20_000;
+  const snapshot = audit(events);
+  expect(snapshot.inventory["bike"]).toEqual({ units: 0, cost: 10_000 });
+  expect(snapshot.reasons.some((r) => r.includes("goods bike:") && r.includes("期末库存数量为 0"))).toBe(true);
+});
+
+test("成本核对：报废成本改小时判不平账", () => {
+  const events = structuredClone(runShopSimulation().events);
+  const scrap = events.find((e) => e.type === "goods.scrapped" && e.data.goodsId === "headphone")!;
+  scrap.data.cost = 1_000;
+  const snapshot = audit(events);
+  expect(snapshot.balanced).toBe(false);
+  expect(
+    snapshot.reasons.some(
+      (r) => r.includes("goods headphone:") && /goods\.scrapped.*1000.*库存成本 15000/.test(r),
+    ),
+  ).toBe(true);
+});
+
+test("成本核对：退货成本被篡改时判不平账", () => {
+  for (const cost of [40_000, 50_000]) {
+    const events = structuredClone(runShopSimulation().events);
+    findEvent(events, "return.accepted", "O-002").data.cost = cost;
+    expectViolation(events, /return\.accepted.*退货成本.*原成交成本 45000/, "O-002");
+  }
+});
+
+test("成本核对：退货按原成交成本重新入库，再次出售也按该成本核对", () => {
+  const events = structuredClone(runShopSimulation().events);
+  const valid = audit(events);
+  expect(valid.balanced).toBe(true);
+  expect(findEvent(events, "return.accepted", "O-002").data.cost).toBe(45_000);
+  expect(findEvent(events, "order.placed", "O-004").data.cost).toBe(45_000);
+  findEvent(events, "order.placed", "O-004").data.cost = 40_000;
+  expectViolation(events, /必须等于商品 camera 当时的库存成本 45000/, "O-004");
+});
+
+test("成本核对：期末商品数量为 0 但库存成本不为 0 时判不平账", () => {
+  const ledger = new TruthLedger();
+  ledger.applyAll(runShopSimulation().events);
+  expect(ledger.snapshot().balanced).toBe(true);
+
+  // Leave the source events intact and alter only balanced inventory postings,
+  // isolating the final inventory check.
+  const inventoryPosting = ledger.journal.find(
+    (p) => p.eventType === "purchase.paid" && p.goodsId === "bike" && p.account === "asset:inventory",
+  )!;
+  const cashPosting = ledger.journal.find(
+    (p) => p.eventId === inventoryPosting.eventId && p.account === "asset:cash",
+  )!;
+  inventoryPosting.debit += 100;
+  cashPosting.credit += 100;
+
+  const snapshot = ledger.snapshot();
+  expect(snapshot.balanced).toBe(false);
+  expect(
+    snapshot.reasons.some(
+      (r) => r.includes("goods bike:") && r.includes("期末库存数量为 0") && r.includes("库存流水成本为 100"),
+    ),
+  ).toBe(true);
+});
+
+test("到期核对：删除已到期的 payment.cleared 时判不平账", () => {
+  const run = runShopSimulation();
+  const events = structuredClone(run.events);
+  const payment = findEvent(events, "payment.cleared", "O-001");
+  events.splice(events.indexOf(payment), 1);
+  expectViolation(events, /收款已到期.*缺少 payment\.cleared/);
+  const snapshot = audit(events);
+  expect(snapshot.outstanding).toContainEqual({
+    kind: "receivable",
+    orderId: "O-001",
+    amount: 48_000,
+    dueAt: findEvent(run.events, "order.placed", "O-001").data.paymentDueAt,
+    status: "overdue",
+  });
+});
+
+test("到期核对：删除已到期的 refund.settled 时判不平账", () => {
+  const events = structuredClone(runShopSimulation().events);
+  const refund = findEvent(events, "refund.settled", "O-001");
+  events.splice(events.indexOf(refund), 1);
+  expectViolation(events, /已批准退款 F-001 已到期.*缺少 refund\.settled/);
+  expect(audit(events).outstanding).toContainEqual({
+    kind: "refund",
+    orderId: "O-001",
+    refundId: "F-001",
+    amount: 8_000,
+    dueAt: findEvent(events, "refund.pending").data.dueAt,
+    status: "overdue",
+  });
+});
+
+test("到期核对：结束时间晚于最后一个业务事件时仍能发现被删除的末笔收退款", () => {
+  for (const type of ["payment.cleared", "refund.settled"] as const) {
+    const scenario = lampScenario();
+    if (type === "refund.settled") {
+      scenario.market.followUps = [
+        {
+          atMs: 2 * DAY_MS,
+          kind: "refund",
+          targetOfferId: "offer-lamp",
+          amount: 3_000,
+          reason: "部分退款",
+        },
+        // No further financial events follow this refund.
+      ];
+    } else {
+      scenario.market.inquiries = [];
+    }
+    const run = runShopSimulation({ scenario });
+    const settlement = findEvent(run.events, type);
+    // Keep the stream through the settlement and the final time marker.
+    const end = run.events[run.events.length - 1];
+    expect(end.type).toBe("simulation.ended");
+    const events = run.events.filter((e) => e.seq <= settlement.seq && e.id !== settlement.id);
+    events.push(end);
+    expectViolation(events, type === "payment.cleared" ? /缺少 payment\.cleared/ : /缺少 refund\.settled/);
+
+    const ledger = new TruthLedger();
+    ledger.applyAll(renumber(structuredClone(events.slice(0, -1))));
+    const explicit = ledger.snapshot(settlement.at);
+    expect(explicit.balanced).toBe(false);
+    expect(explicit.reasons.some((r) => r.includes("order O-001:") && r.includes("缺少 " + type))).toBe(true);
+  }
+});
+
+test("到期核对：标准 7 天场景平账，并列出尚未到期的应收和应付", () => {
+  const run = runShopSimulation();
+  const ledger = new TruthLedger();
+  ledger.applyAll(run.events);
+  const snapshot = ledger.snapshot();
+  expect(snapshot.balanced).toBe(true);
+  expect(snapshot.reasons).toEqual([]);
+  expect(snapshot.asOf).toBe(run.finalClock);
+  expect(snapshot.outstanding).toEqual([
+    {
+      kind: "receivable",
+      orderId: "O-004",
+      amount: 70_000,
+      dueAt: findEvent(run.events, "order.placed", "O-004").data.paymentDueAt,
+      status: "not_due",
+    },
+  ]);
+
+  const events = run.events;
+  const pending = findEvent(events, "refund.pending");
+  const partial = audit(events.slice(0, pending.seq));
+  expect(partial.balanced).toBe(true);
+  expect(partial.outstanding.some((i) => i.kind === "refund" && i.orderId === "O-001" && i.status === "not_due")).toBe(true);
+
+  // Passing a later virtual time makes an outstanding item overdue.
+  const later = ledger.snapshot(snapshot.outstanding[0].dueAt!);
+  expect(later.balanced).toBe(false);
+});
+
+test("到期核对：缺少到期时间时列出未结清款项，到期时间不一致时判不平账", () => {
+  const events = structuredClone(runShopSimulation().events);
+  const changed = structuredClone(events);
+  findEvent(changed, "payment.pending", "O-004").data.dueAt += 1;
+  expectViolation(changed, /收款到期时间不一致/, "O-004");
+
+  delete findEvent(events, "order.placed", "O-004").data.paymentDueAt;
+  delete findEvent(events, "payment.pending", "O-004").data.dueAt;
+  const snapshot = audit(events);
+  expect(snapshot.outstanding).toEqual([
+    {
+      kind: "receivable",
+      orderId: "O-004",
+      amount: 70_000,
+      dueAt: null,
+      status: "unknown_due",
+    },
+  ]);
+  expect(snapshot.pendingReceivable).toBe(70_000);
+  expect(snapshot.balanced).toBe(false);
+  expect(snapshot.reasons.some((r) => r.includes("order O-004:") && r.includes("缺少有效的收款到期时间"))).toBe(true);
+});

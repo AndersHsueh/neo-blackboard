@@ -55,6 +55,15 @@ export interface AccountTotals {
   credit: number;
 }
 
+export interface OutstandingItem {
+  kind: "receivable" | "refund";
+  orderId: string;
+  refundId?: string;
+  amount: number;
+  dueAt: number | null;
+  status: "not_due" | "overdue" | "awaiting_payment" | "unknown_due";
+}
+
 export interface LedgerSnapshot {
   cash: number;
   inventoryCost: number;
@@ -74,6 +83,10 @@ export interface LedgerSnapshot {
   balanced: boolean;
   /** Violations of per-order reconciliation rules, naming the order and the rule. */
   reasons: string[];
+  /** Time at which the snapshot was reconciled; null for an empty ledger. */
+  asOf: number | null;
+  /** Receivables and approved refunds still outstanding at asOf. */
+  outstanding: OutstandingItem[];
   inventory: Record<string, InventoryLine>;
   orders: Record<string, OrderTotals>;
   accounts: Record<string, AccountTotals>;
@@ -327,7 +340,16 @@ export class TruthLedger {
     return accounts;
   }
 
-  snapshot(): LedgerSnapshot {
+  /**
+   * Reconcile at the supplied virtual time. Without an argument, use the latest
+   * recorded event time; a completed run records its final clock in simulation.ended.
+   */
+  snapshot(asOf?: number): LedgerSnapshot {
+    if (asOf !== undefined && !Number.isFinite(asOf)) throw Error("ledger: invalid snapshot time");
+    let latest: number | null = null;
+    for (const e of this.events)
+      if (Number.isFinite(e.at) && (latest === null || e.at > latest)) latest = e.at;
+    const time = asOf ?? latest;
     const accounts = TruthLedger.recompute(this.journal);
     const bal = (account: string) => accounts[account] ?? { debit: 0, credit: 0 };
     const debitBal = (account: string) => {
@@ -360,6 +382,17 @@ export class TruthLedger {
     if (assets - liabilities !== equity)
       reasons.push(`ledger: 资产 − 负债（${assets - liabilities}）≠ 权益（${equity}）`);
     if (cash < 0) reasons.push(`ledger: 现金不能为负（${cash}）`);
+    if (asOf !== undefined && latest !== null && asOf < latest)
+      reasons.push(`ledger: 快照时间 ${asOf} 早于已记录事件时间 ${latest}`);
+    reasons.push(...auditInventoryCosts(this.events, this.journal, inventory));
+    const due = auditDuePayments(
+      this.events,
+      time,
+      pendingReceivable,
+      refundPayable,
+      asOf !== undefined || this.events.some((e) => e.type === "simulation.ended"),
+    );
+    reasons.push(...due.reasons);
     return {
       cash,
       inventoryCost,
@@ -378,6 +411,8 @@ export class TruthLedger {
       equity,
       balanced: reasons.length === 0,
       reasons: [...new Set(reasons)],
+      asOf: time,
+      outstanding: due.outstanding,
       inventory,
       orders,
       accounts,
@@ -640,4 +675,210 @@ function auditOrders(events: ShopEvent[], journal: Posting[]): string[] {
       reasons.push(`ledger: ${account} 存在未关联订单的分录`);
   }
   return reasons;
+}
+
+/** Track each unique goods item's cost independently of the cost written on later events. */
+function auditInventoryCosts(
+  events: ShopEvent[],
+  journal: Posting[],
+  inventory: Record<string, InventoryLine>,
+): string[] {
+  const reasons: string[] = [];
+  const stock = new Map<string, InventoryLine>();
+  const sold = new Map<string, { goodsId: string; cost: number }>();
+  const line = (goodsId: string): InventoryLine => {
+    let value = stock.get(goodsId);
+    if (!value) {
+      value = { units: 0, cost: 0 };
+      stock.set(goodsId, value);
+    }
+    return value;
+  };
+
+  for (const e of events) {
+    const d = e.data ?? {};
+    const goodsId: string = d.goodsId;
+    const subject = d.orderId !== undefined ? `order ${d.orderId}:` : `goods ${goodsId}:`;
+    if (e.type === "purchase.paid") {
+      const s = line(goodsId);
+      s.units += 1;
+      s.cost += d.amount;
+    } else if (e.type === "order.placed" || e.type === "goods.scrapped") {
+      const s = line(goodsId);
+      if (s.units <= 0) {
+        reasons.push(`${subject} ${e.type}（${e.id}）的商品 ${goodsId} 当时没有库存，无法核对成本 ${d.cost}`);
+        continue;
+      }
+      // The simulator treats each second-hand item as a unique unit.
+      const expected = s.units === 1 ? s.cost : s.cost / s.units;
+      if (d.cost !== expected)
+        reasons.push(
+          `${subject} ${e.type}（${e.id}）的成本 ${d.cost} 必须等于商品 ${goodsId} 当时的库存成本 ${expected}`,
+        );
+      s.units -= 1;
+      s.cost = s.units === 0 ? 0 : s.cost - expected;
+      if (e.type === "order.placed" && !sold.has(d.orderId))
+        sold.set(d.orderId, { goodsId, cost: expected });
+    } else if (e.type === "return.accepted" && d.restock === true) {
+      const original = sold.get(d.orderId);
+      if (!original) {
+        reasons.push(`${subject} return.accepted（${e.id}）找不到原成交成本`);
+        continue;
+      }
+      if (original.goodsId !== goodsId || d.cost !== original.cost)
+        reasons.push(
+          `${subject} return.accepted（${e.id}）的退货成本 ${d.cost} 必须等于原成交成本 ${original.cost}（商品 ${original.goodsId}）`,
+        );
+      const s = line(original.goodsId);
+      s.units += 1;
+      s.cost += original.cost;
+    }
+  }
+
+  const posted = new Map<string, InventoryLine>();
+  for (const p of journal) {
+    if (p.account !== A.inventory) continue;
+    if (!p.goodsId) {
+      reasons.push(`ledger: 库存分录 ${p.eventId} 未关联商品`);
+      continue;
+    }
+    let value = posted.get(p.goodsId);
+    if (!value) {
+      value = { units: 0, cost: 0 };
+      posted.set(p.goodsId, value);
+    }
+    value.cost += p.debit - p.credit;
+    if (p.eventType === "purchase.paid" || p.eventType === "return.accepted") value.units += 1;
+    if (p.eventType === "order.placed" || p.eventType === "goods.scrapped") value.units -= 1;
+  }
+
+  const ids = new Set([...Object.keys(inventory), ...posted.keys(), ...stock.keys()]);
+  for (const goodsId of ids) {
+    const current = inventory[goodsId] ?? { units: 0, cost: 0 };
+    const journalLine = posted.get(goodsId) ?? { units: 0, cost: 0 };
+    if (current.units === 0 && current.cost !== 0)
+      reasons.push(`goods ${goodsId}: 期末库存数量为 0，但库存成本为 ${current.cost}，必须为 0`);
+    if (journalLine.units === 0 && journalLine.cost !== 0)
+      reasons.push(`goods ${goodsId}: 期末库存数量为 0，但库存流水成本为 ${journalLine.cost}，必须为 0`);
+    if (current.units !== journalLine.units || current.cost !== journalLine.cost)
+      reasons.push(
+        `goods ${goodsId}: 期末库存（数量 ${current.units}，成本 ${current.cost}）与库存流水（数量 ${journalLine.units}，成本 ${journalLine.cost}）不一致`,
+      );
+    const expected = stock.get(goodsId) ?? { units: 0, cost: 0 };
+    if (expected.units === 0 && expected.cost !== 0)
+      reasons.push(`goods ${goodsId}: 期末推算库存数量为 0，但成本为 ${expected.cost}`);
+  }
+  return reasons;
+}
+
+/** Check every payment and approved refund against the due times recorded in the events. */
+function auditDuePayments(
+  events: ShopEvent[],
+  time: number | null,
+  pendingReceivable: number,
+  refundPayable: number,
+  final: boolean,
+): { reasons: string[]; outstanding: OutstandingItem[] } {
+  const reasons: string[] = [];
+  const outstanding: OutstandingItem[] = [];
+  const valid = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  // At the end of a run, an item due exactly at that moment must already be processed.
+  // During a run, other events at the same instant may precede the settlement event.
+  const isDue = (dueAt: number): boolean =>
+    time !== null && (final ? time >= dueAt : time > dueAt);
+
+  const orders = new Map<string, ShopEvent>();
+  const payments = new Map<string, ShopEvent>();
+  for (const e of events) {
+    const d = e.data ?? {};
+    if (e.type === "order.placed" && !orders.has(d.orderId)) orders.set(d.orderId, e);
+    if (e.type === "payment.cleared" && !payments.has(d.orderId)) payments.set(d.orderId, e);
+  }
+
+  for (const [orderId, order] of orders) {
+    const recorded = order.data.paymentDueAt;
+    let dueAt: number | null = valid(recorded) ? recorded : null;
+    for (const e of events) {
+      if (e.type !== "payment.pending" || e.data.orderId !== orderId) continue;
+      if (!valid(e.data.dueAt)) {
+        reasons.push(`order ${orderId}: payment.pending（${e.id}）缺少有效的收款到期时间`);
+      } else if (dueAt === null) {
+        dueAt = e.data.dueAt;
+      } else if (e.data.dueAt !== dueAt) {
+        reasons.push(
+          `order ${orderId}: 收款到期时间不一致，order.placed 为 ${dueAt}，payment.pending 为 ${e.data.dueAt}`,
+        );
+      }
+    }
+    if (payments.has(orderId)) continue;
+    let status: OutstandingItem["status"] = "not_due";
+    if (dueAt === null) status = "unknown_due";
+    else if (isDue(dueAt)) {
+      status = "overdue";
+      reasons.push(
+        `order ${orderId}: 收款已到期（到期时间 ${dueAt}，当前时间 ${time}），但缺少 payment.cleared`,
+      );
+    }
+    outstanding.push({ kind: "receivable", orderId, amount: order.data.agreedPrice, dueAt, status });
+  }
+
+  const settled = new Map<string, number>();
+  for (const e of events) {
+    if (e.type !== "refund.settled") continue;
+    const key = JSON.stringify([e.data.orderId, e.data.refundId]);
+    settled.set(key, (settled.get(key) ?? 0) + e.data.amount);
+  }
+  const seenRefunds = new Set<string>();
+  for (const e of events) {
+    if (e.type !== "refund.pending") continue;
+    const d = e.data;
+    const key = JSON.stringify([d.orderId, d.refundId]);
+    if (seenRefunds.has(key)) continue;
+    seenRefunds.add(key);
+    const remaining = d.amount - (settled.get(key) ?? 0);
+    if (remaining <= 0) continue;
+
+    const dueAt = valid(d.dueAt) ? d.dueAt : null;
+    const payment = payments.get(d.orderId);
+    let status: OutstandingItem["status"] = "not_due";
+    if (dueAt === null) {
+      status = "unknown_due";
+    } else if (isDue(dueAt)) {
+      if (!payment) {
+        // The simulator defers refunds until the corresponding order has been paid.
+        // A missing overdue payment is reported above for that order.
+        status = "awaiting_payment";
+      } else {
+        const effectiveDue = Math.max(dueAt, payment.at);
+        if (isDue(effectiveDue)) {
+          status = "overdue";
+          reasons.push(
+            `order ${d.orderId}: 已批准退款 ${d.refundId} 已到期（到期时间 ${effectiveDue}，当前时间 ${time}），但缺少 refund.settled`,
+          );
+        } else {
+          status = "awaiting_payment";
+        }
+      }
+    }
+    outstanding.push({
+      kind: "refund",
+      orderId: d.orderId,
+      refundId: d.refundId,
+      amount: remaining,
+      dueAt,
+      status,
+    });
+  }
+
+  const sum = (kind: OutstandingItem["kind"]) =>
+    outstanding.filter((i) => i.kind === kind).reduce((n, i) => n + i.amount, 0);
+  if (sum("receivable") !== pendingReceivable)
+    reasons.push(
+      `ledger: 未结清应收明细合计 ${sum("receivable")} 与账本应收 ${pendingReceivable} 不一致`,
+    );
+  if (sum("refund") !== refundPayable)
+    reasons.push(
+      `ledger: 未结清应付退款明细合计 ${sum("refund")} 与账本应付退款 ${refundPayable} 不一致`,
+    );
+  return { reasons, outstanding };
 }

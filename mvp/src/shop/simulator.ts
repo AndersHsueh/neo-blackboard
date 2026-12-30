@@ -308,6 +308,12 @@ export class ShopSimulator {
       this.schedule({ kind: "followup", due: this.clock.now + plan.atMs, seq: this.queueSeq++, plan: clone(plan) });
   }
 
+  /** Record the final virtual time so an independent ledger can check overdue settlements. */
+  finish(): void {
+    if (this.events.some((e) => e.type === "simulation.ended")) return;
+    this.emit("simulation.ended", {}, []);
+  }
+
   catalog(): CatalogView[] {
     return [...this.goods.values()].map((g) => ({
       id: g.spec.id,

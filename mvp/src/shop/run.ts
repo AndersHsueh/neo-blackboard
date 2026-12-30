@@ -37,6 +37,7 @@ export function runShopSimulation(options: RunOptions = {}): ShopRunResult {
     agent.sync();
   }
   agent.runUntil(horizon);
+  world.finish();
   const events = world.eventsSince(0);
   return {
     events,
