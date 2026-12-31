@@ -5,12 +5,14 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
+import { CostLedger, costLedgerPath } from "../src/cost";
 import {
   NOTIFY_SCHEMA_VERSION,
   defaultTier,
   notifyStorePath,
   type NotifyPolicy,
 } from "../src/notify";
+import { normalizeModelPolicy } from "../src/policy";
 
 // Declared delivery bound for critical notifications (approvals and final acceptance).
 const LATENCY_BOUND_TICKS = 2;
@@ -925,6 +927,112 @@ test("a task delivered by a join job is not woken again after the notify sidecar
       } finally {
         db.close();
       }
+    } finally {
+      again.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a budget-paused ready job is not re-woken after the notify sidecar is deleted, and is not lost", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notify-budget-"));
+  const dbPath = join(dir, "budget.sqlite");
+  const project = "budget";
+  const notify = { memberQueue: 8, backoffMs: 1, maxBackoffMs: 1 };
+  try {
+    const board = new Board(dbPath, project, { notify, retryMs: 0, maxAttempts: 3 });
+    const ledger = CostLedger.create(costLedgerPath(dbPath), project);
+    let firstId = "";
+    let pausedId = "";
+    try {
+      ledger.configure(
+        normalizeModelPolicy({
+          provider: "minimax",
+          model: "DeepSeek-Flash",
+          reasoningEffort: "xhigh",
+          autoModel: false,
+          fallback: false,
+          advisor: "explicit",
+          advisorProvider: "minimax",
+          advisorModel: "MiniMax-M4",
+          advisorReasoningEffort: "max",
+          maxCalls: 1,
+          maxCallMicroUSD: 10_000,
+          feeLimitMicroUSD: 10_000,
+          principalCents: 1_000_000,
+          pricing: [
+            { provider: "minimax", model: "DeepSeek-Flash", input: 2, output: 8 },
+            { provider: "minimax", model: "MiniMax-M4", input: 10, output: 30 },
+          ],
+        }),
+      );
+      board.attachCost(ledger);
+      board.register({ agent: "operator", read: ["room"], publish: ["room"] });
+      board.register({ agent: "host", read: ["room"], publish: ["room"] });
+      board.register({ agent: "worker", read: ["room"], publish: [] });
+      board.subscribe({ agent: "worker", name: "tasks", all: [{ topic: "room", type: "task" }] });
+
+      firstId = board.publish("host", { topic: "room", type: "task", summary: "first" }, "t1").id;
+      pausedId = board.publish("host", { topic: "room", type: "task", summary: "paused" }, "t2").id;
+      board.dispatch(64);
+
+      const first = board.claim("worker");
+      expect(first).toBeTruthy();
+      expect(first!.inputs.map((f) => f.id)).toEqual([firstId]);
+      board.turn(first!).reportUsage?.({ promptTokens: 100, completionTokens: 100 });
+      board.complete(first!);
+
+      // Budget exhausted: claim returns null and leaves the second job ready (paused).
+      expect(board.claim("worker")).toBeNull();
+      expect(board.inferencePaused()).toBe(true);
+      const paused = board.status().jobs.find((j) => j.agent === "worker" && j.state === "ready");
+      expect(paused).toBeTruthy();
+    } finally {
+      board.close();
+      ledger.close();
+    }
+
+    removeSidecar(notifyStorePath(dbPath));
+    const again = new Board(dbPath, project, { notify, retryMs: 0, maxAttempts: 3 });
+    try {
+      // Cost sidecar is rediscovered; notify rebuild must see the ready job as delivered.
+      expect(again.inferencePaused()).toBe(true);
+      again.dispatch(64);
+      expect(again.claim("worker")).toBeNull();
+
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const containing = db
+          .query(
+            "SELECT j.dedup dedup, j.state state FROM jobs j, json_each(j.inputs) x " +
+              "WHERE j.project=? AND j.agent='worker' AND x.value=?",
+          )
+          .all(project, pausedId) as { dedup: string; state: string }[];
+        // Not lost, not duplicated: exactly one job still carries the paused event.
+        expect(containing).toHaveLength(1);
+        expect(containing[0].dedup).toBe("event:" + pausedId);
+        expect(containing[0].state).toBe("ready");
+
+        const rebuilds = db
+          .query(
+            "SELECT count(*) n FROM audit_log WHERE project=? AND action='notify_rebuild' AND ref=?",
+          )
+          .get(project, pausedId) as { n: number };
+        expect(rebuilds.n).toBe(0);
+      } finally {
+        db.close();
+      }
+
+      // After top-up the same ready job is claimable once — delivery was preserved, not re-created.
+      again.costDecision("operator", "topup", { addCalls: 1, addFeeMicroUSD: 10_000 });
+      expect(again.inferencePaused()).toBe(false);
+      const resumed = again.claim("worker");
+      expect(resumed).toBeTruthy();
+      expect(resumed!.inputs.map((f) => f.id)).toEqual([pausedId]);
+      again.turn(resumed!).reportUsage?.({ promptTokens: 100, completionTokens: 100 });
+      again.complete(resumed!);
+      expect(again.claim("worker")).toBeNull();
     } finally {
       again.close();
     }
