@@ -1,7 +1,7 @@
 import { name } from "../contracts";
 import { ContractError, type Appointment } from "../contracts-v2";
 import type { Board } from "../board";
-import { BOARD_MEMBERSHIP_SCHEMA_VERSION, migrationCommand, type Store } from "../storage";
+import { BOARD_MEMBERSHIP_SCHEMA_VERSION, BOARD_RECRUITMENT_SCHEMA_VERSION, migrationCommand, type Store } from "../storage";
 
 export interface MemberScope {
   read: string[];
@@ -263,6 +263,44 @@ export class Membership {
       .filter((a) => a.agent === employee && a.revokedAt === null);
   }
 
+  private hasRoleStates(): boolean {
+    return this.store.schemaVersion >= BOARD_RECRUITMENT_SCHEMA_VERSION;
+  }
+
+  private activeRoleUnionScope(
+    employee: string,
+    live: Appointment[],
+  ): { scope: MemberScope; activeRoles: Appointment[] } {
+    const rows = this.store.all<{
+      role: string;
+      read_topics: string;
+      publish_topics: string;
+      paused_at: number | null;
+    }>(
+      "SELECT role,read_topics,publish_topics,paused_at FROM recruitment_role_states WHERE project=? AND org=? AND agent=?",
+      this.project,
+      this.org,
+      employee,
+    );
+    const byRole = new Map(rows.map((r) => [r.role, r]));
+    const activeRoles: Appointment[] = [];
+    const readSet = new Set<string>();
+    const pubSet = new Set<string>();
+    for (const appt of live) {
+      const st = byRole.get(appt.role);
+      if (st && st.paused_at !== null) continue;
+      activeRoles.push(appt);
+      if (st) {
+        for (const t of JSON.parse(st.read_topics) as string[]) readSet.add(t);
+        for (const t of JSON.parse(st.publish_topics) as string[]) pubSet.add(t);
+      }
+    }
+    return {
+      activeRoles,
+      scope: { read: [...readSet].sort(), publish: [...pubSet].sort() },
+    };
+  }
+
   /** Atomically appoint an employee to a role and bind an optional live session. */
   join(host: string, input: JoinInput): MemberRecord {
     this.requireHost(host);
@@ -277,7 +315,7 @@ export class Membership {
       publish: normalizeTopics(input.publish, ["room"]),
     };
 
-    const appt = this.store.write(() => {
+    const { appt, effectiveScope } = this.store.write(() => {
       if (session !== null) this.assertSessionAvailable(session, employee);
       const appointed = this.board.contracts.appoint({
         v: 2,
@@ -287,12 +325,27 @@ export class Membership {
         role,
         agent: employee,
       });
-      this.upsertBinding(employee, session, displayName, scope);
+      let nextScope = scope;
+      if (this.hasRoleStates()) {
+        const now = this.clock();
+        this.store.run(
+          "INSERT INTO recruitment_role_states(project,org,agent,role,read_topics,publish_topics,paused_at,updated_at) VALUES (?,?,?,?,?,?,NULL,?) ON CONFLICT(project,org,agent,role) DO UPDATE SET read_topics=excluded.read_topics,publish_topics=excluded.publish_topics,paused_at=NULL,updated_at=excluded.updated_at",
+          this.project,
+          this.org,
+          employee,
+          role,
+          JSON.stringify(scope.read),
+          JSON.stringify(scope.publish),
+          now,
+        );
+        nextScope = this.activeRoleUnionScope(employee, this.liveAppointmentsFor(employee)).scope;
+      }
+      this.upsertBinding(employee, session, displayName, nextScope);
       this.store.record("member.join", employee, role, "gen=" + appointed.generation);
-      return appointed;
+      return { appt: appointed, effectiveScope: nextScope };
     });
 
-    this.board.setGrant({ agent: employee, read: scope.read, publish: scope.publish });
+    this.board.setGrant({ agent: employee, read: effectiveScope.read, publish: effectiveScope.publish });
     this.board.control(employee, "active");
 
     return {
@@ -303,8 +356,8 @@ export class Membership {
       generation: appt.generation,
       session,
       name: displayName,
-      read: scope.read,
-      publish: scope.publish,
+      read: effectiveScope.read,
+      publish: effectiveScope.publish,
       status: "active",
     };
   }
@@ -484,7 +537,7 @@ export class Membership {
     const roleFilter = input.role !== undefined ? name(input.role) : undefined;
     const reason = input.reason ? normalizeText(input.reason, 200, "reason") : "deactivated";
 
-    const { revoked, stillActive } = this.store.write(() => {
+    const { revoked, stillActive, nextScope, hasUnpaused } = this.store.write(() => {
       const targets = this.liveAppointmentsFor(employee).filter(
         (a) => roleFilter === undefined || a.role === roleFilter,
       );
@@ -506,7 +559,20 @@ export class Membership {
           }),
         );
       }
+      if (this.hasRoleStates()) {
+        for (const appt of list) {
+          this.store.run(
+            "DELETE FROM recruitment_role_states WHERE project=? AND org=? AND agent=? AND role=?",
+            this.project,
+            this.org,
+            employee,
+            appt.role,
+          );
+        }
+      }
       const remaining = this.liveAppointmentsFor(employee);
+      let nextScope: MemberScope | null = null;
+      let hasUnpaused = remaining.length > 0;
       if (!remaining.length) {
         this.store.run(
           "UPDATE member_bindings SET session=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
@@ -515,14 +581,33 @@ export class Membership {
           this.org,
           employee,
         );
+      } else if (this.hasRoleStates()) {
+        const union = this.activeRoleUnionScope(employee, remaining);
+        nextScope = union.scope;
+        hasUnpaused = union.activeRoles.length > 0;
+        this.store.run(
+          hasUnpaused
+            ? "UPDATE member_bindings SET scope=?,updated_at=? WHERE project=? AND org=? AND agent=?"
+            : "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+          JSON.stringify(nextScope),
+          this.clock(),
+          this.project,
+          this.org,
+          employee,
+        );
       }
       this.store.record("member.deactivate", employee, roleFilter ?? "*", reason);
-      return { revoked: list, stillActive: remaining.length > 0 };
+      return { revoked: list, stillActive: remaining.length > 0, nextScope, hasUnpaused };
     });
 
+    if (nextScope !== null) {
+      this.board.setGrant({ agent: employee, read: nextScope.read, publish: nextScope.publish });
+    }
     this.board.releaseJobs(employee, reason);
     if (!stillActive) {
       this.board.control(employee, "offline");
+    } else if (!hasUnpaused) {
+      this.board.control(employee, "paused");
     }
     return revoked;
   }
@@ -542,13 +627,21 @@ export class Membership {
     );
     if (!binding)
       throw new ContractError("FORBIDDEN", "session " + s + " is not bound in project " + this.project);
-    const live = this.board.contracts.activeAppointmentForAgent(this.project, this.org, binding.agent);
-    if (!live)
+    const liveList = this.liveAppointmentsFor(binding.agent);
+    if (!liveList.length)
       throw new ContractError(
         "STALE_GENERATION",
         "employee " + binding.agent + " appointment has been revoked",
       );
-    const scope = parseScope(binding.scope);
+    let live = liveList[0]!;
+    let scope = parseScope(binding.scope);
+    if (this.hasRoleStates()) {
+      const union = this.activeRoleUnionScope(binding.agent, liveList);
+      if (!union.activeRoles.length)
+        throw new ContractError("FORBIDDEN", "employee " + binding.agent + " is paused");
+      live = union.activeRoles[0]!;
+      scope = union.scope;
+    }
     return {
       employee: binding.agent,
       role: live.role,

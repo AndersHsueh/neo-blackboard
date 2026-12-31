@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,7 +26,7 @@ function cli(...args: string[]) {
 }
 
 function version(path: string) {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     return (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
   } finally {
@@ -35,7 +35,7 @@ function version(path: string) {
 }
 
 function tables(path: string) {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     return (
       db.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as {
@@ -851,6 +851,490 @@ test("newly spawned employee completes first independent delivery, then downsizi
     ).toThrow("STALE_GENERATION");
 
     ledger.close();
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("deterministic concurrency during spawning blocks matchAndOffer/over-headcount, enforces idempotency vs conflict, and guards completion with conditional update", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-det-race-"));
+  const { board } = makeBoard(dir);
+  try {
+    board.contracts.createOrganization({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      by: "bridge",
+      roles: {
+        lead: ["dispatch", "accept"],
+        dev1: ["submit"],
+        dev2: ["submit"],
+        dev3: ["submit"],
+      },
+    });
+    const ms = new Membership(board, "studio", "bridge");
+    ms.join("bridge", { employee: "lead1", role: "lead", session: "s-lead", read: ["room"], publish: ["room"] });
+    ms.join("bridge", { employee: "idle1", role: "dev2", session: "s-idle1", read: ["room"], publish: ["room"] });
+
+    let releaseSpawn!: () => void;
+    let spawnStarted!: () => void;
+    const spawnStartedP = new Promise<void>((r) => {
+      spawnStarted = r;
+    });
+    const spawnGateP = new Promise<void>((r) => {
+      releaseSpawn = r;
+    });
+    let spawnCount = 0;
+
+    const rec = new Recruitment(board, ms, {
+      spawner: async (req) => {
+        spawnCount++;
+        if (req.employee === "new1") {
+          spawnStarted();
+          await spawnGateP;
+        }
+        return {
+          employee: req.employee,
+          session: "sess-" + req.employee,
+          read: req.read,
+          publish: req.publish,
+        };
+      },
+    });
+    // maxHeadcount = 3 (lead1 + idle1 = 2 -> only 1 expansion allowed).
+    rec.configurePolicy("bridge", { maxHeadcount: 3, autoApproveBudgetMicroUSD: 1000 });
+
+    const dRace = {
+      demandKey: "k-race",
+      role: "dev1",
+      responsibilities: "GPU kernel",
+      capabilities: ["cuda"],
+      workload: 1,
+      budgetMicroUSD: 200,
+      estimatedCalls: 1,
+      acceptanceCriteria: "Passes bench",
+    };
+
+    // A starts spawning new1 and blocks inside spawner.
+    const racerAP = rec.staffDemand("lead1", dRace, { employee: "new1" });
+    await spawnStartedP;
+    const during = rec.listPostings()[0]!;
+    expect(during.status).toBe("spawning");
+    expect(during.spawnEmployee).toBe("new1");
+
+    // Same-params call during spawning is idempotent; different-params call throws STATE_CONFLICT.
+    const idemDuring = await rec.staffDemand("lead1", dRace, { employee: "new1" });
+    expect(idemDuring.outcome).toBe("spawning");
+    expect(idemDuring.spawned).toBe(false);
+    expect(idemDuring.created).toBe(false);
+    await expect(
+      rec.staffDemand("lead1", { ...dRace, budgetMicroUSD: 999 }, { employee: "new2" }),
+    ).rejects.toThrow("STATE_CONFLICT");
+
+    // idle1 gains cuda capability while A is still spawning.
+    rec.setProfile("bridge", { employee: "idle1", capabilities: ["cuda"] });
+
+    // B calls matchAndOffer during spawning -> must NOT match, issue offer, or clobber status.
+    const racerB = rec.matchAndOffer("lead1", during.id);
+    expect(racerB.matched).toBe(false);
+    expect(racerB.offer).toBeNull();
+    expect(racerB.posting.status).toBe("spawning");
+
+    // C posts a DIFFERENT demand for dev3 while A is still spawning -> blocked by headcount_limit.
+    const racerC = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "k-extra",
+        role: "dev3",
+        responsibilities: "Extra work",
+        capabilities: ["zig"],
+        workload: 1,
+        budgetMicroUSD: 200,
+        estimatedCalls: 1,
+        acceptanceCriteria: "ok",
+      },
+      { employee: "extra1" },
+    );
+    expect(racerC.outcome).toBe("pending_approval");
+    expect(racerC.reason).toBe("headcount_limit");
+    expect(racerC.spawned).toBe(false);
+
+    // matchAndOffer on pending_approval posting also does not match or change status.
+    rec.setProfile("bridge", { employee: "idle1", capabilities: ["cuda", "zig"] });
+    const matchPending = rec.matchAndOffer("lead1", racerC.posting.id);
+    expect(matchPending.matched).toBe(false);
+    expect(matchPending.offer).toBeNull();
+    expect(matchPending.posting.status).toBe("pending_approval");
+
+    // Release A -> completes cleanly: total headcount <= 3, spawnCount === 1, only new1 on dev1.
+    releaseSpawn();
+    const racerA = await racerAP;
+    expect(racerA.outcome).toBe("filled");
+    expect(racerA.spawned).toBe(true);
+    expect(racerA.posting.assignedAgent).toBe("new1");
+    expect(spawnCount).toBe(1);
+
+    const liveAgents = new Set(
+      board.contracts
+        .listAppointments("alpha", "studio")
+        .filter((a) => a.revokedAt === null)
+        .map((a) => a.agent),
+    );
+    expect(liveAgents.size).toBe(3);
+    expect(board.contracts.activeAppointment("alpha", "studio", "dev1")?.agent).toBe("new1");
+
+    // Same-params call after filled is idempotent; different-params throws STATE_CONFLICT.
+    const idemAfter = await rec.staffDemand("lead1", dRace, { employee: "new9" });
+    expect(idemAfter.outcome).toBe("filled");
+    expect(idemAfter.spawned).toBe(false);
+    expect(idemAfter.posting.assignedAgent).toBe("new1");
+    await expect(
+      rec.staffDemand("lead1", { ...dRace, budgetMicroUSD: 888 }, { employee: "new9" }),
+    ).rejects.toThrow("STATE_CONFLICT");
+
+    // Conditional completion guard: if posting is no longer 'spawning' when spawner resolves,
+    // new employee is NOT admitted and audit 'recruitment.spawn_superseded' is recorded.
+    let releaseSup!: () => void;
+    let supStarted!: () => void;
+    const supStartedP = new Promise<void>((r) => {
+      supStarted = r;
+    });
+    const supGateP = new Promise<void>((r) => {
+      releaseSup = r;
+    });
+    const recSup = new Recruitment(board, ms, {
+      spawner: async (req) => {
+        supStarted();
+        await supGateP;
+        return { employee: req.employee, session: "sess-" + req.employee, read: req.read, publish: req.publish };
+      },
+    });
+    recSup.configurePolicy("bridge", { maxHeadcount: 5, autoApproveBudgetMicroUSD: 1000 });
+    const supP = recSup.staffDemand(
+      "lead1",
+      {
+        demandKey: "k-superseded",
+        role: "dev3",
+        responsibilities: "Superseded test",
+        capabilities: ["go"],
+        workload: 1,
+        budgetMicroUSD: 100,
+        estimatedCalls: 1,
+        acceptanceCriteria: "ok",
+      },
+      { employee: "ghost1" },
+    );
+    await supStartedP;
+    const supPosting = recSup.listPostings("spawning").find((p) => p.demandKey === "k-superseded")!;
+    // Simulate external state transition away from 'spawning' while spawner is in flight.
+    board.storeHandle().run("UPDATE recruitment_postings SET status='cancelled' WHERE id=?", supPosting.id);
+    releaseSup();
+    const supRes = await supP;
+    expect(supRes.spawned).toBe(false);
+    expect(board.contracts.activeAppointment("alpha", "studio", "dev3")).toBeNull();
+    const audit = board
+      .storeHandle()
+      .all<{ action: string; agent: string }>(
+        "SELECT action,agent FROM audit_log WHERE project='alpha' AND action='recruitment.spawn_superseded'",
+      );
+    expect(audit.some((a) => a.agent === "ghost1")).toBe(true);
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("per-role pause/revoke enforces ContractsV2 FORBIDDEN, preserves other roles' union scope, rejects ambiguous jobs, and transfers leased attempts atomically", () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-per-role-"));
+  const { board } = makeBoard(dir);
+  try {
+    board.contracts.createOrganization({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      by: "bridge",
+      roles: {
+        lead: ["dispatch", "accept"],
+        dev1: ["submit"],
+        auditor: ["submit"],
+        backup: ["submit"],
+      },
+    });
+    const ms = new Membership(board, "studio", "bridge");
+    const rec = new Recruitment(board, ms);
+    const lead = ms.join("bridge", {
+      employee: "lead1",
+      role: "lead",
+      session: "s-lead",
+      read: ["room", "work", "audit"],
+      publish: ["room", "work", "audit"],
+    });
+    ms.join("bridge", {
+      employee: "bak1",
+      role: "backup",
+      session: "s-bak",
+      read: ["room", "work", "audit"],
+      publish: ["room", "work", "audit"],
+    });
+
+    // 1. P4.afterPause: pause blocks Membership, Board, AND ContractsV2 (FORBIDDEN); resume restores ContractsV2.
+    ms.join("bridge", {
+      employee: "emp1",
+      role: "auditor",
+      session: "s-emp1",
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+    const d1 = board.contracts.dispatch({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-pause-1",
+      task: "t-pause-1",
+      title: "audit pause test",
+      role: "auditor",
+    });
+    const ev1 = board.publish("lead1", { topic: "audit", type: "task", summary: "ev-pause" }, "ev-pause");
+    // Acknowledge first so attempt state is 'acked' (not 'leased', stays with emp1 when paused).
+    board.contracts.acknowledge({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-pause-1",
+      attemptId: d1.attemptId,
+      token: d1.token,
+      eventId: ev1.id,
+    });
+
+    rec.downsize("bridge", { employee: "emp1", role: "auditor", action: "pause", reason: "paused" });
+    expect(() => ms.authenticate("s-emp1")).toThrow("FORBIDDEN");
+    expect(() =>
+      board.publish("emp1", { topic: "audit", type: "report", summary: "nope" }, "pub-paused"),
+    ).toThrow("publish denied");
+    expect(() =>
+      board.contracts.submit({
+        v: 2,
+        project: "alpha",
+        org: "studio",
+        action: "act-pause-1",
+        attemptId: d1.attemptId,
+        token: d1.token,
+        artifact: "file:///a",
+        summary: "while paused",
+      }),
+    ).toThrow("FORBIDDEN");
+
+    // Resume restores ContractsV2 submit.
+    rec.resume("bridge", {
+      employee: "emp1",
+      role: "auditor",
+      session: "s-emp1-resumed",
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+    const subAfterResume = board.contracts.submit({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-pause-1",
+      attemptId: d1.attemptId,
+      token: d1.token,
+      artifact: "file:///a",
+      summary: "after resume",
+    });
+    expect(subAfterResume.version).toBe(1);
+    rec.downsize("bridge", { employee: "emp1", action: "revoke", handoverTo: "bak1" });
+
+    // 2. P4.multiRolePauseOne: multi1 holds dev1 (room,work) and auditor (room,audit); pause ONLY auditor.
+    ms.join("bridge", {
+      employee: "multi1",
+      role: "dev1",
+      session: "s-multi",
+      read: ["room", "work"],
+      publish: ["room", "work"],
+    });
+    ms.join("bridge", {
+      employee: "multi1",
+      role: "auditor",
+      session: "s-multi",
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+    const dDev = board.contracts.dispatch({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-dev-1",
+      task: "t-dev-1",
+      title: "dev task",
+      role: "dev1",
+    });
+    const dAud = board.contracts.dispatch({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-aud-1",
+      task: "t-aud-1",
+      title: "aud task",
+      role: "auditor",
+    });
+    const evAud = board.publish("lead1", { topic: "audit", type: "task", summary: "ev-aud" }, "ev-aud");
+    board.contracts.acknowledge({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-aud-1",
+      attemptId: dAud.attemptId,
+      token: dAud.token,
+      eventId: evAud.id,
+    });
+
+    rec.downsize("bridge", { employee: "multi1", role: "auditor", action: "pause", reason: "pause auditor only" });
+    // dev1 remains completely unaffected across Membership, Board, and ContractsV2!
+    const authMulti = ms.authenticate("s-multi");
+    expect(authMulti.employee).toBe("multi1");
+    expect(authMulti.publish).toEqual(["room", "work"]);
+    expect(() =>
+      board.publish("multi1", { topic: "audit", type: "report", summary: "blocked" }, "pub-aud-paused"),
+    ).toThrow("publish denied");
+    board.publish("multi1", { topic: "work", type: "report", summary: "work ok" }, "pub-work-paused");
+    expect(
+      board.contracts.submit({
+        v: 2,
+        project: "alpha",
+        org: "studio",
+        action: "act-dev-1",
+        attemptId: dDev.attemptId,
+        token: dDev.token,
+        artifact: "file:///dev",
+        summary: "dev ok",
+      }).version,
+    ).toBe(1);
+    expect(() =>
+      board.contracts.submit({
+        v: 2,
+        project: "alpha",
+        org: "studio",
+        action: "act-aud-1",
+        attemptId: dAud.attemptId,
+        token: dAud.token,
+        artifact: "file:///aud",
+        summary: "aud paused",
+      }),
+    ).toThrow("FORBIDDEN");
+
+    // Resume auditor before testing multi-role revoke + ambiguous jobs.
+    rec.resume("bridge", { employee: "multi1", role: "auditor" });
+
+    // 3. P4.multiRoleRevokeOne + ambiguous job rejection & explicit jobDisposition.
+    board.subscribe({ agent: "multi1", name: "work-sub", all: [{ topic: "work", type: "task" }] });
+    board.subscribe({ agent: "multi1", name: "audit-sub", all: [{ topic: "audit", type: "task" }] });
+    board.subscribe({ agent: "multi1", name: "room-sub", all: [{ topic: "room", type: "task" }] });
+    board.publish("lead1", { topic: "work", type: "task", summary: "dev1-work-item" }, "mr-w1");
+    board.publish("lead1", { topic: "audit", type: "task", summary: "auditor-audit-item" }, "mr-a1");
+    board.publish("lead1", { topic: "room", type: "task", summary: "shared-room-item" }, "mr-r1");
+    board.dispatch();
+
+    // Shared topic 'room' job is ambiguous between dev1 and auditor -> downsize rejects listing job id.
+    let ambErr = "";
+    try {
+      rec.downsize("bridge", { employee: "multi1", role: "auditor", action: "revoke", handoverTo: "bak1" });
+    } catch (e: any) {
+      ambErr = String(e.message);
+    }
+    expect(ambErr).toContain("ambiguous unfinished jobs");
+    expect(ambErr).toContain("(room)");
+
+    const roomJob = board
+      .storeHandle()
+      .all<{ id: string; inputs: string }>("SELECT id,inputs FROM jobs WHERE project='alpha' AND agent='multi1'")
+      .find((j) => {
+        const ids = JSON.parse(j.inputs) as string[];
+        const ev = board.storeHandle().one<{ fact: string }>("SELECT fact FROM events WHERE id=?", ids[0]!);
+        return ev && JSON.parse(ev.fact).topic === "room";
+      })!;
+
+    const revAud = rec.downsize("bridge", {
+      employee: "multi1",
+      role: "auditor",
+      action: "revoke",
+      handoverTo: "bak1",
+      jobDisposition: { [roomJob.id]: "keep" },
+      reason: "drop auditor",
+    });
+    expect(revAud.revoked.map((r) => r.role)).toEqual(["auditor"]);
+    expect(revAud.movedJobs).toBe(1); // ONLY the auditor-audit-item moved!
+    const bakJob = board.claim("bak1");
+    expect(bakJob?.inputs[0]?.summary).toBe("auditor-audit-item");
+    board.complete(bakJob!, { topic: "audit", type: "report", summary: "bak finished audit" });
+
+    // multi1 still holds dev1 with union scope ['room','work'], audit revoked on Membership & Board.
+    expect(board.contracts.activeAppointment("alpha", "studio", "dev1")?.agent).toBe("multi1");
+    expect(board.contracts.activeAppointment("alpha", "studio", "auditor")).toBeNull();
+    expect(ms.authenticate("s-multi").publish).toEqual(["room", "work"]);
+    expect(() =>
+      board.publish("multi1", { topic: "audit", type: "report", summary: "revoked" }, "mr-aud-denied"),
+    ).toThrow("publish denied");
+    board.publish("multi1", { topic: "work", type: "report", summary: "still ok" }, "mr-work-ok");
+
+    // 4. P4.leasedAttemptAfterRevoke: leased attempt requires handoverTo, transfers atomically with gen+1, old holder gets STALE_GENERATION.
+    ms.join("bridge", {
+      employee: "aud2",
+      role: "auditor",
+      session: "s-aud2",
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+    const dispLeased = board.contracts.dispatch({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-leased-1",
+      task: "t-leased-1",
+      title: "leased transfer test",
+      role: "auditor",
+    });
+    // Without handoverTo -> rejected!
+    expect(() =>
+      rec.downsize("bridge", { employee: "aud2", role: "auditor", action: "revoke" }),
+    ).toThrow("STATE_CONFLICT");
+
+    const revLeased = rec.downsize("bridge", {
+      employee: "aud2",
+      role: "auditor",
+      action: "revoke",
+      handoverTo: "bak1",
+    });
+    expect(revLeased.movedAttempts).toBe(1);
+    const transferred = board
+      .storeHandle()
+      .one<{ agent: string; generation: number; token: string; state: string }>(
+        "SELECT agent,generation,token,state FROM contract_attempts WHERE attempt_id=?",
+        dispLeased.attemptId,
+      )!;
+    expect(transferred.agent).toBe("bak1");
+    expect(transferred.generation).toBe(dispLeased.generation + 1);
+    expect(transferred.token).not.toBe(dispLeased.token);
+    expect(transferred.state).toBe("leased");
+
+    // Old holder attempting to submit with old token receives STALE_GENERATION.
+    expect(() =>
+      board.contracts.submit({
+        v: 2,
+        project: "alpha",
+        org: "studio",
+        action: "act-leased-1",
+        attemptId: dispLeased.attemptId,
+        token: dispLeased.token,
+        artifact: "file:///stale",
+        summary: "stale submit",
+      }),
+    ).toThrow("STALE_GENERATION");
   } finally {
     board.close();
     rmSync(dir, { recursive: true, force: true });

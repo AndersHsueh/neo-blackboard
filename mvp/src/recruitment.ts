@@ -163,6 +163,8 @@ export interface DownsizeInput {
   action: "pause" | "revoke";
   handoverTo?: string;
   handover?: HandoverItemInput[];
+  /** Explicit per-job disposition when downsizing one role of a multi-role employee with ambiguous jobs. */
+  jobDisposition?: Record<string, "handover" | "keep">;
   reason?: string;
 }
 
@@ -171,6 +173,7 @@ export interface DownsizeResult {
   action: "pause" | "revoke";
   handoverTo: string | null;
   movedJobs: number;
+  movedAttempts: number;
   handover: HandoverEntry[];
   revoked: Appointment[];
   pausedAt: number | null;
@@ -178,6 +181,7 @@ export interface DownsizeResult {
 
 export interface ResumeInput {
   employee: string;
+  role?: string;
   session?: string;
   name?: string;
   read?: string[];
@@ -742,9 +746,9 @@ export class Recruitment {
         postingId,
       );
       if (!row) throw new ContractError("UNKNOWN_TASK", "posting " + postingId + " not found");
-      // Concurrent staffDemand callers may observe filled after postDemand returned open.
-      // Treat filled as a terminal no-op so races resolve idempotently instead of throwing.
-      if (row.status === "filled")
+      // Concurrent callers may observe filled/spawning/pending_approval after postDemand.
+      // Never match, issue offers, or overwrite status while spawning or awaiting approval.
+      if (row.status === "filled" || row.status === "spawning" || row.status === "pending_approval")
         return { matched: false, offer: null, posting: toPosting(row) };
       if (row.status === "rejected" || row.status === "cancelled")
         throw new ContractError("STATE_CONFLICT", "posting " + postingId + " is " + row.status);
@@ -1222,6 +1226,36 @@ export class Recruitment {
             publish: publishTopics,
           };
 
+      // Fast-path check before admitting the newly spawned employee.
+      const preSuperseded = this.store.write(() => {
+        const cur = this.store.one<PostingRow>(
+          "SELECT * FROM recruitment_postings WHERE id=?",
+          gate.posting.id,
+        );
+        if (!cur || cur.status !== "spawning") {
+          this.store.record(
+            "recruitment.spawn_superseded",
+            spawned.employee,
+            gate.posting.id,
+            "status=" + (cur?.status ?? "missing"),
+          );
+          return cur ? toPosting(cur) : null;
+        }
+        return null;
+      });
+      if (preSuperseded) {
+        const status =
+          preSuperseded.status === "pending_approval" || preSuperseded.status === "spawning"
+            ? preSuperseded.status
+            : "filled";
+        return {
+          status,
+          spawned: false,
+          reason: preSuperseded.approvalReason ?? undefined,
+          posting: preSuperseded,
+        };
+      }
+
       const member = this.membership.join(this.host, {
         employee: spawned.employee,
         role: gate.posting.role,
@@ -1238,21 +1272,58 @@ export class Recruitment {
       });
 
       const now = this.clock();
-      const finalPosting = this.store.write(() => {
-        this.store.run(
-          "UPDATE recruitment_postings SET status='filled',assigned_agent=?,spawn_employee=?,updated_at=? WHERE id=?",
+      const committed = this.store.write(() => {
+        const changed = this.store.run(
+          "UPDATE recruitment_postings SET status='filled',assigned_agent=?,spawn_employee=?,updated_at=? WHERE id=? AND status='spawning'",
           member.employee,
           member.employee,
           now,
           gate.posting.id,
         );
+        const cur = this.store.one<PostingRow>(
+          "SELECT * FROM recruitment_postings WHERE id=?",
+          gate.posting.id,
+        )!;
+        if (changed === 0) {
+          this.store.record(
+            "recruitment.spawn_superseded",
+            member.employee,
+            gate.posting.id,
+            "status=" + cur.status,
+          );
+          return { ok: false as const, posting: toPosting(cur) };
+        }
         this.store.record("recruitment.hired", member.employee, gate.posting.id, gate.posting.role);
-        return toPosting(
-          this.store.one<PostingRow>("SELECT * FROM recruitment_postings WHERE id=?", gate.posting.id)!,
-        );
+        return { ok: true as const, posting: toPosting(cur) };
       });
 
-      return { status: "filled", spawned: true, member, posting: finalPosting };
+      if (!committed.ok) {
+        try {
+          this.membership.deactivate(this.host, {
+            employee: member.employee,
+            role: gate.posting.role,
+            reason: "spawn superseded",
+          });
+        } catch {
+          // Best-effort cleanup if already revoked.
+        }
+        if (!this.liveAppointments().some((a) => a.agent === member.employee)) {
+          this.board.setGrant({ agent: member.employee, read: [], publish: [] });
+          this.board.control(member.employee, "offline");
+        }
+        const status =
+          committed.posting.status === "pending_approval" || committed.posting.status === "spawning"
+            ? committed.posting.status
+            : "filled";
+        return {
+          status,
+          spawned: false,
+          reason: committed.posting.approvalReason ?? undefined,
+          posting: committed.posting,
+        };
+      }
+
+      return { status: "filled", spawned: true, member, posting: committed.posting };
     } catch (error) {
       // Roll back spawning slot on failure so the posting does not get stuck.
       this.store.write(() => {
@@ -1418,12 +1489,47 @@ export class Recruitment {
    * Downsize an employee by pausing or revoking their appointment after handing over
    * all unfinished work to an active successor and invalidating the original permissions.
    */
+  private roleStatesFor(employee: string) {
+    return this.store.all<{
+      role: string;
+      read_topics: string;
+      publish_topics: string;
+      paused_at: number | null;
+    }>(
+      "SELECT role,read_topics,publish_topics,paused_at FROM recruitment_role_states WHERE project=? AND org=? AND agent=?",
+      this.project,
+      this.org,
+      employee,
+    );
+  }
+
+  private unionScopeForRoles(
+    employee: string,
+    live: Appointment[],
+  ): { activeRoles: Appointment[]; read: string[]; publish: string[] } {
+    const byRole = new Map(this.roleStatesFor(employee).map((r) => [r.role, r]));
+    const activeRoles: Appointment[] = [];
+    const readSet = new Set<string>();
+    const pubSet = new Set<string>();
+    for (const appt of live) {
+      const st = byRole.get(appt.role);
+      if (st && st.paused_at !== null) continue;
+      activeRoles.push(appt);
+      if (st) {
+        for (const t of JSON.parse(st.read_topics) as string[]) readSet.add(t);
+        for (const t of JSON.parse(st.publish_topics) as string[]) pubSet.add(t);
+      }
+    }
+    return { activeRoles, read: [...readSet].sort(), publish: [...pubSet].sort() };
+  }
+
   downsize(host: string, input: DownsizeInput): DownsizeResult {
     this.requireHost(host);
     const employee = name(input.employee);
     const roleFilter = input.role !== undefined ? name(input.role) : undefined;
     const handoverTo = input.handoverTo !== undefined ? name(input.handoverTo) : null;
     const reason = input.reason ? normalizeText(input.reason, 200, "reason") : "downsized";
+    const disposition = input.jobDisposition ?? {};
     const handoverItems = (input.handover ?? []).map((item) => ({
       title: normalizeText(item.title, 200, "handover title"),
       summary: normalizeText(item.summary, 4096, "handover summary"),
@@ -1433,10 +1539,11 @@ export class Recruitment {
           : null,
     }));
 
-    // Validate live appointment, unfinished work, and successor readiness before mutating.
-    const check = this.store.write(() => {
-      const liveTargets = this.liveAppointments().filter(
-        (a) => a.agent === employee && (roleFilter === undefined || a.role === roleFilter),
+    const now = this.clock();
+    const txResult = this.store.write(() => {
+      const allLive = this.liveAppointments().filter((a) => a.agent === employee);
+      const liveTargets = allLive.filter(
+        (a) => roleFilter === undefined || a.role === roleFilter,
       );
       if (!liveTargets.length) {
         if (this.board.contracts.hasRevokedOnly(this.project, this.org, employee))
@@ -1450,19 +1557,136 @@ export class Recruitment {
         );
       }
 
-      const unfinishedJobs = this.store.all<{ id: string; inputs: string }>(
-        "SELECT id,inputs FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running')",
+      const targetRoleSet = new Set(liveTargets.map((a) => a.role));
+      const remainingLive = allLive.filter((a) => !targetRoleSet.has(a.role));
+      const remainingRoleSet = new Set(remainingLive.map((a) => a.role));
+
+      const roleStateRows = this.roleStatesFor(employee);
+      const stateByRole = new Map(roleStateRows.map((r) => [r.role, r]));
+      const targetRead = new Set<string>();
+      const remainingRead = new Set<string>();
+      for (const a of liveTargets) {
+        const st = stateByRole.get(a.role);
+        if (st) for (const t of JSON.parse(st.read_topics) as string[]) targetRead.add(t);
+      }
+      for (const a of remainingLive) {
+        const st = stateByRole.get(a.role);
+        if (st) for (const t of JSON.parse(st.read_topics) as string[]) remainingRead.add(t);
+      }
+
+      const unfinishedJobs = this.store.all<{
+        id: string;
+        workflow: string;
+        dedup: string;
+        inputs: string;
+      }>(
+        "SELECT id,workflow,dedup,inputs FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running') ORDER BY rowid",
         this.project,
         employee,
       );
-      const leasedAttempts = this.store.all<{ attempt_id: string }>(
-        "SELECT attempt_id FROM contract_attempts WHERE project=? AND org=? AND agent=? AND state='leased'",
-        this.project,
-        this.org,
-        employee,
-      );
+
+      const jobsToMove: { id: string; dedup: string; topics: string[] }[] = [];
+      const ambiguousJobs: { id: string; topics: string[] }[] = [];
+
+      for (const job of unfinishedJobs) {
+        const eventIds = JSON.parse(job.inputs) as string[];
+        const topics: string[] = [];
+        for (const id of eventIds) {
+          const ev = this.store.one<{ fact: string }>(
+            "SELECT fact FROM events WHERE project=? AND id=?",
+            this.project,
+            id,
+          );
+          if (!ev) continue;
+          const fact = JSON.parse(ev.fact) as Fact;
+          if (!topics.includes(fact.topic)) topics.push(fact.topic);
+        }
+
+        if (remainingLive.length === 0) {
+          jobsToMove.push({ id: job.id, dedup: job.dedup, topics });
+          continue;
+        }
+
+        // Determine role ownership for multi-role partial downsize:
+        // 1. Check contract_tasks linked to event or workflow.
+        const matchedRoles = new Set<string>();
+        for (const eid of eventIds) {
+          for (const t of this.store.all<{ role: string }>(
+            "SELECT role FROM contract_tasks WHERE project=? AND org=? AND event=?",
+            this.project,
+            this.org,
+            eid,
+          )) {
+            matchedRoles.add(t.role);
+          }
+        }
+        if (matchedRoles.size === 0 && job.workflow) {
+          for (const t of this.store.all<{ role: string }>(
+            "SELECT role FROM contract_tasks WHERE project=? AND org=? AND workflow=?",
+            this.project,
+            this.org,
+            job.workflow,
+          )) {
+            matchedRoles.add(t.role);
+          }
+        }
+
+        const inTargetContract = [...matchedRoles].some((r) => targetRoleSet.has(r));
+        const inRemainingContract = [...matchedRoles].some((r) => remainingRoleSet.has(r));
+        if (inTargetContract && !inRemainingContract) {
+          jobsToMove.push({ id: job.id, dedup: job.dedup, topics });
+          continue;
+        }
+        if (inRemainingContract && !inTargetContract) {
+          continue;
+        }
+
+        // 2. Fall back to exclusive per-role topic ownership.
+        const allInTarget = topics.length > 0 && topics.every((t) => targetRead.has(t));
+        const anyInRemaining = topics.some((t) => remainingRead.has(t));
+        const allInRemaining = topics.length > 0 && topics.every((t) => remainingRead.has(t));
+        const anyInTarget = topics.some((t) => targetRead.has(t));
+
+        if (allInTarget && !anyInRemaining) {
+          jobsToMove.push({ id: job.id, dedup: job.dedup, topics });
+        } else if (allInRemaining && !anyInTarget) {
+          continue;
+        } else {
+          // Ambiguous ownership: require explicit caller disposition.
+          const explicit = disposition[job.id];
+          if (explicit === "handover") {
+            jobsToMove.push({ id: job.id, dedup: job.dedup, topics });
+          } else if (explicit === "keep") {
+            continue;
+          } else {
+            ambiguousJobs.push({ id: job.id, topics });
+          }
+        }
+      }
+
+      if (ambiguousJobs.length > 0) {
+        const list = ambiguousJobs.map((j) => j.id + "(" + j.topics.join(",") + ")").join(", ");
+        throw new ContractError(
+          "STATE_CONFLICT",
+          "ambiguous unfinished jobs for role " +
+            [...targetRoleSet].join(",") +
+            ": " +
+            list +
+            "; specify jobDisposition for each job",
+        );
+      }
+
+      const leasedAttempts = this.store
+        .all<{ attempt_id: string; action: string; role: string; generation: number }>(
+          "SELECT attempt_id,action,role,generation FROM contract_attempts WHERE project=? AND org=? AND agent=? AND state='leased'",
+          this.project,
+          this.org,
+          employee,
+        )
+        .filter((a) => targetRoleSet.has(a.role));
+
       const needsSuccessor =
-        unfinishedJobs.length > 0 || leasedAttempts.length > 0 || handoverItems.length > 0;
+        jobsToMove.length > 0 || leasedAttempts.length > 0 || handoverItems.length > 0;
 
       let successorAppt: Appointment | null = null;
       if (handoverTo !== null) {
@@ -1500,20 +1724,12 @@ export class Recruitment {
             "handover successor " + handoverTo + " is paused",
           );
         const succGrant = JSON.parse(succAgent.config) as { read: string[] };
-        for (const job of unfinishedJobs) {
-          const ids = JSON.parse(job.inputs) as string[];
-          for (const id of ids) {
-            const ev = this.store.one<{ fact: string }>(
-              "SELECT fact FROM events WHERE project=? AND id=?",
-              this.project,
-              id,
-            );
-            if (!ev) continue;
-            const fact = JSON.parse(ev.fact) as Fact;
-            if (!succGrant.read.includes(fact.topic))
+        for (const job of jobsToMove) {
+          for (const topic of job.topics) {
+            if (!succGrant.read.includes(topic))
               throw new ContractError(
                 "FORBIDDEN",
-                "handover successor " + handoverTo + " lacks read scope for topic " + fact.topic,
+                "handover successor " + handoverTo + " lacks read scope for topic " + topic,
               );
           }
         }
@@ -1524,133 +1740,270 @@ export class Recruitment {
         );
       }
 
-      return { liveTargets, unfinishedCount: unfinishedJobs.length, successorAppt };
-    });
-
-    // Move unfinished Board jobs to successor before pausing or revoking.
-    let movedJobs = 0;
-    if (handoverTo !== null && check.unfinishedCount > 0) {
-      movedJobs = this.board.handoverJobs(employee, handoverTo, reason);
-      const leftover =
-        this.store.one<{ n: number }>(
-          "SELECT COUNT(*) n FROM jobs WHERE project=? AND agent=? AND state IN ('ready','running')",
-          this.project,
-          employee,
-        )?.n ?? 0;
-      if (leftover > 0)
-        throw new ContractError(
-          "STATE_CONFLICT",
-          "failed to hand over all unfinished jobs from " + employee + " to " + handoverTo,
-        );
-    }
-
-    // Record host-authorized handover notes in #3's member_handovers table.
-    const now = this.clock();
-    if (handoverTo !== null && check.successorAppt) {
-      const notes =
-        handoverItems.length > 0
-          ? handoverItems
-          : movedJobs > 0
-            ? [
-                {
-                  title: "Downsize handover from " + employee,
-                  summary:
-                    "Transferred " + movedJobs + " unfinished job(s) during " + input.action + ": " + reason,
-                  artifact: null,
-                },
-              ]
-            : [];
-      if (notes.length) {
-        this.store.write(() => {
-          for (const h of notes) {
+      // Transfer selected unfinished Board jobs atomically.
+      let movedJobs = 0;
+      const detail = reason.slice(0, 200);
+      if (handoverTo !== null) {
+        for (const job of jobsToMove) {
+          const duplicate = this.store.one<{ id: string }>(
+            "SELECT id FROM jobs WHERE project=? AND agent=? AND dedup=?",
+            this.project,
+            handoverTo,
+            job.dedup,
+          );
+          if (duplicate) {
             this.store.run(
-              `INSERT INTO member_handovers(
-                 project,org,role,from_agent,to_agent,to_generation,title,summary,artifact,authorized_by,at
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-              this.project,
-              this.org,
-              check.successorAppt!.role,
-              employee,
+              "UPDATE jobs SET state='cancelled',token=NULL,expires=NULL,reason=? WHERE id=?",
+              detail + " duplicate",
+              job.id,
+            );
+            continue;
+          }
+          this.store.run(
+            "UPDATE jobs SET agent=?,state='ready',token=NULL,expires=NULL,due=?,reason=? WHERE id=?",
+            handoverTo,
+            now,
+            detail,
+            job.id,
+          );
+          this.store.record("handover", handoverTo, job.id, employee);
+          movedJobs++;
+        }
+      }
+
+      // Transfer leased contract_attempts atomically in the same transaction:
+      // reassign owner to handoverTo, bump generation + 1, rotate lease token.
+      let movedAttempts = 0;
+      if (handoverTo !== null) {
+        for (const att of leasedAttempts) {
+          const newToken = crypto.randomUUID();
+          const changed = this.store.run(
+            "UPDATE contract_attempts SET agent=?,generation=generation+1,token=? WHERE attempt_id=? AND state='leased'",
+            handoverTo,
+            newToken,
+            att.attempt_id,
+          );
+          if (changed > 0) {
+            movedAttempts++;
+            this.store.record(
+              "recruitment.attempt_handover",
               handoverTo,
-              check.successorAppt!.generation,
-              h.title,
-              h.summary,
-              h.artifact,
-              host,
-              now,
+              att.attempt_id,
+              employee + "->" + handoverTo + " gen=" + (att.generation + 1),
             );
           }
-        });
+        }
       }
-    }
 
-    let revoked: Appointment[] = [];
-    let pausedAt: number | null = null;
-
-    if (input.action === "revoke") {
-      revoked = this.membership.deactivate(host, {
-        employee,
-        role: roleFilter,
-        reason,
-      });
-      const stillActive = this.liveAppointments().some((a) => a.agent === employee);
-      if (!stillActive) {
-        this.board.setGrant({ agent: employee, read: [], publish: [] });
-        this.board.control(employee, "offline");
+      // Record host-authorized handover notes in #3's member_handovers table.
+      if (handoverTo !== null && successorAppt) {
+        const notes =
+          handoverItems.length > 0
+            ? handoverItems
+            : movedJobs > 0 || movedAttempts > 0
+              ? [
+                  {
+                    title: "Downsize handover from " + employee,
+                    summary:
+                      "Transferred " +
+                      movedJobs +
+                      " unfinished job(s) and " +
+                      movedAttempts +
+                      " leased attempt(s) during " +
+                      input.action +
+                      ": " +
+                      reason,
+                    artifact: null,
+                  },
+                ]
+              : [];
+        for (const h of notes) {
+          this.store.run(
+            `INSERT INTO member_handovers(
+               project,org,role,from_agent,to_agent,to_generation,title,summary,artifact,authorized_by,at
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+            this.project,
+            this.org,
+            successorAppt.role,
+            employee,
+            handoverTo,
+            successorAppt.generation,
+            h.title,
+            h.summary,
+            h.artifact,
+            host,
+            now,
+          );
+        }
       }
-      this.store.write(() => {
+
+      const revoked: Appointment[] = [];
+      let pausedAt: number | null = null;
+      let nextGrant: { read: string[]; publish: string[] } = { read: [], publish: [] };
+      let nextMode: Mode = "active";
+
+      if (input.action === "revoke") {
+        const creator = this.orgRow().creator;
+        for (const appt of liveTargets) {
+          revoked.push(
+            this.board.contracts.revoke({
+              v: 2,
+              project: this.project,
+              org: this.org,
+              by: creator,
+              role: appt.role,
+              generation: appt.generation,
+            }),
+          );
+          this.store.run(
+            "DELETE FROM recruitment_role_states WHERE project=? AND org=? AND agent=? AND role=?",
+            this.project,
+            this.org,
+            employee,
+            appt.role,
+          );
+        }
+        const union = this.unionScopeForRoles(employee, remainingLive);
+        if (remainingLive.length === 0) {
+          this.store.run(
+            "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+            JSON.stringify({ read: [], publish: [] }),
+            now,
+            this.project,
+            this.org,
+            employee,
+          );
+          nextGrant = { read: [], publish: [] };
+          nextMode = "offline";
+        } else if (union.activeRoles.length === 0) {
+          this.store.run(
+            "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+            JSON.stringify({ read: [], publish: [] }),
+            now,
+            this.project,
+            this.org,
+            employee,
+          );
+          nextGrant = { read: [], publish: [] };
+          nextMode = "paused";
+        } else {
+          this.store.run(
+            "UPDATE member_bindings SET scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+            JSON.stringify({ read: union.read, publish: union.publish }),
+            now,
+            this.project,
+            this.org,
+            employee,
+          );
+          nextGrant = { read: union.read, publish: union.publish };
+          nextMode = "active";
+        }
         this.store.record(
           "recruitment.downsize_revoke",
           employee,
           handoverTo ?? "*",
           reason,
         );
-      });
-    } else {
-      pausedAt = now;
-      this.store.write(() => {
-        this.store.run(
-          "UPDATE member_bindings SET session=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
-          now,
+      } else {
+        pausedAt = now;
+        const binding = this.store.one<{ scope: string }>(
+          "SELECT scope FROM member_bindings WHERE project=? AND org=? AND agent=?",
           this.project,
           this.org,
           employee,
         );
-        this.store.run(
-          `INSERT INTO recruitment_profiles(project,org,agent,capabilities,max_workload,paused_at,updated_at)
-           VALUES (?,?,?,'[]',1,?,?)
-           ON CONFLICT(project,org,agent) DO UPDATE SET
-             paused_at=excluded.paused_at,
-             updated_at=excluded.updated_at`,
-          this.project,
-          this.org,
-          employee,
-          now,
-          now,
-        );
+        const fallbackScope = binding
+          ? (JSON.parse(binding.scope) as { read?: string[]; publish?: string[] })
+          : { read: ["room"], publish: ["room"] };
+        for (const appt of liveTargets) {
+          const existing = stateByRole.get(appt.role);
+          const rTopics = existing ? existing.read_topics : JSON.stringify(fallbackScope.read ?? ["room"]);
+          const pTopics = existing ? existing.publish_topics : JSON.stringify(fallbackScope.publish ?? ["room"]);
+          this.store.run(
+            `INSERT INTO recruitment_role_states(project,org,agent,role,read_topics,publish_topics,paused_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?)
+             ON CONFLICT(project,org,agent,role) DO UPDATE SET
+               paused_at=excluded.paused_at,
+               updated_at=excluded.updated_at`,
+            this.project,
+            this.org,
+            employee,
+            appt.role,
+            rTopics,
+            pTopics,
+            now,
+            now,
+          );
+        }
+        const union = this.unionScopeForRoles(employee, allLive);
+        if (union.activeRoles.length === 0) {
+          this.store.run(
+            "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+            JSON.stringify({ read: [], publish: [] }),
+            now,
+            this.project,
+            this.org,
+            employee,
+          );
+          this.store.run(
+            `INSERT INTO recruitment_profiles(project,org,agent,capabilities,max_workload,paused_at,updated_at)
+             VALUES (?,?,?,'[]',1,?,?)
+             ON CONFLICT(project,org,agent) DO UPDATE SET
+               paused_at=excluded.paused_at,
+               updated_at=excluded.updated_at`,
+            this.project,
+            this.org,
+            employee,
+            now,
+            now,
+          );
+          nextGrant = { read: [], publish: [] };
+          nextMode = "paused";
+        } else {
+          this.store.run(
+            "UPDATE member_bindings SET scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+            JSON.stringify({ read: union.read, publish: union.publish }),
+            now,
+            this.project,
+            this.org,
+            employee,
+          );
+          nextGrant = { read: union.read, publish: union.publish };
+          nextMode = "active";
+        }
         this.store.record("recruitment.downsize_pause", employee, handoverTo ?? "*", reason);
-      });
-      this.board.setGrant({ agent: employee, read: [], publish: [] });
-      this.board.control(employee, "paused");
-    }
+      }
+
+      return { movedJobs, movedAttempts, revoked, pausedAt, nextGrant, nextMode };
+    });
+
+    this.board.setGrant({
+      agent: employee,
+      read: txResult.nextGrant.read,
+      publish: txResult.nextGrant.publish,
+    });
+    this.board.control(employee, txResult.nextMode);
 
     return {
       employee,
       action: input.action,
       handoverTo,
-      movedJobs,
+      movedJobs: txResult.movedJobs,
+      movedAttempts: txResult.movedAttempts,
       handover: handoverTo ? this.membership.handoverFor(handoverTo) : [],
-      revoked,
-      pausedAt,
+      revoked: txResult.revoked,
+      pausedAt: txResult.pausedAt,
     };
   }
 
-  /** Host-only: resume a previously paused employee whose appointment is still live. */
+  /** Host-only: resume a previously paused employee (or specific role) whose appointment is still live. */
   resume(host: string, input: ResumeInput): MemberRecord {
     this.requireHost(host);
     const employee = name(input.employee);
-    const live = this.board.contracts.activeAppointmentForAgent(this.project, this.org, employee);
-    if (!live) {
+    const roleFilter = input.role !== undefined ? name(input.role) : undefined;
+    const allLive = this.liveAppointments().filter((a) => a.agent === employee);
+    const targets = allLive.filter((a) => roleFilter === undefined || a.role === roleFilter);
+    if (!targets.length) {
       if (this.board.contracts.hasRevokedOnly(this.project, this.org, employee))
         throw new ContractError(
           "STALE_GENERATION",
@@ -1658,10 +2011,32 @@ export class Recruitment {
         );
       throw new ContractError("UNKNOWN_AGENT", "employee " + employee + " has no active appointment");
     }
-    const readTopics = normalizeTopics(input.read, ["room"]);
-    const publishTopics = normalizeTopics(input.publish, ["room"]);
+    const readTopics = input.read !== undefined ? normalizeTopics(input.read, ["room"]) : undefined;
+    const publishTopics = input.publish !== undefined ? normalizeTopics(input.publish, ["room"]) : undefined;
     const now = this.clock();
-    this.store.write(() => {
+    const { primary, union } = this.store.write(() => {
+      const existingByRole = new Map(this.roleStatesFor(employee).map((r) => [r.role, r]));
+      for (const appt of targets) {
+        const prev = existingByRole.get(appt.role);
+        const rList = readTopics ?? (prev ? (JSON.parse(prev.read_topics) as string[]) : ["room"]);
+        const pList = publishTopics ?? (prev ? (JSON.parse(prev.publish_topics) as string[]) : ["room"]);
+        this.store.run(
+          `INSERT INTO recruitment_role_states(project,org,agent,role,read_topics,publish_topics,paused_at,updated_at)
+           VALUES (?,?,?,?,?,?,NULL,?)
+           ON CONFLICT(project,org,agent,role) DO UPDATE SET
+             read_topics=excluded.read_topics,
+             publish_topics=excluded.publish_topics,
+             paused_at=NULL,
+             updated_at=excluded.updated_at`,
+          this.project,
+          this.org,
+          employee,
+          appt.role,
+          JSON.stringify(rList),
+          JSON.stringify(pList),
+          now,
+        );
+      }
       this.store.run(
         "UPDATE recruitment_profiles SET paused_at=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
         now,
@@ -1669,9 +2044,19 @@ export class Recruitment {
         this.org,
         employee,
       );
-      this.store.record("recruitment.resume", employee, live.role, "gen=" + live.generation);
+      const nextUnion = this.unionScopeForRoles(employee, allLive);
+      this.store.run(
+        "UPDATE member_bindings SET scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+        JSON.stringify({ read: nextUnion.read, publish: nextUnion.publish }),
+        now,
+        this.project,
+        this.org,
+        employee,
+      );
+      this.store.record("recruitment.resume", employee, targets[0]!.role, "gen=" + targets[0]!.generation);
+      return { primary: targets[0]!, union: nextUnion };
     });
-    this.board.setGrant({ agent: employee, read: readTopics, publish: publishTopics });
+    this.board.setGrant({ agent: employee, read: union.read, publish: union.publish });
     this.board.control(employee, "active");
     if (input.session !== undefined) {
       return this.membership.reconnect(host, {
@@ -1684,12 +2069,12 @@ export class Recruitment {
       project: this.project,
       org: this.org,
       employee,
-      role: live.role,
-      generation: live.generation,
+      role: primary.role,
+      generation: primary.generation,
       session: null,
       name: input.name ?? employee,
-      read: readTopics,
-      publish: publishTopics,
+      read: union.read,
+      publish: union.publish,
       status: "active",
     };
   }

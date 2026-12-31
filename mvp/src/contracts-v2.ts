@@ -621,6 +621,21 @@ export class ContractsV2 {
       generation,
     );
   }
+  private assertRoleNotPaused(project: string, org: string, agent: string, role: string) {
+    const hasTable = this.row<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='recruitment_role_states'",
+    );
+    if (!hasTable) return;
+    const state = this.row<{ paused_at: number | null }>(
+      "SELECT paused_at FROM recruitment_role_states WHERE project=? AND org=? AND agent=? AND role=?",
+      project,
+      org,
+      agent,
+      role,
+    );
+    if (state && state.paused_at !== null)
+      throw new ContractError("FORBIDDEN", "role " + role + " for agent " + agent + " is paused");
+  }
   private requireCapability(org: OrgRow, actor: Actor, capability: Capability): AppointmentRow {
     const appt = this.appointment(org.project, org.org, actor.role, actor.generation);
     if (!appt) {
@@ -637,6 +652,7 @@ export class ContractsV2 {
       throw new ContractError("STALE_GENERATION", "appointment " + appt.role + "#" + appt.generation + " is revoked");
     if (appt.agent !== actor.agent)
       throw new ContractError("FORBIDDEN", "actor is not the holder of " + appt.role + "#" + appt.generation);
+    this.assertRoleNotPaused(org.project, org.org, appt.agent, appt.role);
     const caps = this.rolesOf(org)[appt.role];
     if (!caps || !caps.includes(capability))
       throw new ContractError("FORBIDDEN", "role " + appt.role + " lacks capability " + capability);
@@ -649,6 +665,7 @@ export class ContractsV2 {
         "STALE_GENERATION",
         "attempt appointment " + attempt.role + "#" + attempt.generation + " is no longer current",
       );
+    this.assertRoleNotPaused(project, org, appt.agent, appt.role);
     return appt;
   }
   private boardDb(): Database | null {
@@ -1009,10 +1026,10 @@ export class ContractsV2 {
       }
       if (attempt.state === "submitted")
         throw new ContractError("STATE_CONFLICT", "attempt already submitted without acknowledgement");
+      this.requireAttemptAppointment(project, org, attempt);
       if (attempt.token !== token || attempt.lease_until <= this.now())
         throw new ContractError("LEASE_INVALID", "lease expired or token mismatch");
       if (a.state !== "dispatched") throw new ContractError("STATE_CONFLICT", "action " + action + " is " + a.state);
-      this.requireAttemptAppointment(project, org, attempt);
       const t = this.taskRow(project, org, a.task)!;
       const refs = this.verifyRefs(eventId);
       if (t.workflow !== null && refs.workflow !== t.workflow)
@@ -1085,10 +1102,10 @@ export class ContractsV2 {
       }
       if (attempt.state === "superseded") throw new ContractError("LEASE_INVALID", "attempt has been superseded");
       if (attempt.state === "submitted") throw new ContractError("STATE_CONFLICT", "attempt already submitted");
+      this.requireAttemptAppointment(project, org, attempt);
       if (attempt.token !== token || attempt.lease_until <= this.now())
         throw new ContractError("LEASE_INVALID", "lease expired or token mismatch");
       if (a.state !== "dispatched") throw new ContractError("STATE_CONFLICT", "action " + action + " is " + a.state);
-      this.requireAttemptAppointment(project, org, attempt);
       const version =
         this.row<{ v: number }>(
           "SELECT COALESCE(MAX(version),0) v FROM submissions WHERE project=? AND org=? AND task=?",

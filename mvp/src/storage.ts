@@ -247,6 +247,12 @@ const migrations: string[] = [
   );
   CREATE INDEX IF NOT EXISTS recruitment_apps_posting
     ON recruitment_applications(posting_id, status);
+  CREATE TABLE IF NOT EXISTS recruitment_role_states(
+    project TEXT NOT NULL, org TEXT NOT NULL, agent TEXT NOT NULL, role TEXT NOT NULL,
+    read_topics TEXT NOT NULL, publish_topics TEXT NOT NULL,
+    paused_at INTEGER, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org, agent, role)
+  );
 `,
 ];
 
