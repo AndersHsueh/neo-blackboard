@@ -1022,12 +1022,22 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     try {
       setupShop(board);
       const started = Date.now() - 2 * 86_400_000;
+      // Do not pin the daily time to 21:00 Beijing: the host ticks on the real clock.
+      // Within 60s after a slot, schedule.ts records the fire as "scheduled", not
+      // "catch_up", and if the host is still running when the next 21:00 arrives it
+      // fires that slot too, so the delivered count and the job count change.
+      // Use the Beijing wall-clock minute two hours before the start instead. The
+      // latest slot is then between 2h and 2h59s before the host starts: always a
+      // catch-up, and the following slot is about 22 hours later, so it cannot
+      // fire while this test runs.
+      const early = zonedParts(started - 2 * 3_600_000, BJ);
+      const at = String(early.hour).padStart(2, "0") + ":" + String(early.minute).padStart(2, "0");
       board.defineSchedule(
         {
           id: "cli-daily",
           agent: "scheduler",
           timezone: BJ,
-          at: "21:00",
+          at,
           result: { topic: "schedule", type: "daily_report_due", summary: "cli report {{date}}" },
         },
         started,
