@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
@@ -180,40 +180,94 @@ export class ClientHost {
     this.log = options.log;
   }
 
+  private lstatOrNull(path: string): Stats | null {
+    try {
+      return lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+  }
+
+  /** Try to connect to an existing socket path. Only ECONNREFUSED marks it as a dead leftover. */
+  private probeSocket(path: string): Promise<"live" | "refused" | "other"> {
+    return new Promise((resolve) => {
+      const probe = createConnection(path);
+      const done = (result: "live" | "refused" | "other") => {
+        probe.removeAllListeners();
+        probe.destroy();
+        resolve(result);
+      };
+      probe.once("connect", () => done("live"));
+      probe.once("error", (err: NodeJS.ErrnoException) =>
+        done(err.code === "ECONNREFUSED" ? "refused" : "other"),
+      );
+    });
+  }
+
+  /**
+   * Before listening: a live socket means another instance is running (refuse);
+   * a dead socket (ECONNREFUSED) is removed; anything that is not a socket,
+   * including dangling symlinks, is refused and left untouched.
+   */
+  private async clearStaleSocket(): Promise<void> {
+    const st = this.lstatOrNull(this.socketPath);
+    if (!st) return;
+    if (!st.isSocket()) {
+      throw Error("refusing to replace non-socket path at " + this.socketPath);
+    }
+    const state = await this.probeSocket(this.socketPath);
+    if (state === "live") {
+      throw Error("another client host instance is already running on " + this.socketPath);
+    }
+    if (state !== "refused") {
+      throw Error("cannot determine whether socket " + this.socketPath + " is stale; refusing to replace it");
+    }
+    const again = this.lstatOrNull(this.socketPath);
+    if (!again) return;
+    if (!again.isSocket() || again.ino !== st.ino) {
+      throw Error("socket path " + this.socketPath + " changed while checking it; refusing to replace it");
+    }
+    unlinkSync(this.socketPath);
+  }
+
   async start(): Promise<void> {
     if (this.server) return;
     const dir = dirname(this.socketPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
-    if (existsSync(this.socketPath)) {
-      const st = lstatSync(this.socketPath);
-      if (!st.isSocket()) {
-        throw Error("refusing to overwrite non-socket file at " + this.socketPath);
-      }
-      unlinkSync(this.socketPath);
-    }
+    await this.clearStaleSocket();
 
     const server = createServer((socket) => this.handleConnection(socket));
     this.server = server;
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off("listening", onListen);
-        reject(err);
-      };
-      const onListen = () => {
-        server.off("error", onError);
-        try {
-          chmodSync(this.socketPath, 0o600);
-          resolve();
-        } catch (err) {
+    // Create the socket private from the first instant; restore the process umask afterwards.
+    const previousUmask = process.umask(0o077);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off("listening", onListen);
           reject(err);
-        }
-      };
-      server.once("error", onError);
-      server.once("listening", onListen);
-      server.listen(this.socketPath);
-    });
+        };
+        const onListen = () => {
+          server.off("error", onError);
+          try {
+            chmodSync(this.socketPath, 0o600);
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        };
+        server.once("error", onError);
+        server.once("listening", onListen);
+        server.listen(this.socketPath);
+      });
+    } catch (err) {
+      this.server = null;
+      throw err;
+    } finally {
+      process.umask(previousUmask);
+    }
 
     this.unwatchBoard = this.board.onWake(() => this.flushWatchers());
     this.timer = setInterval(() => this.flushWatchers(), this.pollIntervalMs);
@@ -294,6 +348,11 @@ export class ClientHost {
           code: info.code,
           message: info.message,
         });
+        if (info.code === "FORBIDDEN") {
+          // The watched topic is no longer readable: stop this watcher instead of repeating the error.
+          this.watchers.delete(watcher);
+          watcher.socket.end();
+        }
       }
     }
   }

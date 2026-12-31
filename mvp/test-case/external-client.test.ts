@@ -4,11 +4,17 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as V8 from "./fixtures/storage-v8";
@@ -1036,6 +1042,252 @@ test("v7 role-state backfill, missing role-state fallback, transfer, and leased-
     await host?.close();
     goals?.close();
     board?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OR1 fix: live socket is not hijacked, dead socket is reclaimed, dangling symlink is refused", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-sock-"));
+  const { board } = makeV9Board(dir, "board.sqlite", "alpha");
+  const hosts: ClientHost[] = [];
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const reg = new ClientRegistry(board, ms);
+
+    // Live socket owned by another host: refuse, and leave the original inode in place.
+    const liveDir = join(dir, "live");
+    const livePath = join(liveDir, "host.sock");
+    const first = new ClientHost({ board, membership: ms, registry: reg, socketPath: livePath });
+    hosts.push(first);
+    await first.start();
+    const liveIno = lstatSync(livePath).ino;
+    const second = new ClientHost({ board, membership: ms, registry: reg, socketPath: livePath });
+    await expect(second.start()).rejects.toThrow("already running");
+    expect(lstatSync(livePath).ino).toBe(liveIno);
+    expect(lstatSync(livePath).isSocket()).toBe(true);
+    const probe = createConnection(livePath);
+    await new Promise<void>((resolve, reject) => {
+      probe.once("connect", () => resolve());
+      probe.once("error", reject);
+    });
+    probe.destroy();
+
+    // Dead socket left by a killed listener: reclaim it and start.
+    const deadDir = join(dir, "dead");
+    mkdirSync(deadDir, { mode: 0o700 });
+    const deadPath = join(deadDir, "host.sock");
+    child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        "require('node:net').createServer().listen(process.argv[1]); setTimeout(() => {}, 60000);",
+        deadPath,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    for (let i = 0; i < 100 && !(existsSync(deadPath) && lstatSync(deadPath).isSocket()); i++) {
+      await Bun.sleep(20);
+    }
+    expect(lstatSync(deadPath).isSocket()).toBe(true);
+    child.kill(9);
+    await child.exited;
+    expect(lstatSync(deadPath).isSocket()).toBe(true);
+    const revived = new ClientHost({ board, membership: ms, registry: reg, socketPath: deadPath });
+    hosts.push(revived);
+    await revived.start();
+    expect(lstatSync(deadPath).isSocket()).toBe(true);
+    const revivedProbe = createConnection(deadPath);
+    await new Promise<void>((resolve, reject) => {
+      revivedProbe.once("connect", () => resolve());
+      revivedProbe.once("error", reject);
+    });
+    revivedProbe.destroy();
+    expect(statSync(deadPath).mode & 0o777).toBe(0o600);
+
+    // Dangling symlink: refuse and do not delete it.
+    const linkDir = join(dir, "link");
+    mkdirSync(linkDir, { mode: 0o700 });
+    const linkPath = join(linkDir, "host.sock");
+    symlinkSync(join(linkDir, "missing-target"), linkPath);
+    const linked = new ClientHost({ board, membership: ms, registry: reg, socketPath: linkPath });
+    await expect(linked.start()).rejects.toThrow("non-socket");
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(linkDir, "missing-target"))).toBe(false);
+  } finally {
+    if (child && child.exitCode === null) child.kill(9);
+    for (const h of hosts) await h.close();
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OR1 fix: secret rewrite never leaves plaintext in a 0644 file, and a wide parent directory is refused", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-secret-"));
+  try {
+    const secretDir = join(dir, "sec");
+    mkdirSync(secretDir, { mode: 0o700 });
+    const target = join(secretDir, "cred.secret");
+    writeFileSync(target, "old-placeholder\n", { mode: 0o644 });
+    chmodSync(target, 0o644);
+    const oldIno = lstatSync(target).ino;
+    const secret = "nbi_newsecretvalue_0123456789abcdef";
+
+    let sawLoosePlaintext = false;
+    let stop = false;
+    const scan = () => {
+      for (const name of readdirSync(secretDir)) {
+        const p = join(secretDir, name);
+        let st;
+        try {
+          st = lstatSync(p);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        if ((st.mode & 0o077) === 0) continue;
+        let body = "";
+        try {
+          body = readFileSync(p, "utf8");
+        } catch {
+          continue;
+        }
+        if (body.includes(secret)) sawLoosePlaintext = true;
+      }
+    };
+    const poller = (async () => {
+      while (!stop) {
+        scan();
+        await Bun.sleep(0);
+      }
+    })();
+
+    writeSecretFileStrict(target, secret);
+    stop = true;
+    scan();
+    expect(sawLoosePlaintext).toBe(false);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(readFileSync(target, "utf8")).toBe(secret + "\n");
+    expect(lstatSync(target).ino).not.toBe(oldIno);
+    expect(readdirSync(secretDir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    void poller;
+
+    const wideDir = join(dir, "wide");
+    mkdirSync(wideDir, { mode: 0o755 });
+    chmodSync(wideDir, 0o755);
+    const wideTarget = join(wideDir, "cred.secret");
+    expect(() => writeSecretFileStrict(wideTarget, secret)).toThrow("INSECURE_FILE_PERMISSIONS");
+    expect(existsSync(wideTarget)).toBe(false);
+    expect(statSync(wideDir).mode & 0o777).toBe(0o755);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OR1 fix: watch FORBIDDEN removes the watcher and closes the connection instead of repeating errors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-watch-"));
+  const { board } = makeV9Board(dir, "board.sqlite", "alpha");
+  let host: ClientHost | undefined;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const reg = new ClientRegistry(board, ms);
+    const rec = new Recruitment(board, ms);
+    const sockPath = join(dir, "s", "host.sock");
+    host = new ClientHost({ board, membership: ms, registry: reg, socketPath: sockPath, pollIntervalMs: 25 });
+    await host.start();
+
+    const inv = reg.createInvite("bridge", {
+      employee: "erin",
+      role: "maker",
+      read: ["room", "work"],
+      publish: ["room", "work"],
+    });
+    const redeemed = reg.redeemInvite(inv.token);
+    ms.join("bridge", {
+      employee: "erin",
+      role: "helper",
+      session: redeemed.credential.session,
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+
+    const frames: any[] = [];
+    let closed = false;
+    const sock = createConnection(sockPath);
+    sock.setEncoding("utf8");
+    let buf = "";
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) frames.push(JSON.parse(line));
+      }
+    });
+    sock.on("close", () => {
+      closed = true;
+    });
+    sock.write(
+      JSON.stringify({ v: 1, id: "w-audit", op: "watch", token: redeemed.token, cursor: 0, topic: "audit" }) + "\n",
+    );
+    await Bun.sleep(80);
+    expect(frames.some((f) => f.ok === true)).toBe(true);
+
+    rec.downsize("bridge", { employee: "erin", role: "helper", action: "revoke", reason: "drop audit role" });
+    await Bun.sleep(250);
+    const errors = frames.filter((f) => f.push === "error" && f.code === "FORBIDDEN");
+    expect(errors.length).toBe(1);
+    expect(closed).toBe(true);
+    sock.destroy();
+  } finally {
+    await host?.close();
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OR1 fix: capabilities merges contract capabilities of all active unpaused roles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-caps-"));
+  const { board } = makeV9Board(dir, "board.sqlite", "alpha");
+  let host: ClientHost | undefined;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const reg = new ClientRegistry(board, ms);
+    const rec = new Recruitment(board, ms);
+    const sockPath = join(dir, "s", "host.sock");
+    host = new ClientHost({ board, membership: ms, registry: reg, socketPath: sockPath });
+    await host.start();
+
+    const inv = reg.createInvite("bridge", {
+      employee: "fay",
+      role: "maker",
+      read: ["room"],
+      publish: ["room"],
+    });
+    const redeemed = reg.redeemInvite(inv.token);
+    ms.join("bridge", {
+      employee: "fay",
+      role: "qa",
+      session: redeemed.credential.session,
+      read: ["room"],
+      publish: ["room"],
+    });
+    const credFile = join(dir, "fay.cred");
+    writeSecretFileStrict(credFile, redeemed.token);
+    const fay = new BlackboardClient({ socketPath: sockPath, credentialFile: credFile });
+    const both = await fay.capabilities();
+    expect([...both.contractCapabilities].sort()).toEqual(["accept", "submit"]);
+
+    rec.downsize("bridge", { employee: "fay", role: "qa", action: "pause", reason: "pause qa" });
+    const paused = await fay.capabilities();
+    expect([...paused.contractCapabilities].sort()).toEqual(["submit"]);
+  } finally {
+    await host?.close();
+    board.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

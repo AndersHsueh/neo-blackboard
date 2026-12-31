@@ -1,11 +1,16 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
-  writeFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
 import type { Board } from "./board";
@@ -248,12 +253,68 @@ export function writeSecretFileStrict(filePath: string, secret: string) {
     throw Error("INVALID_SECRET_PATH: output file path is required");
   }
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let dirStat;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    dirStat = lstatSync(dir);
+  }
+  if (!dirStat.isDirectory()) {
+    throw Error("INSECURE_FILE_TYPE: secret parent path is not a directory: " + dir);
+  }
+  // An existing parent directory wider than 0700 is refused; its mode is never changed for the user.
+  if ((dirStat.mode & 0o077) !== 0) {
+    throw Error(
+      "INSECURE_FILE_PERMISSIONS: parent directory " +
+        dir +
+        " must not be accessible by group or others (0700)",
+    );
+  }
   if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
     throw Error("INSECURE_FILE_TYPE: refusing to write secret through symlink");
   }
-  writeFileSync(filePath, secret + "\n", { encoding: "utf8", mode: 0o600 });
-  chmodSync(filePath, 0o600);
+  // Write a fresh 0600 file in the same directory, fsync it, then atomically rename it over the target,
+  // so the secret is never written into a pre-existing file with wider permissions.
+  const tmpPath =
+    dir +
+    "/." +
+    filePath.slice(dir.length).replace(/^\/+/, "") +
+    "." +
+    process.pid +
+    "." +
+    randomBytes(8).toString("hex") +
+    ".tmp";
+  const fd = openSync(
+    tmpPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    try {
+      const data = Buffer.from(secret + "\n", "utf8");
+      let offset = 0;
+      while (offset < data.length) {
+        offset += writeSync(fd, data, offset, data.length - offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+  const dirFd = openSync(dir, constants.O_RDONLY);
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
 }
 
 /** Resolve a secret file path stored in an environment variable and load it strictly. */
@@ -653,7 +714,31 @@ export class ClientRegistry {
       this.org,
     );
     const roles = orgRow ? (JSON.parse(orgRow.roles) as Record<string, Capability[]>) : {};
-    const contractCapabilities = [...(roles[auth.role] ?? [])];
+    // Merge contract capabilities of every live, unpaused role the employee holds,
+    // matching the role union that Membership.authenticate uses for read/publish scope.
+    const merged = new Set<Capability>();
+    const liveRoles = this.board.contracts
+      .listAppointments(this.project, this.org)
+      .filter((a) => a.agent === auth.employee && a.revokedAt === null);
+    const paused = new Set<string>();
+    if (this.store.schemaVersion >= 8) {
+      for (const row of this.store.all<{ role: string; paused_at: number | null }>(
+        "SELECT role,paused_at FROM recruitment_role_states WHERE project=? AND org=? AND agent=?",
+        this.project,
+        this.org,
+        auth.employee,
+      )) {
+        if (row.paused_at !== null) paused.add(row.role);
+      }
+    }
+    for (const appt of liveRoles) {
+      if (paused.has(appt.role)) continue;
+      for (const cap of roles[appt.role] ?? []) merged.add(cap);
+    }
+    if (liveRoles.length === 0) {
+      for (const cap of roles[auth.role] ?? []) merged.add(cap);
+    }
+    const contractCapabilities = [...merged];
 
     const profileRow = this.store.one<{ capabilities: string }>(
       "SELECT capabilities FROM recruitment_profiles WHERE project=? AND org=? AND agent=?",
