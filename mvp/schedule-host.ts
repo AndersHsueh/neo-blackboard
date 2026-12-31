@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { openReadOnlyDatabase } from "./src/sqlite-readonly";
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -68,7 +69,7 @@ async function main(args: string[]) {
   let inspect: Database | undefined;
   try {
     // Inspect read-only first: never create a database or change an older schema.
-    inspect = new Database(path, { readonly: true, strict: true });
+    inspect = openReadOnlyDatabase(path, { strict: true });
     inspect.exec("PRAGMA busy_timeout=5000");
     const version = (inspect.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     if (version < BOARD_SCHEDULE_SCHEMA_VERSION)

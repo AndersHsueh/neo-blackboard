@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { copyFileSync, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -996,7 +997,7 @@ test("integrated Board + Goals + Room: forged project and revoked generation are
 });
 
 function inspectBoard(path: string) {
-  const db = new Database(path, { readonly: true, strict: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     const { user_version } = db.query("PRAGMA user_version").get() as {
       user_version: number;

@@ -1,3 +1,4 @@
+import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 
@@ -170,7 +171,9 @@ export function openCheckedCost(path: string, readonly = false): Database {
     );
   let db: Database;
   try {
-    db = new Database(path, { readonly, create: false, strict: true });
+    db = readonly
+      ? openReadOnlyDatabase(path, { strict: true })
+      : new Database(path, { create: false, strict: true });
   } catch (e) {
     throw new CostStoreError(
       "COST_DB_INVALID",

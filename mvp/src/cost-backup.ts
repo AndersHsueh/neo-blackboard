@@ -1,3 +1,4 @@
+import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -199,7 +200,7 @@ function validateSavedSnapshot(
       invalidRestore(kind + " restore snapshot is not a SQLite database");
     let db: Database | undefined;
     try {
-      db = new Database(copy, { readonly: true, strict: true, create: false });
+      db = openReadOnlyDatabase(copy, { strict: true });
       const rows = db.query("PRAGMA integrity_check").all() as Record<string, unknown>[];
       if (
         rows.length !== 1 ||
@@ -306,7 +307,7 @@ export function prepareCostRestore(path: string, backup: string) {
   recoverCostRestore(path);
   const live = liveCost(path);
   const companion = backupCost(backup);
-  const db = new Database(backup, { readonly: true, strict: true });
+  const db = openReadOnlyDatabase(backup, { strict: true });
   let marked: boolean;
   try {
     marked = backupMarker(db);
