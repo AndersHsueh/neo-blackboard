@@ -1134,7 +1134,13 @@ test("schedule-host CLI refuses older databases without upgrading them and does 
     try {
       board.close();
       const before = readFileSync(path);
-      const filesBefore = readdirSync(dir).sort();
+      const persistentFiles = () =>
+        readdirSync(dir)
+          .filter((f) => f !== "board.sqlite-wal" && f !== "board.sqlite-shm")
+          .sort();
+      // SQLite may create or remove these sidecars independently of the test;
+      // ignore only this database's -wal and -shm on both sides of the comparison.
+      const filesBefore = persistentFiles();
       const proc = Bun.spawn([process.execPath, hostScript, "--db", path, "--tick-ms", "25"], {
         stdin: "ignore",
         stdout: "pipe",
@@ -1158,11 +1164,7 @@ test("schedule-host CLI refuses older databases without upgrading them and does 
       // SQLite may leave an empty WAL and shared-memory index after a read-only open.
       const wal = path + "-wal";
       if (existsSync(wal)) expect(readFileSync(wal).length).toBe(0);
-      expect(
-        readdirSync(dir)
-          .filter((f) => f !== "board.sqlite-wal" && f !== "board.sqlite-shm")
-          .sort(),
-      ).toEqual(filesBefore);
+      expect(persistentFiles()).toEqual(filesBefore);
       expect(version(path)).toBe(v);
       expect(tables(path)).not.toContain("schedules");
 
