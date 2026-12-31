@@ -58,6 +58,27 @@ function Changes({ before, after }: { before: string; after: string }) {
     </details>
   );
 }
+// Deployed release tag (#30), read by the server from the release directory's VERSION file.
+// Missing, invalid or unreadable: null, and nothing is rendered.
+function useDeployedVersion() {
+  const [version, V] = useState<string | null>(null);
+  useEffect(() => {
+    let off = false;
+    fetch("/api/version", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        const v = res?.version;
+        if (!off) V(typeof v === "string" && /^v\d+\.\d+\.\d+$/.test(v) ? v : null);
+      })
+      .catch(() => {
+        if (!off) V(null);
+      });
+    return () => {
+      off = true;
+    };
+  }, []);
+  return version;
+}
 function App() {
   useLanguage();
   const [raw, D] = useState<Data>(),
@@ -66,6 +87,7 @@ function App() {
     [err, E] = useState<Message | "">(""),
     [pause, P] = useState(false),
     [dark, T] = useState(localStorage.theme === "dark");
+  const version = useDeployedVersion();
   useEffect(() => {
     if (pause) return;
     let off = false,
@@ -127,6 +149,7 @@ function App() {
       toggle={() => P(!pause)}
       theme={() => T(!dark)}
       dark={dark}
+      version={version}
     />
   ) : (
     <center>
@@ -143,6 +166,7 @@ function Shell({
   toggle,
   theme,
   dark,
+  version,
 }: {
   d: Data;
   sources: Source[];
@@ -152,6 +176,7 @@ function Shell({
   toggle: () => void;
   theme: () => void;
   dark: boolean;
+  version: string | null;
 }) {
   const pages = [tr("项目概览"), tr("实时白板"), tr("工作进展"), tr("成员"), tr("运行统计")];
   const icons = [LayoutGrid, PanelsTopLeft, GitBranch, Users, ChartNoAxesColumn];
@@ -311,6 +336,7 @@ function Shell({
         <button className="brand" onClick={() => go(0)}>
           <Mark />
           Blackboard
+          {version && <span className="deployed-version">{version}</span>}
         </button>
         <label className="project">
           <FolderClosed size={18} />

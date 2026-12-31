@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
-import { readFileSync, existsSync, lstatSync } from "node:fs";
+import { readFileSync, existsSync, lstatSync, openSync, readSync, closeSync, constants } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import type { Data, Source, Usage, Goal, Revision } from "./src/types";
 type Entry = Source & { file: string; last: number; solo: boolean };
@@ -220,6 +220,30 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
     };
   });
 }
+// Deployed release tag (#30). Written into the release directory at packaging time as
+// VERSION next to this file (<release>/board/blackboard-web/VERSION); never committed.
+// Read on every request from this server's own directory, so switching the service to
+// another release directory (upgrade or rollback) changes what is shown, and a release
+// without the file shows nothing.
+export const VERSION_FILE = "VERSION";
+const VERSION_PATTERN = /^v\d+\.\d+\.\d+$/;
+export function readDeployedVersion(dir = import.meta.dir): string | null {
+  let fd: number | undefined;
+  try {
+    const file = join(dir, VERSION_FILE);
+    if (!lstatSync(file).isFile()) return null;
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const buf = Buffer.alloc(65);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n > 64) return null;
+    const text = buf.subarray(0, n).toString("utf8").replace(/\r?\n$/, "");
+    return VERSION_PATTERN.test(text) ? text : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 if (import.meta.main) {
   const port = Number(process.env.PORT || 4317);
   let entries = discover(),
@@ -236,6 +260,11 @@ if (import.meta.main) {
       )
         return new Response(null, { status: 403 });
       if (pathname === "/favicon.ico") return new Response(null, { status: 204 });
+      if (pathname === "/api/version")
+        return Response.json(
+          { version: readDeployedVersion() },
+          { headers: { "Cache-Control": "no-store" } },
+        );
       if (pathname === "/api/board")
         try {
           if (Date.now() - checked > 5000) {
