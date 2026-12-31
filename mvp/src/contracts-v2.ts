@@ -49,7 +49,8 @@ export type ContractErrorCode =
   | "STALE_VERSION"
   | "SELF_REVIEW"
   | "NOT_ACCEPTED"
-  | "OUTCOME_CONFLICT";
+  | "OUTCOME_CONFLICT"
+  | "SCOPE_MISMATCH";
 
 export class ContractError extends Error {
   readonly code: ContractErrorCode;

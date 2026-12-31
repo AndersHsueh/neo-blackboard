@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import type { Board } from "./board";
+import { sealMemoryInTx } from "./handover";
 import { name } from "./contracts";
 import { ContractError, type Appointment, type Capability } from "./contracts-v2";
 import type { ActivePeer, MemberRecord, MemberScope, Membership } from "./neo/membership";
@@ -925,6 +926,7 @@ export class ClientRegistry {
         auth.employee,
         auth.session,
       );
+      sealMemoryInTx(this.store, this.project, this.org, auth.employee, auth.employee, "client.leave", now, { force: true });
       this.store.record("client.leave", auth.employee, auth.credentialId);
     });
     return { employee: auth.employee, credentialId: auth.credentialId };

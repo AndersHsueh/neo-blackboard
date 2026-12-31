@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${NEO_SOURCE_DIR:-}" ]]; then
+  checkout="$(dirname "$0")/../../../neo"
+  if [[ -f "$checkout/src/project.ts" && -d "$checkout/node_modules" ]]; then
+    export NEO_SOURCE_DIR="$(cd "$checkout" && pwd -P)"
+  fi
+fi
+cd "$(dirname "$0")/.."
+exec bun test test-case/handover.test.ts

@@ -4,6 +4,7 @@ import { isGoalCommand, goalProtocol, type Goals } from "../goals";
 import { Board } from "../board";
 import { ContractError } from "../contracts-v2";
 import type { ActivePeer, Membership } from "./membership";
+import { formatWakeSummary } from "../handover";
 import type { Job } from "../types";
 
 export async function neoMailbox() {
@@ -148,28 +149,38 @@ export class Room {
         this.board.control(p.employee, "active");
         this.log("成员上线", p.employee, p.role + "#" + p.generation, p.session);
       }
-      const handoverKey = p.employee + ":" + p.role + "#" + p.generation;
-      if (!this.deliveredHandovers.has(handoverKey)) {
+      const byRoleGen = new Map<string, typeof ms extends never ? never : ReturnType<Membership["handoverFor"]>>();
+      for (const h of ms.handoverFor(p.employee)) {
+        const rg = h.role + "#" + h.generation;
+        const list = byRoleGen.get(rg) ?? [];
+        list.push(h);
+        byRoleGen.set(rg, list);
+      }
+      for (const [rg, entries] of byRoleGen) {
+        const handoverKey = p.employee + ":" + rg;
+        if (this.deliveredHandovers.has(handoverKey)) continue;
         this.deliveredHandovers.add(handoverKey);
-        const handover = ms.handoverFor(p.employee);
-        if (handover.length) {
-          const body = handover
-            .map(
-              (h) =>
-                "[" +
-                h.role +
-                "] " +
-                h.title +
-                "：" +
-                h.summary +
-                (h.artifact ? " (" + h.artifact + ")" : ""),
-            )
-            .join("\n");
-          this.notify(
-            p.session,
-            "岗位 " + p.role + " 授权交接内容（仅限本岗位授权范围）\n" + body,
-          );
-        }
+        const roleName = entries[0]!.role;
+        const body = entries
+          .map(
+            (h) =>
+              "[" +
+              h.role +
+              "] " +
+              h.title +
+              "：" +
+              h.summary +
+              (h.artifact ? " (" + h.artifact + ")" : ""),
+          )
+          .join("\n");
+        this.notify(
+          p.session,
+          "岗位 " + roleName + " 授权交接内容（仅限本岗位授权范围）\n" + body,
+        );
+      }
+      if (fresh) {
+        const wakeSummary = formatWakeSummary(this.board.storeHandle(), ms.project, ms.org, p.employee);
+        if (wakeSummary) this.notify(p.session, wakeSummary);
       }
     }
     for (const s of [...this.members.keys()]) {

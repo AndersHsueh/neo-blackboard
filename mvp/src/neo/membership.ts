@@ -2,6 +2,7 @@ import { name } from "../contracts";
 import { ContractError, type Appointment } from "../contracts-v2";
 import type { Board } from "../board";
 import { BOARD_MEMBERSHIP_SCHEMA_VERSION, BOARD_RECRUITMENT_SCHEMA_VERSION, migrationCommand, type Store } from "../storage";
+import { appendHandoverChecklistInTx, sealMemoryInTx } from "../handover";
 
 export interface MemberScope {
   read: string[];
@@ -488,6 +489,7 @@ export class Membership {
           from,
         );
         fromNext = { read: [], publish: [] };
+        sealMemoryInTx(this.store, this.project, this.org, from, host, "transfer:" + role, at);
       } else if (this.hasRoleStates()) {
         const union = this.activeRoleUnionScope(from, remaining);
         fromNext = union.scope;
@@ -546,6 +548,17 @@ export class Membership {
           at,
         );
       }
+      appendHandoverChecklistInTx(this.store, {
+        project: this.project,
+        org: this.org,
+        role,
+        fromAgent: from,
+        toAgent: to,
+        toGeneration: next.generation,
+        authorizedBy: host,
+        reason: "transfer",
+        now: at,
+      });
       this.store.record(
         "member.transfer",
         to,
@@ -649,6 +662,7 @@ export class Membership {
           this.org,
           employee,
         );
+        sealMemoryInTx(this.store, this.project, this.org, employee, host, reason, this.clock());
       } else if (this.hasRoleStates()) {
         const union = this.activeRoleUnionScope(employee, remaining);
         nextScope = union.scope;

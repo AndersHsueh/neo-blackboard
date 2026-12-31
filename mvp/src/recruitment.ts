@@ -8,6 +8,7 @@ import {
   type Store,
 } from "./storage";
 import type { Fact, Mode } from "./types";
+import { appendHandoverChecklistInTx, handoverJobsByRole, sealMemoryInTx } from "./handover";
 
 export type PostingStatus =
   | "open"
@@ -2022,6 +2023,7 @@ export class Recruitment {
           );
           nextGrant = { read: [], publish: [] };
           nextMode = "offline";
+          sealMemoryInTx(this.store, this.project, this.org, employee, host, reason, now);
         } else if (union.activeRoles.length === 0) {
           this.store.run(
             "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
@@ -2160,6 +2162,39 @@ export class Recruitment {
             host,
             now,
           );
+        }
+        const succLiveNow = this.liveAppointments().filter((a) => a.agent === handoverTo);
+        const jobsByRole = handoverJobsByRole(this.store, {
+          project: this.project,
+          org: this.org,
+          targetRoles: liveTargets.map((t) => t.role),
+          jobs: jobsToMove,
+          roleRead: Object.fromEntries(
+            liveTargets.map((t) => {
+              const st = stateByRole.get(t.role);
+              return [t.role, st ? (JSON.parse(st.read_topics) as string[]) : empFallbackRead];
+            }),
+          ),
+        });
+        for (const t of liveTargets) {
+          const targetAppt = succLiveNow.find((a) => a.role === t.role) ?? successorAppt;
+          const roleAttempts = reassignedAttempts
+            .filter((a) => a.role === t.role)
+            .map((a) => ({ attemptId: a.attemptId, action: a.action, leaseUntil: a.leaseUntil }));
+          appendHandoverChecklistInTx(this.store, {
+            project: this.project,
+            org: this.org,
+            role: targetAppt.role,
+            knowledgeRole: t.role,
+            fromAgent: employee,
+            toAgent: handoverTo,
+            toGeneration: targetAppt.generation,
+            authorizedBy: host,
+            reason,
+            now,
+            jobs: jobsByRole.get(t.role) ?? [],
+            attempts: roleAttempts,
+          });
         }
       }
 

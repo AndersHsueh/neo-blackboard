@@ -310,6 +310,43 @@ const migrations: string[] = [
   CREATE INDEX IF NOT EXISTS client_credentials_session
     ON client_credentials(project, org, session);
 `,
+  // v9 -> v10: layered knowledge bindings and personal memory seals (#11). v1..v9 never change.
+  `
+  CREATE TABLE IF NOT EXISTS knowledge_bindings(
+    proposal_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('project','role')),
+    role TEXT,
+    page TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    supersedes TEXT,
+    digest TEXT NOT NULL,
+    source TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    proposed_by TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    approved_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    file_sha256 TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_bindings_ver
+    ON knowledge_bindings(project, org, kind, COALESCE(role, ''), page, version);
+  CREATE INDEX IF NOT EXISTS knowledge_bindings_scope
+    ON knowledge_bindings(project, org, kind, role, page);
+  CREATE TABLE IF NOT EXISTS memory_seals(
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    sealed_at INTEGER,
+    sealed_by TEXT,
+    seal_reason TEXT,
+    unsealed_at INTEGER,
+    unsealed_by TEXT,
+    unseal_reason TEXT,
+    PRIMARY KEY(project, org, agent)
+  );
+`,
 ];
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
@@ -324,6 +361,8 @@ export const BOARD_SCHEDULE_SCHEMA_VERSION = 7;
 export const BOARD_RECRUITMENT_SCHEMA_VERSION = 8;
 /** Cross-client invite & credential schema (#5); reached only through an explicit Store.migrate call. */
 export const BOARD_CLIENT_SCHEMA_VERSION = 9;
+/** Layered knowledge & handover schema (#11); reached only through an explicit Store.migrate call. */
+export const BOARD_KNOWLEDGE_SCHEMA_VERSION = 10;
 /** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 

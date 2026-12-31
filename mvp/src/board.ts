@@ -10,7 +10,7 @@ import type {
   UsageReceipt,
 } from "./types";
 import { CostLedger, TurnReceipts, costLedgerPath } from "./cost";
-import { Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
+import { BOARD_KNOWLEDGE_SCHEMA_VERSION, Store, type MigrateOptions, type Options as StoreOptions } from "./storage";
 import { ContractsV2 } from "./contracts-v2";
 import { append, name, normalizeGrant, principal } from "./contracts";
 import * as router from "./router";
@@ -413,6 +413,16 @@ export class Board {
   }
   checkpoint(agent: string): string | null {
     principal(this.s, agent);
+    if (
+      this.s.schemaVersion >= BOARD_KNOWLEDGE_SCHEMA_VERSION &&
+      this.s.one(
+        "SELECT 1 FROM memory_seals WHERE project=? AND agent=? AND sealed_at IS NOT NULL",
+        this.project,
+        agent,
+      )
+    ) {
+      return null;
+    }
     return (
       this.s.one<{ path: string }>(
         "SELECT path FROM checkpoints WHERE project=? AND agent=?",

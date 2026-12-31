@@ -113,15 +113,15 @@ function makeV9Board(dir: string, filename: string, project: string) {
   const init = new Board(path, project);
   expect(init.schemaVersion).toBe(4);
   init.close();
-  const mig = Board.migrate(path);
-  expect(mig.to).toBe(BOARD_SCHEMA_VERSION);
+  const mig = Board.migrate(path, { to: 9 });
+  expect(mig.to).toBe(9);
   return { path, board: new Board(path, project) };
 }
 
 test("schema v9 stepwise migration from v8, fail-closed v8 Store, default open stays v4, and v9->v4 rollbacks", () => {
   expect(BOARD_DEFAULT_SCHEMA_VERSION).toBe(4);
   expect(BOARD_CLIENT_SCHEMA_VERSION).toBe(9);
-  expect(BOARD_SCHEMA_VERSION).toBe(9);
+  expect(BOARD_SCHEMA_VERSION).toBeGreaterThanOrEqual(9);
 
   const dir = mkdtempSync(join(tmpdir(), "nb-i5-v9-"));
   try {
@@ -168,7 +168,7 @@ test("schema v9 stepwise migration from v8, fail-closed v8 Store, default open s
     expect(version(v8Path)).toBe(8);
 
     // 3. Single-step v8 -> v9 via migrate.ts creates .v8.bak and v9 tables.
-    const up9 = runScript("migrate.ts", ["upgrade", v8Path]);
+    const up9 = runScript("migrate.ts", ["upgrade", v8Path, "--to", "9"]);
     expect(up9.code).toBe(0);
     expect(JSON.parse(up9.out)).toMatchObject({
       from: 8,
@@ -184,12 +184,12 @@ test("schema v9 stepwise migration from v8, fail-closed v8 Store, default open s
 
     // Repeat upgrade is idempotent; v8 Store refuses to open v9 (fail-closed).
     const snap8 = readFileSync(v8Path + ".v8.bak");
-    expect(Board.migrate(v8Path)).toEqual({ from: 9, to: 9, migrated: false, backup: null });
+    expect(Board.migrate(v8Path, { to: 9 })).toEqual({ from: 9, to: 9, migrated: false, backup: null });
     expect(readFileSync(v8Path + ".v8.bak").equals(snap8)).toBe(true);
     expect(() => new V8.Store(v8Path, "alpha", {})).toThrow("unsupported schema version");
 
     // 4. Stepwise v4 -> v5 -> v6 -> v7 -> v8 -> v9 and stepwise rollback v9 -> v8 -> v7 -> v6 -> v5 -> v4.
-    const step = runScript("migrate.ts", ["upgrade", v4Path]);
+    const step = runScript("migrate.ts", ["upgrade", v4Path, "--to", "9"]);
     expect(step.code).toBe(0);
     expect(JSON.parse(step.out)).toMatchObject({ from: 4, to: 9, migrated: true });
     expect(version(v4Path)).toBe(9);
