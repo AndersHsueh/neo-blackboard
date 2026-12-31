@@ -591,20 +591,50 @@ function drainTasks(board: Board, agent: string) {
 test("deferred work tasks are rebuilt from board after the notify sidecar is deleted", () => {
   const dir = mkdtempSync(join(tmpdir(), "notify-rebuild-"));
   try {
-    const { board, sidecar, ids } = deferredTasks(dir, "rebuild");
+    // The backoff after a member_queue deferral is 1ms here, and on Linux the first
+    // claim after reopening already takes longer than that. A wall clock would let the
+    // backoff expire before the sidecar can be inspected, and the flush inside that
+    // claim rewrites the pending reason from "backoff" to "member_queue". A manual
+    // clock keeps the backoff pending until the test advances it.
+    const clock = virtual();
+    const policy = { memberQueue: 1, backoffMs: 1, maxBackoffMs: 1, now: clock.now };
+    const dbPath = join(dir, "rebuild.sqlite");
+    const board = new Board(dbPath, "rebuild", { notify: policy });
+    board.register({ agent: "host", read: ["room"], publish: ["room"] });
+    board.register({ agent: "dev", read: ["room"], publish: ["room"] });
+    board.subscribe({ agent: "dev", name: "task", all: [{ topic: "room", type: "task" }] });
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++)
+      ids.push(board.publish("host", { topic: "room", type: "task", summary: "task " + i }, "t" + i).id);
+    board.dispatch(64);
+    const sidecar = notifyStorePath(dbPath);
     try {
       expect(board.bufferedNotifications("dev").map((r) => r.event).sort()).toEqual(ids.slice(1).sort());
     } finally {
       board.close();
     }
     removeSidecar(sidecar);
-    const reopened = new Board(join(dir, "rebuild.sqlite"), "rebuild", {
-      notify: { memberQueue: 1, backoffMs: 1, maxBackoffMs: 1 },
-    });
+    const reopened = new Board(dbPath, "rebuild", { notify: policy });
     try {
       // Opening alone does not recreate a missing sidecar.
       expect(existsSync(sidecar)).toBe(false);
-      const got = drainTasks(reopened, "dev");
+      // Rebuilding enqueues the first task and defers the other three, and deferring
+      // because of member_queue starts the member backoff. While the backoff lasts,
+      // flush will not release them, so a drain that finishes inside that window sees
+      // only the first task. Claim once, check that the other three were rebuilt and
+      // are waiting in the sidecar, then advance past the backoff and collect the rest.
+      const first = reopened.claim("dev");
+      expect(first).not.toBeNull();
+      const got = first!.inputs.map((f) => f.id);
+      reopened.complete(first!);
+      const waiting = reopened.bufferedNotifications("dev");
+      expect(waiting.map((r) => r.event).sort()).toEqual(ids.filter((id) => !got.includes(id)).sort());
+      expect(waiting.map((r) => r.reason)).toEqual(["backoff", "backoff", "backoff"]);
+      expect(reopened.claim("dev")).toBeNull();
+      for (let i = 0; i < 60 && got.length < ids.length; i++) {
+        clock.advance(1);
+        got.push(...drainTasks(reopened, "dev"));
+      }
       expect(got.sort()).toEqual([...ids].sort());
       expect(new Set(got).size).toBe(4);
       expect(existsSync(sidecar)).toBe(true);
