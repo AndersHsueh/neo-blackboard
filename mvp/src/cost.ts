@@ -880,13 +880,35 @@ export class CostLedger {
           );
         const { account } = this.state();
         const totals = this.totals();
-        if (totals.settled + totals.held > account.fee_limit_micro) {
+        const committed = totals.settled + totals.held;
+        // A single call that cost more than its reservation pauses the project until
+        // the operator handles it, even when the project total is still within the limit.
+        const callOverrun = actual > row.reserved_micro;
+        if (callOverrun || committed > account.fee_limit_micro) {
           this.db
             .query(
               "UPDATE cost_account SET paused=1,pause_reason='overrun' WHERE project=?",
             )
             .run(this.project);
-          this.alert("overrun", "settled cost exceeded fee limit");
+          this.alert(
+            "overrun",
+            callOverrun
+              ? "settled cost exceeded its reservation"
+              : "settled cost exceeded fee limit",
+          );
+        }
+        // Reaching the fee limit exactly exhausts the budget: pause and alert now,
+        // not on the next reservation. An overrun pause keeps its reason so that
+        // reconciliation never lifts it automatically.
+        if (committed >= account.fee_limit_micro) {
+          if (account.paused && account.pause_reason !== "exhausted") {
+            this.alert("exhausted", "fee limit reached");
+          } else if (callOverrun || committed > account.fee_limit_micro) {
+            this.db.query("UPDATE cost_account SET paused=1 WHERE project=?").run(this.project);
+            this.alert("exhausted", "fee limit reached");
+          } else {
+            this.pause("fee limit reached");
+          }
         }
         return {
           state: "settled",

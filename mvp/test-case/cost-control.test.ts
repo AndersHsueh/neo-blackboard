@@ -1976,3 +1976,126 @@ test("25. manual resolution above the fee limit pauses inference and records an 
     rmSync(g.dir, { recursive: true, force: true });
   }
 });
+
+test("26. settling exactly to the fee limit pauses immediately with an exhausted alert and denies the next reservation", () => {
+  const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 10_000 });
+  try {
+    const first = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!first.ok) throw Error("unreachable");
+    expect(first.reservedMicroUSD).toBe(10_000);
+    // 1,000 * 2 + 1,000 * 8 = 10,000 microUSD: exactly the fee limit.
+    const settled = f.ledger.settle(first.id, { promptTokens: 1_000, completionTokens: 1_000 });
+    expect(settled?.actualMicroUSD).toBe(10_000);
+    expect(f.ledger.summary().spentMicroUSD).toBe(10_000);
+    expect(f.ledger.summary().remainingMicroUSD).toBe(0);
+    expect(f.ledger.isPaused()).toBe(true);
+    expect(f.board.inferencePaused()).toBe(true);
+    expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(1);
+    expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "exhausted",
+    });
+    const next = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    expect(next.ok).toBe(false);
+    if (!next.ok) expect(next.paused).toBe(true);
+    expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(1);
+
+    // A board job waiting for dispatch stays ready (paused), never dead, and resumes after topup.
+    f.publish("after-exact-exhaustion");
+    expect(f.board.claim("worker")).toBeNull();
+    expect(f.board.status().jobs.map((j) => j.state)).toEqual(["ready"]);
+    f.board.costDecision("operator", "topup", { addFeeMicroUSD: 10_000 });
+    expect(f.board.inferencePaused()).toBe(false);
+    const resumed = f.board.claim("worker")!;
+    expect(resumed).not.toBeNull();
+    expect(f.ledger.claimEntry(resumed.id, resumed.attempt)?.state).toBe("reserved");
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("27. a single call costing more than its reservation alerts overrun and pauses until the operator acts, for advisor and main calls", () => {
+  // Advisor reserved 1,000 microUSD, actual 110 * 10 = 1,100 microUSD; cumulative stays below the limit.
+  const f = recoveryFixture({
+    advisorMaxCallMicroUSD: 1_000,
+    maxCalls: 6,
+    maxCallMicroUSD: 10_000,
+    feeLimitMicroUSD: 100_000,
+  });
+  try {
+    f.publish("advisor-overrun");
+    const job = f.board.claim("worker")!;
+    expect(job).not.toBeNull();
+    const ctx = f.board.turn(job);
+    ctx.reserveAdvisor?.();
+    const advisor = f.ledger.advisorEntry(job.id, job.attempt)!;
+    expect(f.ledger.entries().find((e) => e.id === advisor.id)?.reservedMicroUSD).toBe(1_000);
+    ctx.reportUsage?.({
+      promptTokens: 100,
+      completionTokens: 50,
+      advisorUsage: { promptTokens: 110, completionTokens: 0 },
+    });
+    expect(f.board.complete(job, { topic: "out", type: "done", summary: "advisor overrun" })).toBe(true);
+    const advisorRow = f.ledger.entries().find((e) => e.id === advisor.id)!;
+    expect([advisorRow.state, advisorRow.actualMicroUSD]).toEqual(["settled", 1_100]);
+    expect(f.ledger.summary().spentMicroUSD).toBeLessThan(100_000);
+    expect(f.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+    expect(f.ledger.isPaused()).toBe(true);
+    expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "overrun",
+    });
+
+    // Later calls are not approved while paused; the waiting job stays ready, never dead.
+    expect(f.ledger.reserve({ agent: "standalone", kind: "subtask" }).ok).toBe(false);
+    f.publish("after-advisor-overrun");
+    expect(f.board.claim("worker")).toBeNull();
+    expect(f.board.status().jobs.find((j) => j.id !== job.id)?.state).toBe("ready");
+    f.board.reconcileCost();
+    expect(f.ledger.isPaused()).toBe(true);
+    expect(f.board.status().jobs.find((j) => j.id !== job.id)?.state).toBe("ready");
+
+    // Operator handles the overrun pause.
+    f.board.costDecision("operator", "resume");
+    expect(f.board.inferencePaused()).toBe(false);
+    const resumed = f.board.claim("worker")!;
+    expect(resumed).not.toBeNull();
+    expect(resumed.id).not.toBe(job.id);
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+
+  // Ordinary inference: reserved 10,000, actual 1,000 * 2 + 1,500 * 8 = 14,000; cumulative below the limit.
+  const g = recoveryFixture({ maxCalls: 6, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 100_000 });
+  try {
+    const call = g.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!call.ok) throw Error("unreachable");
+    const settled = g.ledger.settle(call.id, { promptTokens: 1_000, completionTokens: 1_500 });
+    expect(settled?.actualMicroUSD).toBe(14_000);
+    expect(settled?.overrunMicroUSD).toBe(4_000);
+    expect(g.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+    expect(g.ledger.isPaused()).toBe(true);
+    expect(sqlGet(g.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "overrun",
+    });
+    // Settling again is idempotent and does not duplicate the alert.
+    g.ledger.settle(call.id, { promptTokens: 1_000, completionTokens: 1_500 });
+    expect(g.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+    const denied = g.ledger.reserve({ agent: "worker", kind: "primary" });
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.reason).toBe("inference paused");
+
+    g.publish("after-main-overrun");
+    expect(g.board.claim("worker")).toBeNull();
+    expect(g.board.status().jobs.map((j) => j.state)).toEqual(["ready"]);
+    g.board.costDecision("operator", "topup", { addFeeMicroUSD: 10_000 });
+    expect(g.board.inferencePaused()).toBe(false);
+    expect(g.board.claim("worker")).not.toBeNull();
+  } finally {
+    tryClean(g);
+    rmSync(g.dir, { recursive: true, force: true });
+  }
+});
