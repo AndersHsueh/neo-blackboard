@@ -1938,13 +1938,19 @@ test("24. reconciliation marks an unreserved job dead only when its lease expire
 });
 
 test("25. manual resolution above the fee limit pauses inference and records an overrun alert", () => {
-  const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 15_000 });
+  // Reserve the full fee limit so resolving exactly 15,000 exhausts the budget without a single-call overrun.
+  const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 15_000, feeLimitMicroUSD: 15_000 });
   try {
     const first = f.ledger.reserve({ agent: "worker", kind: "primary" });
     if (!first.ok) throw Error("unreachable");
     f.ledger.settle(first.id, null);
     f.ledger.decide("operator", "resolve", { id: first.id, actualMicroUSD: 15_000 });
-    expect(f.ledger.isPaused()).toBe(false);
+    expect(f.ledger.isPaused()).toBe(true);
+    expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "exhausted",
+    });
+    expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(1);
     expect(f.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(0);
 
     // Use another fixture because the first settlement consumed the full fee limit.
@@ -2094,6 +2100,126 @@ test("27. a single call costing more than its reservation alerts overrun and pau
     g.board.costDecision("operator", "topup", { addFeeMicroUSD: 10_000 });
     expect(g.board.inferencePaused()).toBe(false);
     expect(g.board.claim("worker")).not.toBeNull();
+  } finally {
+    tryClean(g);
+    rmSync(g.dir, { recursive: true, force: true });
+  }
+});
+
+test("28. manual resolution above the entry's reservation alerts overrun and pauses until the operator resumes", () => {
+  const f = recoveryFixture({
+    advisorMaxCallMicroUSD: 1_000,
+    maxCalls: 6,
+    maxCallMicroUSD: 10_000,
+    feeLimitMicroUSD: 100_000,
+  });
+  try {
+    // Another entry with a larger reservation stays open, so the check must use this entry's own reservation.
+    const other = f.ledger.reserve({ agent: "other", kind: "primary" });
+    if (!other.ok) throw Error("unreachable");
+    const pending = f.ledger.reserve({ agent: "worker", kind: "advisor", explicit: true });
+    if (!pending.ok) throw Error("unreachable");
+    expect(pending.reservedMicroUSD).toBe(1_000);
+    f.ledger.settle(pending.id, null);
+    expect(f.ledger.isPaused()).toBe(false);
+
+    const summary = f.board.costDecision("operator", "resolve", {
+      id: pending.id,
+      actualMicroUSD: 1_100,
+    });
+    expect(summary.spentMicroUSD).toBe(1_100);
+    expect(summary.committedMicroUSD).toBeLessThan(100_000);
+    expect(summary.paused).toBe(true);
+    expect(f.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+    expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(0);
+    expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "overrun",
+    });
+
+    const denied = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.reason).toBe("inference paused");
+    f.publish("after-manual-overrun");
+    expect(f.board.claim("worker")).toBeNull();
+    f.board.reconcileCost();
+    expect(f.board.inferencePaused()).toBe(true);
+    expect(f.board.status().jobs.map((j) => j.state)).toEqual(["ready"]);
+
+    f.board.costDecision("operator", "resume");
+    expect(f.board.inferencePaused()).toBe(false);
+    const next = f.ledger.reserve({ agent: "standalone", kind: "subtask" });
+    expect(next.ok).toBe(true);
+    expect(f.board.claim("worker")).not.toBeNull();
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("29. manual resolution above its reservation keeps the overrun pause when the total reaches the fee limit", () => {
+  for (const actual of [15_000, 16_000]) {
+    const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 15_000 });
+    try {
+      const pending = f.ledger.reserve({ agent: "worker", kind: "primary" });
+      if (!pending.ok) throw Error("unreachable");
+      expect(pending.reservedMicroUSD).toBe(10_000);
+      f.ledger.settle(pending.id, null);
+      const summary = f.ledger.decide("operator", "resolve", { id: pending.id, actualMicroUSD: actual });
+      expect(summary.paused).toBe(true);
+      expect(summary.spentMicroUSD).toBe(actual);
+      expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+        paused: 1,
+        pause_reason: "overrun",
+      });
+      expect(f.ledger.alerts().filter((a) => a.kind === "overrun")).toHaveLength(1);
+      expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(1);
+      f.board.reconcileCost();
+      expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+        paused: 1,
+        pause_reason: "overrun",
+      });
+      expect(f.ledger.reserve({ agent: "worker", kind: "primary" }).ok).toBe(false);
+    } finally {
+      tryClean(f);
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("30. manual resolution equal to its reservation below the fee limit does not pause; later manual exhaustion does", () => {
+  const f = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 15_000 });
+  try {
+    const first = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!first.ok) throw Error("unreachable");
+    f.ledger.settle(first.id, null);
+    f.ledger.decide("operator", "resolve", { id: first.id, actualMicroUSD: 5_000 });
+    expect(f.ledger.isPaused()).toBe(false);
+
+    const second = f.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!second.ok) throw Error("unreachable");
+    expect(second.reservedMicroUSD).toBe(10_000);
+    expect(f.ledger.isPaused()).toBe(false);
+    f.ledger.settle(second.id, null);
+    f.ledger.decide("operator", "resolve", { id: second.id, actualMicroUSD: 10_000 });
+    expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+      paused: 1,
+      pause_reason: "exhausted",
+    });
+    expect(f.ledger.alerts().map((a) => a.kind)).toEqual(["exhausted"]);
+  } finally {
+    tryClean(f);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+
+  const g = recoveryFixture({ maxCalls: 5, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 50_000 });
+  try {
+    const pending = g.ledger.reserve({ agent: "worker", kind: "primary" });
+    if (!pending.ok) throw Error("unreachable");
+    g.ledger.settle(pending.id, null);
+    g.ledger.decide("operator", "resolve", { id: pending.id, actualMicroUSD: pending.reservedMicroUSD });
+    expect(g.ledger.isPaused()).toBe(false);
+    expect(g.ledger.alerts()).toHaveLength(0);
   } finally {
     tryClean(g);
     rmSync(g.dir, { recursive: true, force: true });
