@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -425,7 +426,7 @@ test("independent notify.sqlite keeps board schema at v4, enforces its own versi
     }
 
     // Verify board.sqlite itself has NO notify_* tables and NO jobs.priority column.
-    const mainDb = new Database(dbPath, { readonly: true });
+    const mainDb = openReadOnlyDatabase(dbPath);
     try {
       const mainTables = (
         mainDb.query("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]

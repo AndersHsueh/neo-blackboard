@@ -1,5 +1,5 @@
 // Read-only audit of dedicated experiment rooms. No model calls, prompts or private transcripts exported.
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { join } from "node:path";
 import { readFileSync, readdirSync } from "node:fs";
 import { Goals } from "../src/goals";
@@ -11,7 +11,7 @@ const p = projectById(id);
 const room = join(p.stateDir, "rooms", "Board");
 const goal = JSON.parse(Goals.inspect(join(room, "goals.sqlite"), id));
 assert.equal(goal.state, "SUCCEEDED");
-const db = new Database(join(room, "board.sqlite"), { readonly: true });
+const db = openReadOnlyDatabase(join(room, "board.sqlite"));
 const facts = db
   .query<{ fact: string }, [string]>("SELECT fact FROM events WHERE project=? ORDER BY seq")
   .all(id)
@@ -78,7 +78,7 @@ const tasks = goal.tasks.map((t: any) => {
     verification: t.review.verification,
   };
 });
-const journal = new Database(join(room, "goals.sqlite"), { readonly: true });
+const journal = openReadOnlyDatabase(join(room, "goals.sqlite"));
 const timeline = journal
   .query(
     "SELECT at,actor,substr(command,1,instr(command,' ')-1) action FROM goal_commands ORDER BY rowid",

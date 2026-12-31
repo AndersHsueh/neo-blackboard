@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -34,7 +35,7 @@ function cli(...args: string[]) {
 }
 
 function version(path: string) {
-  const db = new Database(path, { readonly: true, strict: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     return (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
   } finally {
@@ -43,7 +44,7 @@ function version(path: string) {
 }
 
 function tables(path: string) {
-  const db = new Database(path, { readonly: true, strict: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     return (
       db
@@ -56,7 +57,7 @@ function tables(path: string) {
 }
 
 function schemaDump(path: string) {
-  const db = new Database(path, { readonly: true, strict: true });
+  const db = openReadOnlyDatabase(path, { strict: true });
   try {
     return db
       .query(
@@ -1217,7 +1218,7 @@ test("schedule-host CLI shuts down after a tick that is waiting for the database
     expect(code).toBe(0);
     expect(err.state.text).toBe("");
     expect(alive(child.pid)).toBe(false);
-    const db = new Database(path, { readonly: true, strict: true });
+    const db = openReadOnlyDatabase(path, { strict: true });
     try {
       expect(db.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
     } finally {

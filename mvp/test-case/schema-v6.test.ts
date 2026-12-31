@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -20,7 +20,7 @@ function cli(...args: string[]) {
 }
 
 function version(path: string) {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path);
   try {
     return (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
   } finally {
@@ -29,7 +29,7 @@ function version(path: string) {
 }
 
 function tables(path: string) {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path);
   try {
     return (
       db.query("SELECT name FROM sqlite_master WHERE type IN ('table','index') ORDER BY name").all() as {
@@ -42,7 +42,7 @@ function tables(path: string) {
 }
 
 function schemaDump(path: string) {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path);
   try {
     return db.query("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").all();
   } finally {

@@ -20,7 +20,11 @@ function isCantOpen(error: unknown): boolean {
  *
  * In that case fall back to a read-write connection that cannot create the file
  * (SQLITE_OPEN_READWRITE without CREATE), which lets SQLite create the sidecars,
- * and set PRAGMA query_only so the connection still rejects every write.
+ * and set PRAGMA query_only=ON. query_only makes SQLite reject ordinary writes
+ * (INSERT/UPDATE/DELETE/DDL, and PRAGMA user_version), but it does not block every
+ * write: PRAGMA journal_mode=DELETE still succeeds and rewrites the main file's
+ * header, and PRAGMA query_only=OFF succeeds and lifts the restriction. The
+ * fallback relies on callers only issuing reads.
  * If the fallback also fails (for example the directory is not writable), the
  * original read-only error is rethrown.
  */

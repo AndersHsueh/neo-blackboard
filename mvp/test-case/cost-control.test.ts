@@ -20,6 +20,7 @@ import {
 import { neoHandler } from "../src/process";
 import { Runtime } from "../src/runtime";
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { BOARD_DEFAULT_SCHEMA_VERSION, Store } from "../src/storage";
 import { COST_SCHEMA_VERSION, CostStoreError } from "../src/cost-schema";
 
@@ -841,7 +842,7 @@ function sqlRun(path: string, sql: string) {
   }
 }
 function sqlGet<T>(path: string, sql: string): T {
-  const db = new Database(path, { readonly: true });
+  const db = openReadOnlyDatabase(path);
   try {
     return db.query(sql).get() as T;
   } finally {
