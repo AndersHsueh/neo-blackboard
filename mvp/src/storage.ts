@@ -272,6 +272,44 @@ const migrations: string[] = [
     ON b.project = a.project AND b.org = a.org AND b.agent = a.agent
   WHERE a.revoked_at IS NULL;
 `,
+  // v8 -> v9: cross-client invites and credentials (#5). v1..v8 never change.
+  `
+  CREATE TABLE IF NOT EXISTS client_invites(
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    role TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    revoked_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS client_invites_lookup
+    ON client_invites(project, org, employee, state);
+  CREATE TABLE IF NOT EXISTS client_credentials(
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    session TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    cursor_seq INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    revoked_reason TEXT
+  );
+  CREATE INDEX IF NOT EXISTS client_credentials_member
+    ON client_credentials(project, org, employee, revoked_at);
+  CREATE INDEX IF NOT EXISTS client_credentials_session
+    ON client_credentials(project, org, session);
+`,
 ];
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
@@ -284,6 +322,8 @@ export const BOARD_MEMBERSHIP_SCHEMA_VERSION = 6;
 export const BOARD_SCHEDULE_SCHEMA_VERSION = 7;
 /** Recruitment schema (#4); reached only through an explicit Store.migrate call. */
 export const BOARD_RECRUITMENT_SCHEMA_VERSION = 8;
+/** Cross-client invite & credential schema (#5); reached only through an explicit Store.migrate call. */
+export const BOARD_CLIENT_SCHEMA_VERSION = 9;
 /** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 

@@ -8,7 +8,7 @@ const usage = [
   "  bun mvp/migrate.ts status <dbPath>",
   "  bun mvp/migrate.ts upgrade <dbPath> [--to <version>] [--backup <file>]",
   "  bun mvp/migrate.ts rollback <dbPath> (--backup <file> | --to <version>)",
-  "upgrade 默认按步升级到最新 schema v" + BOARD_SCHEMA_VERSION + "（v4 -> v5 -> v6 -> v7 -> v8），每一步迁移前生成 <dbPath>.v<当前版本>.bak 快照。",
+  "upgrade 默认按步升级到最新 schema v" + BOARD_SCHEMA_VERSION + "（v4 -> v5 -> v6 -> v7 -> v8 -> v9），每一步迁移前生成 <dbPath>.v<当前版本>.bak 快照。",
   "--to 指定目标版本，例如 --to 5 只升级到 v5；--backup 指定起始版本那一步的快照文件。",
   "rollback 用 --backup 指定的快照恢复；或用 --to <version> 恢复 <dbPath>.v<version>.bak（例如 v7 --to 6 退到 v6，v7 --to 4 退到 v4）。",
   "若存在 <dbPath>.cost.sqlite，备份会同时保存为 <备份文件>.cost，回退时一并恢复。",

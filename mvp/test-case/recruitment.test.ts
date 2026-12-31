@@ -109,7 +109,7 @@ test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open s
 
   expect(BOARD_DEFAULT_SCHEMA_VERSION).toBe(4);
   expect(BOARD_RECRUITMENT_SCHEMA_VERSION).toBe(8);
-  expect(BOARD_SCHEMA_VERSION).toBe(8);
+  expect(BOARD_SCHEMA_VERSION).toBeGreaterThanOrEqual(8);
 
   const dir = mkdtempSync(join(tmpdir(), "recruitment-schema-v8-"));
   try {
@@ -149,7 +149,7 @@ test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open s
     }
 
     // CLI upgrade v7 -> v8 alone creates .v7.bak and v8 tables.
-    const up8 = cli("upgrade", v7Path);
+    const up8 = cli("upgrade", v7Path, "--to", "8");
     expect(up8.code).toBe(0);
     expect(JSON.parse(up8.out)).toMatchObject({
       from: 7,
@@ -170,12 +170,12 @@ test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open s
 
     // Repeat upgrade is idempotent; v7 Store refuses to open v8 (fail-closed).
     const snap7 = readFileSync(v7Path + ".v7.bak");
-    expect(Board.migrate(v7Path)).toEqual({ from: 8, to: 8, migrated: false, backup: null });
+    expect(Board.migrate(v7Path, { to: 8 })).toEqual({ from: 8, to: 8, migrated: false, backup: null });
     expect(readFileSync(v7Path + ".v7.bak").equals(snap7)).toBe(true);
     expect(() => new V7.Store(v7Path, "alpha", {})).toThrow("unsupported schema version");
 
     // Stepwise v4 -> v8 via CLI and rollbacks v8 -> v7 and v8 -> v4.
-    const step = cli("upgrade", v4Path);
+    const step = cli("upgrade", v4Path, "--to", "8");
     expect(step.code).toBe(0);
     expect(JSON.parse(step.out)).toMatchObject({ from: 4, to: 8, migrated: true });
     expect(version(v4Path)).toBe(8);
@@ -187,7 +187,7 @@ test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open s
     expect(version(v4Path)).toBe(7);
     expect(tables(v4Path)).not.toContain("recruitment_postings");
 
-    expect(cli("upgrade", v4Path).code).toBe(0);
+    expect(cli("upgrade", v4Path, "--to", "8").code).toBe(0);
     const rb4 = cli("rollback", v4Path, "--to", "4");
     expect(rb4.code).toBe(0);
     expect(version(v4Path)).toBe(4);
@@ -1459,7 +1459,7 @@ test("v7->v8 migration backfills role_states preserving permissions, v8 transfer
       b7.close();
     }
 
-    expect(Board.migrate(v7Path)).toMatchObject({ from: 7, to: 8, migrated: true });
+    expect(Board.migrate(v7Path, { to: 8 })).toMatchObject({ from: 7, to: 8, migrated: true });
     const b8 = new Board(v7Path, "alpha");
     try {
       const ms8 = new Membership(b8, "studio", "bridge");
