@@ -1487,3 +1487,218 @@ test("a host killed with SIGKILL releases the directory lock so a new host can s
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("self-probe tokens are single-use and replayed or token-shaped data cannot bypass authentication", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-selfprobe-"));
+  const { board } = makeV9Board(dir, "board.sqlite", "alpha");
+  const { Socket } = await import("node:net");
+  const { spyOn } = await import("bun:test");
+  let host: ClientHost | undefined;
+  let spy: { mockRestore(): void } | undefined;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const reg = new ClientRegistry(board, ms);
+    const sockPath = join(dir, "s", "host.sock");
+    host = new ClientHost({ board, membership: ms, socketPath: sockPath });
+
+    const captured: string[] = [];
+    const originalWrite = Socket.prototype.write;
+    spy = spyOn(Socket.prototype, "write").mockImplementation(function (this: InstanceType<typeof Socket>, ...args: any[]) {
+      if (typeof args[0] === "string" && args[0].startsWith("nb-self-probe ")) captured.push(args[0].trim());
+      return (originalWrite as any).apply(this, args);
+    } as any);
+    await host.start();
+    spy.mockRestore();
+    spy = undefined;
+
+    expect(captured.length).toBe(1);
+    const used = captured[0]!;
+    expect(used).toMatch(/^nb-self-probe [0-9a-f]{32}$/);
+    expect((host as unknown as { selfProbeToken: string | null }).selfProbeToken).toBeNull();
+
+    const exchange = (payloads: string[]) =>
+      new Promise<any[]>((resolve, reject) => {
+        const sock = createConnection(sockPath);
+        const frames: any[] = [];
+        let buf = "";
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error("timed out waiting for host response; frames=" + JSON.stringify(frames)));
+        }, 2000);
+        sock.setEncoding("utf8");
+        sock.on("connect", () => {
+          for (const payload of payloads) sock.write(payload + "\n");
+        });
+        sock.on("data", (chunk: string) => {
+          buf += chunk;
+          let idx: number;
+          while ((idx = buf.indexOf("\n")) !== -1) {
+            frames.push(JSON.parse(buf.slice(0, idx)));
+            buf = buf.slice(idx + 1);
+          }
+          if (frames.length === payloads.length) {
+            clearTimeout(timer);
+            sock.destroy();
+            resolve(frames);
+          }
+        });
+        sock.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+    const arbitrary = "nb-self-probe " + "a".repeat(32);
+    for (const candidate of [used, arbitrary, "nb-self-probe anything"]) {
+      const frames = await exchange([
+        candidate,
+        JSON.stringify({ v: 1, id: "read-no-auth", op: "read", topic: "room" }),
+        JSON.stringify({ v: 1, id: "read-probe-token", op: "read", topic: "room", token: candidate }),
+        JSON.stringify({
+          v: 1,
+          id: "publish-probe-token",
+          op: "publish",
+          topic: "room",
+          type: "note",
+          summary: "should not be published",
+          key: "self-probe-" + candidate.length,
+          token: candidate,
+        }),
+      ]);
+      expect(frames[0].ok).toBe(false);
+      expect(frames[0].error.code).toBe("INVALID_CONTRACT");
+      expect(frames[1].ok).toBe(false);
+      expect(frames[2].ok).toBe(false);
+      expect(frames[2].error.code).toBe("FORBIDDEN");
+      expect(frames[3].ok).toBe(false);
+      expect(frames[3].error.code).toBe("FORBIDDEN");
+    }
+
+    // Restarting issues a different token, and the previous one remains invalid.
+    await host.close();
+    const firstToken = used;
+    spy = spyOn(Socket.prototype, "write").mockImplementation(function (this: InstanceType<typeof Socket>, ...args: any[]) {
+      if (typeof args[0] === "string" && args[0].startsWith("nb-self-probe ")) captured.push(args[0].trim());
+      return (originalWrite as any).apply(this, args);
+    } as any);
+    await host.start();
+    spy.mockRestore();
+    spy = undefined;
+    expect(captured.length).toBe(2);
+    expect(captured[1]).not.toBe(firstToken);
+
+    const inv = reg.createInvite("bridge", {
+      employee: "bob",
+      role: "maker",
+      read: ["room"],
+      publish: ["room"],
+    });
+    const redeemed = reg.redeemInvite(inv.token);
+    const authenticated = await exchange([
+      captured[1]!,
+      JSON.stringify({ v: 1, id: "login-ok", op: "login", token: redeemed.token }),
+    ]);
+    expect(authenticated[0].ok).toBe(false);
+    expect(authenticated[0].error.code).toBe("INVALID_CONTRACT");
+    expect(authenticated[1].ok).toBe(true);
+  } finally {
+    spy?.mockRestore();
+    await host?.close();
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a probe connect that never resolves times out, preserves the socket, and releases the lock", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-probe-timeout-"));
+  const { path: dbPath, board } = makeV9Board(dir, "board.sqlite", "alpha");
+  const sockDir = join(dir, "s");
+  mkdirSync(sockDir, { mode: 0o700 });
+  const sockPath = join(sockDir, "host.sock");
+  const lockPath = join(sockDir, "host.lock");
+  try {
+    const leftover = Bun.spawnSync([
+      process.execPath,
+      "-e",
+      "require('node:net').createServer().listen(process.argv[1], () => process.exit(0));",
+      sockPath,
+    ]);
+    expect(leftover.exitCode).toBe(0);
+    const before = lstatSync(sockPath);
+    expect(before.isSocket()).toBe(true);
+
+    const tryLock = () =>
+      Bun.spawnSync([
+        "python3",
+        "-c",
+        "import fcntl,sys\nf=open(sys.argv[1],'r+')\ntry:\n fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(3)\n",
+        lockPath,
+      ]).exitCode;
+
+    const ms = new Membership(board, "studio", "bridge");
+    let probeCalls = 0;
+    let lockDuringProbe: number | null = null;
+    const options: import("../src/client-host").ClientHostInternalOptions = {
+      board,
+      membership: ms,
+      socketPath: sockPath,
+      testProbeConnect: (path) => {
+        probeCalls++;
+        expect(path).toBe(sockPath);
+        lockDuringProbe = tryLock();
+        return new Promise<void>(() => {});
+      },
+    };
+    const host = new ClientHost(options);
+    const started = Date.now();
+    let error: unknown;
+    try {
+      await host.start();
+    } catch (err) {
+      error = err;
+    }
+    const elapsed = Date.now() - started;
+
+    expect(probeCalls).toBe(1);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("cannot determine whether socket");
+    expect(elapsed).toBeGreaterThanOrEqual(450);
+    expect(elapsed).toBeLessThan(3000);
+    const after = lstatSync(sockPath);
+    expect(after.isSocket()).toBe(true);
+    expect(after.ino).toBe(before.ino);
+
+    // Check before calling close(): the failed start itself must release the lock.
+    expect(lockDuringProbe as number | null).toBe(3);
+    expect(tryLock()).toBe(0);
+
+    const script = [
+      'import { ClientHost } from "' + resolve(here, "../src/client-host") + '";',
+      'import { Board } from "' + resolve(here, "../src/board") + '";',
+      'import { Membership } from "' + resolve(here, "../src/neo/membership") + '";',
+      "const b = new Board(" + JSON.stringify(dbPath) + ', "alpha");',
+      'const ms = new Membership(b, "studio", "bridge");',
+      "const h = new ClientHost({ board: b, membership: ms, socketPath: " + JSON.stringify(sockPath) + " });",
+      "await h.start();",
+      "await h.close();",
+      'console.log("started");',
+      "process.exit(0);",
+    ].join("\n");
+    const other = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([
+      new Response(other.stdout).text(),
+      new Response(other.stderr).text(),
+      other.exited,
+    ]);
+    expect({ code, out: out.trim(), err: code === 0 ? "" : err }).toEqual({
+      code: 0,
+      out: "started",
+      err: "",
+    });
+    await host.close();
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

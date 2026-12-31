@@ -49,6 +49,15 @@ export interface ClientHostOptions {
   log?: (entry: { op: string; employee?: string; ok: boolean; code?: string }) => void;
 }
 
+/**
+ * @internal Test-only constructor options.
+ * Never read from CLI arguments, environment variables, configuration files, or client requests.
+ */
+export interface ClientHostInternalOptions extends ClientHostOptions {
+  /** Replaces the connect used by the startup probe. Resolves on connect; rejects on connection error. */
+  testProbeConnect?: (path: string) => Promise<void>;
+}
+
 interface Watcher {
   socket: Socket;
   token: string;
@@ -204,6 +213,8 @@ export class ClientHost {
   private lockFd: number | null = null;
   private boundIno: number | null = null;
   private selfProbeToken: string | null = null;
+  private onSelfProbe: (() => void) | null = null;
+  private readonly testProbeConnect?: ClientHostInternalOptions["testProbeConnect"];
 
   constructor(options: ClientHostOptions) {
     this.board = options.board;
@@ -213,6 +224,7 @@ export class ClientHost {
     this.socketPath = options.socketPath;
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
     this.log = options.log;
+    this.testProbeConnect = (options as ClientHostInternalOptions).testProbeConnect;
   }
 
   private lstatOrNull(path: string): Stats | null {
@@ -226,6 +238,25 @@ export class ClientHost {
 
   /** Try to connect to an existing socket path. Only ECONNREFUSED marks it as a dead leftover. */
   private probeSocket(path: string): Promise<"live" | "refused" | "other" | "timeout"> {
+    const injected = this.testProbeConnect;
+    if (injected) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (result: "live" | "refused" | "other" | "timeout") => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(result);
+        };
+        const timer = setTimeout(() => done("timeout"), PROBE_TIMEOUT_MS);
+        Promise.resolve()
+          .then(() => injected(path))
+          .then(
+            () => done("live"),
+            (err: NodeJS.ErrnoException) => done(err?.code === "ECONNREFUSED" ? "refused" : "other"),
+          );
+      });
+    }
     return new Promise((resolve) => {
       const probe = createConnection(path);
       let settled = false;
@@ -313,12 +344,13 @@ export class ClientHost {
    * After listen: the path must still be the socket this server just created.
    * The probe sends a one-time token; only this server can receive it.
    */
-  private async verifyBoundSocket(server: Server): Promise<void> {
+  private async verifyBoundSocket(): Promise<void> {
     const st = this.lstatOrNull(this.socketPath);
     if (!st || !st.isSocket()) {
       throw Error("socket path " + this.socketPath + " is not the socket this host created; refusing to serve");
     }
     const ino = st.ino;
+    // 128-bit token from the OS CSPRNG, valid once and only during this verification.
     const token = "nb-self-probe " + randomBytes(16).toString("hex");
     this.selfProbeToken = token;
     const reachedSelf = await new Promise<boolean>((resolve) => {
@@ -327,21 +359,15 @@ export class ClientHost {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        server.off("connection", onConn);
+        this.onSelfProbe = null;
+        this.selfProbeToken = null;
         probe.removeAllListeners();
         probe.destroy();
         resolve(ok);
       };
-      const onConn = (sock: Socket) => {
-        let buf = "";
-        sock.on("data", (chunk: Buffer | string) => {
-          buf += chunk.toString();
-          if (buf.includes("\n") && buf.trim() === token) finish(true);
-        });
-      };
+      this.onSelfProbe = () => finish(true);
       const probe = createConnection(this.socketPath);
       const timer = setTimeout(() => finish(false), PROBE_TIMEOUT_MS);
-      server.on("connection", onConn);
       probe.once("error", () => finish(false));
       probe.once("connect", () => {
         probe.write(token + "\n");
@@ -405,7 +431,7 @@ export class ClientHost {
     }
 
     try {
-      await this.verifyBoundSocket(server);
+      await this.verifyBoundSocket();
     } catch (err) {
       this.server = null;
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -524,7 +550,10 @@ export class ClientHost {
         buffer += chunk;
         if (!buffer.includes("\n")) return;
         checkedSelfProbe = true;
-        if (buffer.trim() === this.selfProbeToken) {
+        if (buffer === this.selfProbeToken + "\n") {
+          // Consume the token immediately; any later copy is an ordinary invalid request.
+          this.selfProbeToken = null;
+          this.onSelfProbe?.();
           socket.destroy();
           return;
         }
