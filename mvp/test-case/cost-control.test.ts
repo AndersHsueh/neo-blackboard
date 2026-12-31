@@ -2225,3 +2225,97 @@ test("30. manual resolution equal to its reservation below the fee limit does no
     rmSync(g.dir, { recursive: true, force: true });
   }
 });
+
+for (const mode of ["automatic", "manual"] as const) {
+  test((mode === "automatic" ? "31" : "32") + ". " + mode + " settlement below the settled fee limit does not pause while other reservations fill the limit, and budget frees up later", () => {
+    for (const secondActual of [0, 4_000]) {
+      const f = recoveryFixture({ maxCalls: 6, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 20_000 });
+      try {
+        const first = f.ledger.reserve({ agent: "one", kind: "primary" });
+        const second = f.ledger.reserve({ agent: "two", kind: "primary" });
+        if (!first.ok || !second.ok) throw Error("unreachable");
+        expect([first.reservedMicroUSD, second.reservedMicroUSD]).toEqual([10_000, 10_000]);
+        expect(f.ledger.summary().committedMicroUSD).toBe(20_000);
+        const finish = (id: string, actual: number) => {
+          if (mode === "manual") {
+            f.ledger.settle(id, null);
+            f.board.costDecision("operator", "resolve", { id, actualMicroUSD: actual });
+          } else {
+            // Input price is 2 microUSD per prompt token.
+            expect(f.ledger.settle(id, { promptTokens: actual / 2, completionTokens: 0 })?.actualMicroUSD).toBe(actual);
+          }
+        };
+
+        finish(first.id, 10_000);
+        expect(f.ledger.summary().spentMicroUSD).toBe(10_000);
+        expect(f.ledger.summary().heldMicroUSD).toBe(10_000);
+        expect(f.ledger.summary().committedMicroUSD).toBe(20_000);
+        expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+          paused: 0,
+          pause_reason: null,
+        });
+        expect(f.ledger.alerts()).toHaveLength(0);
+
+        finish(second.id, secondActual);
+        expect(f.ledger.summary().spentMicroUSD).toBe(10_000 + secondActual);
+        expect(f.ledger.summary().heldMicroUSD).toBe(0);
+        f.board.reconcileCost();
+        expect(f.ledger.isPaused()).toBe(false);
+        expect(f.board.inferencePaused()).toBe(false);
+        expect(f.ledger.alerts()).toHaveLength(0);
+
+        if (secondActual === 0) {
+          expect(f.ledger.summary().remainingMicroUSD).toBe(10_000);
+          expect(f.ledger.reserve({ agent: "three", kind: "primary" }).ok).toBe(true);
+        } else {
+          // Remaining 6,000 is insufficient for another 10,000 reservation:
+          // the existing reserve path pauses and alerts.
+          const next = f.ledger.reserve({ agent: "three", kind: "primary" });
+          expect(next.ok).toBe(false);
+          if (!next.ok) expect(next.reason).toBe("fee limit reached");
+          expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+            paused: 1,
+            pause_reason: "exhausted",
+          });
+          expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(1);
+        }
+      } finally {
+        tryClean(f);
+        rmSync(f.dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test((mode === "automatic" ? "33" : "34") + ". " + mode + " settlement of two full reservations pauses immediately when settled cost reaches the fee limit", () => {
+    const f = recoveryFixture({ maxCalls: 6, maxCallMicroUSD: 10_000, feeLimitMicroUSD: 20_000 });
+    try {
+      const first = f.ledger.reserve({ agent: "one", kind: "primary" });
+      const second = f.ledger.reserve({ agent: "two", kind: "primary" });
+      if (!first.ok || !second.ok) throw Error("unreachable");
+      expect(f.ledger.summary().committedMicroUSD).toBe(20_000);
+      const finish = (id: string) => {
+        if (mode === "manual") {
+          f.ledger.settle(id, null);
+          f.board.costDecision("operator", "resolve", { id, actualMicroUSD: 10_000 });
+        } else {
+          f.ledger.settle(id, { promptTokens: 5_000, completionTokens: 0 });
+        }
+      };
+      finish(first.id);
+      expect(f.ledger.isPaused()).toBe(false);
+      expect(f.ledger.alerts().filter((a) => a.kind === "exhausted")).toHaveLength(0);
+
+      finish(second.id);
+      expect(f.ledger.summary().spentMicroUSD).toBe(20_000);
+      expect(sqlGet(f.costPath, "SELECT paused,pause_reason FROM cost_account")).toEqual({
+        paused: 1,
+        pause_reason: "exhausted",
+      });
+      expect(f.ledger.alerts().map((a) => a.kind)).toEqual(["exhausted"]);
+      expect(f.ledger.reserve({ agent: "three", kind: "primary" }).ok).toBe(false);
+    } finally {
+      tryClean(f);
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+}

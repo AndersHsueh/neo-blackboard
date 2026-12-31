@@ -809,10 +809,11 @@ export class CostLedger {
           : "settled cost exceeded fee limit",
       );
     }
-    // Reaching the fee limit exactly exhausts the budget: pause and alert now,
-    // not on the next reservation. An overrun pause keeps its reason so that
+    // Only settled cost exhausts the budget: outstanding reservations may still
+    // settle for less. If the remaining budget cannot fund a later request,
+    // reserve() pauses and alerts. An overrun pause keeps its reason so that
     // reconciliation never lifts it automatically.
-    if (committed >= account.fee_limit_micro) {
+    if (totals.settled >= account.fee_limit_micro) {
       if (account.paused && account.pause_reason !== "exhausted") {
         this.alert("exhausted", "fee limit reached");
       } else if (callOverrun || committed > account.fee_limit_micro) {
