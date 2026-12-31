@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
@@ -626,11 +626,8 @@ function writeImmutableVersionFile(
     // byte-identical to the content this approval would write.
     let actual: Buffer | null = null;
     if (existing.isFile()) {
-      try {
-        actual = readFileSync(filePath);
-      } catch {
-        actual = null;
-      }
+      const readRes = readRegularFileLimited(filePath, MAX_VERSION_FILE_BYTES);
+      actual = readRes.kind === "ok" ? readRes.bytes : null;
     }
     if (actual !== null && actual.equals(Buffer.from(body, "utf8"))) {
       return { filePath, fileSha256 };
@@ -704,6 +701,71 @@ export type KnowledgeIntegrity = "ok" | "missing" | "mismatch";
 
 const sha256Hex = (v: string) => createHash("sha256").update(v, "utf8").digest("hex");
 
+/** Hard upper bound when reading an immutable version file (2 MiB, matching knowledge.ts). */
+const MAX_VERSION_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Safely read a regular file without blocking on FIFOs or following symlinks:
+ * 1. lstatSync to reject non-regular entries before opening.
+ * 2. openSync with O_RDONLY | O_NOFOLLOW | O_NONBLOCK.
+ * 3. fstatSync on the opened fd to re-confirm it is the same regular file (dev/ino) within size limit.
+ * 4. Read all bytes from the fd once and close it.
+ */
+function readRegularFileLimited(
+  filePath: string,
+  maxBytes = MAX_VERSION_FILE_BYTES,
+): { kind: "ok"; bytes: Buffer } | { kind: "missing" } | { kind: "invalid"; reason: string } {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" ? { kind: "missing" } : { kind: "invalid", reason: "lstat_failed" };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { kind: "invalid", reason: "not_regular_file" };
+  }
+  if (lst.size > maxBytes) {
+    return { kind: "invalid", reason: "file_too_large" };
+  }
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" ? { kind: "missing" } : { kind: "invalid", reason: "open_failed" };
+  }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      return { kind: "invalid", reason: "not_regular_file" };
+    }
+    if (fst.size > maxBytes) {
+      return { kind: "invalid", reason: "file_too_large" };
+    }
+    if (fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      return { kind: "invalid", reason: "file_changed" };
+    }
+    const bytes = readFileSync(fd);
+    if (bytes.length > maxBytes) {
+      return { kind: "invalid", reason: "file_too_large" };
+    }
+    return { kind: "ok", bytes };
+  } catch {
+    return { kind: "invalid", reason: "read_failed" };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
 /**
  * Verify an approved version file against knowledge_bindings.file_sha256, the sha256 of the file
  * bytes recorded when the immutable version file was written. knowledge_bindings.digest stays the
@@ -717,19 +779,20 @@ function checkBindingIntegrity(
   actualDigest: string | null;
   bytes: Buffer | null;
 } {
-  let bytes: Buffer;
-  try {
-    // Read once: the same bytes are hashed, verified and returned by recall.
-    bytes = readFileSync(row.file_path);
-  } catch {
+  // Read once via O_NOFOLLOW|O_NONBLOCK regular-file check: the same bytes are hashed and returned.
+  const res = readRegularFileLimited(row.file_path, MAX_VERSION_FILE_BYTES);
+  if (res.kind === "missing") {
     return { status: "missing", expectedDigest: row.file_sha256, actualDigest: null, bytes: null };
   }
-  const actualDigest = createHash("sha256").update(bytes).digest("hex");
+  if (res.kind === "invalid") {
+    return { status: "mismatch", expectedDigest: row.file_sha256, actualDigest: null, bytes: null };
+  }
+  const actualDigest = createHash("sha256").update(res.bytes).digest("hex");
   return {
     status: actualDigest === row.file_sha256 ? "ok" : "mismatch",
     expectedDigest: row.file_sha256,
     actualDigest,
-    bytes,
+    bytes: res.bytes,
   };
 }
 

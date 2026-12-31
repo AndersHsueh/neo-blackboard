@@ -1570,7 +1570,14 @@ test("recall reads a version file once and returns the same bytes it verified", 
     let reads = 0;
     const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
       const result = realRead(...args);
-      if (args[0] === b.filePath) {
+      const target = args[0];
+      let matches = target === b.filePath;
+      if (typeof target === "number") {
+        const opened = fs.fstatSync(target);
+        const current = fs.lstatSync(b.filePath);
+        matches = opened.dev === current.dev && opened.ino === current.ino;
+      }
+      if (matches) {
         reads++;
         // Change the file on disk immediately after the first read.
         if (reads === 1) writeFileSync(b.filePath, "SINGLE_READ_EVIL");

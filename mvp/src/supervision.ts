@@ -74,7 +74,7 @@ export function mark(s: Store, key: string) {
 }
 
 // Only alert. Missing dependencies must never be fabricated to make a join runnable.
-export function alerts(s: Store, waitMs: number, now: number) {
+export function alerts(s: Store, waitMs: number, now: number, deadOwner = "host") {
   return s.write(() => {
     const messages: string[] = [];
     const emit = (id: string, text: string) => {
@@ -87,7 +87,7 @@ export function alerts(s: Store, waitMs: number, now: number) {
       `SELECT id,agent,reason FROM jobs WHERE project=? AND state='dead'`,
       s.project,
     ))
-      emit("dead:" + j.id, `死信 ${j.id} ${j.agent} ${j.reason}`);
+      emit("dead:" + j.id, `死信 ${j.id} ${j.agent} owner=${deadOwner} ${j.reason}`);
     for (const j of s.all<{
       id: number;
       workflow: string;

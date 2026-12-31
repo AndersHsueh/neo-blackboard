@@ -4,6 +4,12 @@ import type { Handler, Job } from "./types";
 interface Options {
   timeoutMs?: number;
   scanMs?: number;
+  /** Optional global cap on concurrent running handlers. Unlimited when omitted. */
+  maxConcurrency?: number;
+  /** Optional gate checked before claiming a job for an agent (e.g. quarantine/seal). */
+  canClaim?: (agent: string) => boolean;
+  /** When true, stop() aborts handlers without failing the job so its lease expires naturally. */
+  preserveLeaseOnStop?: boolean;
   onError?: (error: unknown) => void;
 }
 
@@ -26,6 +32,9 @@ export class Runtime {
   private readonly handlers: Map<string, Handler>;
   private readonly timeoutMs: number;
   private readonly scanMs: number;
+  private readonly maxConcurrency?: number;
+  private readonly canClaim?: (agent: string) => boolean;
+  private readonly preserveLeaseOnStop: boolean;
   private unsubscribe?: () => void;
   private scan?: ReturnType<typeof setInterval>;
   private scheduled?: ReturnType<typeof setImmediate>;
@@ -39,6 +48,14 @@ export class Runtime {
     this.handlers = new Map(Object.entries(handlers));
     this.timeoutMs = interval(options.timeoutMs ?? 60_000);
     this.scanMs = interval(options.scanMs ?? 1_000);
+    if (options.maxConcurrency !== undefined) {
+      if (!Number.isSafeInteger(options.maxConcurrency) || options.maxConcurrency < 1) {
+        throw new RangeError("Runtime maxConcurrency must be a positive integer");
+      }
+      this.maxConcurrency = options.maxConcurrency;
+    }
+    this.canClaim = options.canClaim;
+    this.preserveLeaseOnStop = options.preserveLeaseOnStop ?? false;
   }
 
   start(): void {
@@ -109,8 +126,10 @@ export class Runtime {
     const candidates = new Set(jobs.map((j) => j.agent));
     for (const agent of candidates) {
       if (this.board.inferencePaused()) break;
+      if (this.maxConcurrency !== undefined && this.running.size >= this.maxConcurrency) break;
       const handler = this.handlers.get(agent);
       if (!handler || this.running.has(agent) || modes.get(agent) !== "active") continue;
+      if (this.canClaim && !this.canClaim(agent)) continue;
       const job = this.board.claim(agent);
       if (!job) continue;
       const controller = new AbortController();
@@ -129,7 +148,15 @@ export class Runtime {
       if (current.pending) return this.wake();
       if (this.board.inferencePaused()) return this.idle.resolve();
       const active = new Set(current.agents.filter((a) => a.mode === "active").map((a) => a.agent));
-      if (current.jobs.some((j) => this.handlers.has(j.agent) && active.has(j.agent))) return;
+      if (
+        current.jobs.some(
+          (j) =>
+            this.handlers.has(j.agent) &&
+            active.has(j.agent) &&
+            (!this.canClaim || this.canClaim(j.agent)),
+        )
+      )
+        return;
     }
     this.idle.resolve();
   }
@@ -166,8 +193,12 @@ export class Runtime {
       signal.throwIfAborted();
       this.board.complete(job, output);
     } catch {
-      // Never persist arbitrary handler diagnostics, prompts or process stderr.
-      this.board.fail(job, signal.aborted ? String(signal.reason) : "handler or output failed");
+      if (this.preserveLeaseOnStop && signal.aborted && signal.reason === "runtime stopped") {
+        // Keep the original lease intact so the next exec-host takes over with backoff after expiry.
+      } else {
+        // Never persist arbitrary handler diagnostics, prompts or process stderr.
+        this.board.fail(job, signal.aborted ? String(signal.reason) : "handler or output failed");
+      }
     } finally {
       clearInterval(heartbeat);
       clearTimeout(timeout);

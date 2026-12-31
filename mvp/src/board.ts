@@ -323,8 +323,8 @@ export class Board {
   noticeOnce(key: string) {
     return this.s.write(() => supervision.mark(this.s, key));
   }
-  alerts(waitMs = 300000, now = Date.now()) {
-    return supervision.alerts(this.s, waitMs, now);
+  alerts(waitMs = 300000, now = Date.now(), deadOwner = "host") {
+    return supervision.alerts(this.s, waitMs, now, deadOwner);
   }
   dispatch(limit = 64) {
     notify.attach(this.s);

@@ -604,6 +604,14 @@ export class ContractsV2 {
       throw new ContractError("PROJECT_MISMATCH", "contract is issued for a different project");
     return this.project;
   }
+  /** Persisted project hosts: organization creators, which ContractsV2 authorizes to appoint and revoke. */
+  projectHosts(): { org: string; host: string }[] {
+    return this.rows<{ org: string }>(
+      "SELECT org FROM orgs WHERE project=? ORDER BY org",
+      this.project,
+    ).map(({ org }) => ({ org, host: this.orgRow(this.project, org).creator }));
+  }
+
   private orgRow(project: string, org: string): OrgRow {
     name(org);
     const row = this.row<OrgRow>("SELECT * FROM orgs WHERE project=? AND org=?", project, org);
