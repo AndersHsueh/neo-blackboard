@@ -742,7 +742,11 @@ export class Recruitment {
         postingId,
       );
       if (!row) throw new ContractError("UNKNOWN_TASK", "posting " + postingId + " not found");
-      if (row.status === "filled" || row.status === "rejected" || row.status === "cancelled")
+      // Concurrent staffDemand callers may observe filled after postDemand returned open.
+      // Treat filled as a terminal no-op so races resolve idempotently instead of throwing.
+      if (row.status === "filled")
+        return { matched: false, offer: null, posting: toPosting(row) };
+      if (row.status === "rejected" || row.status === "cancelled")
         throw new ContractError("STATE_CONFLICT", "posting " + postingId + " is " + row.status);
       if (row.status === "offered") {
         const existingOffer = this.store.one<ApplicationRow>(
@@ -1288,6 +1292,20 @@ export class Recruitment {
       };
     }
     const matched = this.matchAndOffer(actor, posting.id, options);
+    // Another racer may have filled between postDemand and matchAndOffer.
+    if (
+      matched.posting.status === "filled" ||
+      matched.posting.status === "spawning" ||
+      matched.posting.status === "pending_approval"
+    ) {
+      return {
+        outcome: matched.posting.status,
+        created,
+        spawned: false,
+        reason: matched.posting.approvalReason ?? undefined,
+        posting: matched.posting,
+      };
+    }
     if (matched.matched) {
       return {
         outcome: "offered",
@@ -1303,6 +1321,19 @@ export class Recruitment {
     const spawned = await this.requestSpawn(actor, posting.id, spawnInput);
     if (spawned.status === "idle_available") {
       const retryMatch = this.matchAndOffer(actor, posting.id, options);
+      if (
+        retryMatch.posting.status === "filled" ||
+        retryMatch.posting.status === "spawning" ||
+        retryMatch.posting.status === "pending_approval"
+      ) {
+        return {
+          outcome: retryMatch.posting.status,
+          created,
+          spawned: false,
+          reason: retryMatch.posting.approvalReason ?? undefined,
+          posting: retryMatch.posting,
+        };
+      }
       return {
         outcome: retryMatch.matched ? "offered" : "open",
         created,
