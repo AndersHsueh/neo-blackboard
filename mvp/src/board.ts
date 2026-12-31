@@ -147,6 +147,10 @@ export class Board {
     if (!ledger) throw Error("cost ledger not attached");
     return this.s.write(() => this.receipts.reconcile(ledger, this.s));
   }
+  hasCostLedger() {
+    this.discoverCost();
+    return !!this.ledger;
+  }
   costSummary() {
     if (!this.ledger) throw Error("cost ledger not attached");
     return this.ledger.summary();

@@ -1,0 +1,858 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import * as V7 from "./fixtures/storage-v7";
+import { Board } from "../src/board";
+import { CostLedger, costLedgerPath } from "../src/cost";
+import { ContractError } from "../src/contracts-v2";
+import { Membership } from "../src/neo/membership";
+import { Recruitment } from "../src/recruitment";
+import {
+  BOARD_DEFAULT_SCHEMA_VERSION,
+  BOARD_RECRUITMENT_SCHEMA_VERSION,
+  BOARD_SCHEMA_VERSION,
+} from "../src/storage";
+
+const here = import.meta.dir;
+
+function cli(...args: string[]) {
+  const p = Bun.spawnSync([process.execPath, resolve(here, "../migrate.ts"), ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+}
+
+function version(path: string) {
+  const db = new Database(path, { readonly: true });
+  try {
+    return (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
+  } finally {
+    db.close();
+  }
+}
+
+function tables(path: string) {
+  const db = new Database(path, { readonly: true });
+  try {
+    return (
+      db.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as {
+        name: string;
+      }[]
+    ).map((r) => r.name);
+  } finally {
+    db.close();
+  }
+}
+
+function makeBoard(dir: string, filename = "board.sqlite", project = "alpha") {
+  const path = join(dir, filename);
+  const init = new Board(path, project);
+  expect(init.schemaVersion).toBe(BOARD_DEFAULT_SCHEMA_VERSION);
+  init.close();
+  const mig = Board.migrate(path);
+  expect(mig.to).toBe(BOARD_SCHEMA_VERSION);
+  return { path, board: new Board(path, project) };
+}
+
+function basePolicy(overrides: Record<string, unknown> = {}) {
+  return {
+    provider: "openai",
+    model: "gpt-4o-mini",
+    autoModel: false,
+    fallback: false,
+    advisor: "off",
+    maxCalls: 5,
+    maxCallMicroUSD: 200,
+    feeLimitMicroUSD: 1000,
+    principalCents: 10_000,
+    pricing: [{ provider: "openai", model: "gpt-4o-mini", input: 150, output: 600 }],
+    ...overrides,
+  };
+}
+
+function setupOrg(board: Board) {
+  board.contracts.createOrganization({
+    v: 2,
+    project: board.project,
+    org: "studio",
+    by: "bridge",
+    roles: {
+      lead: ["dispatch", "accept"],
+      dev1: ["submit"],
+      dev2: ["submit"],
+      dev3: ["submit"],
+      auditor: ["submit"],
+      perf1: ["submit"],
+      perf2: ["submit"],
+    },
+  });
+}
+
+test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open stays v4, and rollbacks", () => {
+  expect(BOARD_DEFAULT_SCHEMA_VERSION).toBe(4);
+  expect(BOARD_RECRUITMENT_SCHEMA_VERSION).toBe(8);
+  expect(BOARD_SCHEMA_VERSION).toBe(8);
+
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-schema-v8-"));
+  try {
+    const v4Path = join(dir, "v4.sqlite");
+    const b4 = new Board(v4Path, "alpha");
+    try {
+      expect(b4.schemaVersion).toBe(4);
+      b4.register({ agent: "alice", read: ["room"], publish: ["room"] });
+      b4.publish("alice", { topic: "room", type: "note", summary: "seed-v4" }, "seed-1");
+    } finally {
+      b4.close();
+    }
+
+    // Upgrade v4 -> v7 with the v7 fixture Store; v7 refuses Recruitment with SCHEMA_UPGRADE_REQUIRED.
+    const v7Path = join(dir, "from-v7.sqlite");
+    copyFileSync(v4Path, v7Path);
+    expect(V7.Store.migrate(v7Path)).toMatchObject({ from: 4, to: 7, migrated: true });
+    expect(version(v7Path)).toBe(7);
+
+    const b7 = new Board(v7Path, "alpha");
+    try {
+      expect(b7.schemaVersion).toBe(7);
+      setupOrg(b7);
+      const ms7 = new Membership(b7, "studio", "bridge");
+      let err: unknown;
+      try {
+        new Recruitment(b7, ms7);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(ContractError);
+      expect((err as ContractError).code).toBe("SCHEMA_UPGRADE_REQUIRED");
+      expect((err as ContractError).message).toContain("v8");
+      expect((err as ContractError).message).toContain("migrate.ts");
+    } finally {
+      b7.close();
+    }
+
+    // CLI upgrade v7 -> v8 alone creates .v7.bak and v8 tables.
+    const up8 = cli("upgrade", v7Path);
+    expect(up8.code).toBe(0);
+    expect(JSON.parse(up8.out)).toMatchObject({
+      from: 7,
+      to: 8,
+      migrated: true,
+      backup: v7Path + ".v7.bak",
+    });
+    expect(version(v7Path)).toBe(8);
+    expect(version(v7Path + ".v7.bak")).toBe(7);
+    expect(tables(v7Path)).toEqual(
+      expect.arrayContaining([
+        "recruitment_policies",
+        "recruitment_profiles",
+        "recruitment_postings",
+        "recruitment_applications",
+      ]),
+    );
+
+    // Repeat upgrade is idempotent; v7 Store refuses to open v8 (fail-closed).
+    const snap7 = readFileSync(v7Path + ".v7.bak");
+    expect(Board.migrate(v7Path)).toEqual({ from: 8, to: 8, migrated: false, backup: null });
+    expect(readFileSync(v7Path + ".v7.bak").equals(snap7)).toBe(true);
+    expect(() => new V7.Store(v7Path, "alpha", {})).toThrow("unsupported schema version");
+
+    // Stepwise v4 -> v8 via CLI and rollbacks v8 -> v7 and v8 -> v4.
+    const step = cli("upgrade", v4Path);
+    expect(step.code).toBe(0);
+    expect(JSON.parse(step.out)).toMatchObject({ from: 4, to: 8, migrated: true });
+    expect(version(v4Path)).toBe(8);
+    expect(version(v4Path + ".v7.bak")).toBe(7);
+
+    const rb7 = cli("rollback", v4Path, "--to", "7");
+    expect(rb7.code).toBe(0);
+    expect(JSON.parse(rb7.out)).toMatchObject({ rolledBack: true, from: 8, to: 7 });
+    expect(version(v4Path)).toBe(7);
+    expect(tables(v4Path)).not.toContain("recruitment_postings");
+
+    expect(cli("upgrade", v4Path).code).toBe(0);
+    const rb4 = cli("rollback", v4Path, "--to", "4");
+    expect(rb4.code).toBe(0);
+    expect(version(v4Path)).toBe(4);
+    const b4After = new Board(v4Path, "alpha");
+    try {
+      expect(b4After.history().map((f) => f.summary)).toContain("seed-v4");
+    } finally {
+      b4After.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reuses qualified idle employee without spawning; enforces poster auth and supports voluntary application", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-idle-reuse-"));
+  const { board } = makeBoard(dir);
+  let spawnCalls = 0;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const rec = new Recruitment(board, ms, {
+      spawner: (req) => {
+        spawnCalls++;
+        return { employee: req.employee, session: "sess-" + req.employee };
+      },
+    });
+    rec.configurePolicy("bridge", {
+      maxHeadcount: 6,
+      autoApproveBudgetMicroUSD: 1000,
+      offerTtlMs: 30_000,
+      authorizedPosters: ["dev1"],
+    });
+
+    ms.join("bridge", { employee: "lead1", role: "lead", session: "s-lead1", read: ["room", "work"], publish: ["room", "work"] });
+    ms.join("bridge", { employee: "dev1", role: "dev1", session: "s-dev1", read: ["room", "work"], publish: ["room", "work"] });
+    ms.join("bridge", { employee: "dev2", role: "dev2", session: "s-dev2", read: ["room", "work"], publish: ["room", "work"] });
+
+    rec.setProfile("bridge", { employee: "dev1", capabilities: ["typescript", "sql"], maxWorkload: 1 });
+    rec.setProfile("bridge", { employee: "dev2", capabilities: ["typescript", "sql"], maxWorkload: 1 });
+
+    // Unauthorized employee (dev2) cannot post demands.
+    expect(() =>
+      rec.postDemand("dev2", {
+        demandKey: "unauth-1",
+        role: "auditor",
+        responsibilities: "check",
+        capabilities: ["typescript"],
+        workload: 1,
+        budgetMicroUSD: 100,
+        acceptanceCriteria: "ok",
+      }),
+    ).toThrow("FORBIDDEN");
+
+    // Make dev1 busy with a queued Board job so dev2 (idle) is chosen instead.
+    board.subscribe({ agent: "dev1", name: "work-sub", all: [{ topic: "work", type: "task" }] });
+    board.publish("lead1", { topic: "work", type: "task", summary: "busy-task" }, "busy-1");
+    board.dispatch();
+
+    // Authorized poster (lead1) posts demand -> reuses idle dev2, zero spawns.
+    const staffed = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "sql-migration-1",
+        role: "auditor",
+        responsibilities: "Write SQL migration",
+        capabilities: ["typescript", "sql"],
+        workload: 1,
+        budgetMicroUSD: 300,
+        acceptanceCriteria: "Migration passes tests",
+      },
+      { employee: "newbie", read: ["room", "work"], publish: ["room", "work"] },
+    );
+    expect(staffed.outcome).toBe("offered");
+    expect(staffed.spawned).toBe(false);
+    expect(staffed.offer?.agent).toBe("dev2");
+    expect(spawnCalls).toBe(0);
+
+    // dev2 accepts the offer -> posting filled by existing employee, still zero spawns.
+    const accepted = rec.respondOffer("dev2", staffed.offer!.id, "accept", "happy to take it");
+    expect(accepted.application.status).toBe("accepted");
+    expect(accepted.posting.status).toBe("filled");
+    expect(accepted.posting.assignedAgent).toBe("dev2");
+    expect(spawnCalls).toBe(0);
+
+    // Authorized non-lead employee (dev1) can post a demand, and dev2 can voluntarily apply.
+    const { posting: p2 } = rec.postDemand("dev1", {
+      demandKey: "voluntary-1",
+      role: "auditor",
+      responsibilities: "Review query plan",
+      capabilities: ["sql"],
+      workload: 1,
+      budgetMicroUSD: 200,
+      acceptanceCriteria: "Explain output reviewed",
+    });
+    const app = rec.apply("dev2", p2.id, "I have SQL experience");
+    expect(app.kind).toBe("application");
+    expect(app.status).toBe("pending");
+    const selected = rec.selectApplicant("dev1", app.id);
+    expect(selected.posting.status).toBe("filled");
+    expect(selected.posting.assignedAgent).toBe("dev2");
+    expect(spawnCalls).toBe(0);
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("offer rejection and timeout allow reassignment to next qualified employee", () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-reject-timeout-"));
+  const { board } = makeBoard(dir);
+  let now = 1_000_000;
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge", { now: () => now });
+    const rec = new Recruitment(board, ms, { now: () => now });
+    rec.configurePolicy("bridge", {
+      maxHeadcount: 6,
+      autoApproveBudgetMicroUSD: 1000,
+      offerTtlMs: 5_000,
+    });
+
+    ms.join("bridge", { employee: "lead1", role: "lead", session: "s-lead1" });
+    ms.join("bridge", { employee: "dev1", role: "dev1", session: "s-dev1" });
+    ms.join("bridge", { employee: "dev2", role: "dev2", session: "s-dev2" });
+    ms.join("bridge", { employee: "dev3", role: "dev3", session: "s-dev3" });
+
+    rec.setProfile("bridge", { employee: "dev1", capabilities: ["design"] });
+    rec.setProfile("bridge", { employee: "dev2", capabilities: ["design"] });
+    rec.setProfile("bridge", { employee: "dev3", capabilities: ["design"] });
+
+    const { posting } = rec.postDemand("lead1", {
+      demandKey: "landing-page",
+      role: "auditor",
+      responsibilities: "Design landing page",
+      capabilities: ["design"],
+      workload: 1,
+      budgetMicroUSD: 250,
+      acceptanceCriteria: "Approved mockup",
+    });
+
+    // 1st offer goes to dev1 -> dev1 rejects.
+    const first = rec.matchAndOffer("lead1", posting.id);
+    expect(first.matched).toBe(true);
+    expect(first.offer!.agent).toBe("dev1");
+    const rej = rec.respondOffer("dev1", first.offer!.id, "reject", "busy on sprint");
+    expect(rej.application.status).toBe("rejected");
+    expect(rej.posting.status).toBe("open");
+
+    // Reassign -> goes to dev2 -> clock advances past TTL -> dev2 times out.
+    const second = rec.reassign("lead1", posting.id);
+    expect(second.matched).toBe(true);
+    expect(second.offer!.agent).toBe("dev2");
+
+    now += 6_000;
+    expect(() => rec.respondOffer("dev2", second.offer!.id, "accept")).toThrow("timed out");
+
+    // Reassign -> goes to dev3 -> dev3 accepts.
+    const third = rec.reassign("lead1", posting.id);
+    expect(third.matched).toBe(true);
+    expect(third.offer!.agent).toBe("dev3");
+    const done = rec.respondOffer("dev3", third.offer!.id, "accept");
+    expect(done.posting.status).toBe("filled");
+    expect(done.posting.assignedAgent).toBe("dev3");
+
+    const apps = rec.listApplications(posting.id);
+    expect(apps.map((a) => [a.agent, a.status])).toEqual([
+      ["dev1", "rejected"],
+      ["dev2", "timed_out"],
+      ["dev3", "accepted"],
+    ]);
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-process concurrent publishing of same demand does not double-expand, and headcount cap holds under race", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-mp-race-"));
+  const { path, board } = makeBoard(dir);
+  const spawnLog = join(dir, "spawns.log");
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    const rec = new Recruitment(board, ms);
+    // Only 2 total headcount: lead1 (1) + at most 1 new employee.
+    rec.configurePolicy("bridge", {
+      maxHeadcount: 2,
+      autoApproveBudgetMicroUSD: 1000,
+      offerTtlMs: 30_000,
+    });
+    ms.join("bridge", { employee: "lead1", role: "lead", session: "s-lead1" });
+
+    // Attach #12 CostLedger with enough room for multiple hires so we isolate concurrency/headcount.
+    const ledger = CostLedger.create(costLedgerPath(path), "alpha");
+    ledger.configure(basePolicy({ feeLimitMicroUSD: 5000, maxCalls: 20 }));
+    ledger.close();
+  } finally {
+    board.close();
+  }
+
+  const racerScript = resolve(here, "helpers/recruit-racer.ts");
+  async function runRace(
+    specs: { demandKey: string; role: string; employee: string; caps: string }[],
+  ): Promise<{ outcome: string; created: boolean; spawned: boolean; reason: string | null; postingId: string; assignedAgent: string | null }[]> {
+    const readies = specs.map((_, i) => join(dir, "ready-" + Date.now() + "-" + i));
+    const procs = specs.map((spec, i) =>
+      Bun.spawn(
+        [
+          process.execPath,
+          racerScript,
+          path,
+          "alpha",
+          "studio",
+          "bridge",
+          spec.demandKey,
+          spec.role,
+          spec.employee,
+          spec.caps,
+          spawnLog,
+          readies[i]!,
+        ],
+        { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+      ),
+    );
+    const deadline = Date.now() + 15_000;
+    while (!readies.every((r) => existsSync(r))) {
+      if (Date.now() > deadline) throw Error("racer barrier timeout");
+      await Bun.sleep(10);
+    }
+    for (const p of procs) {
+      p.stdin.write("go");
+      p.stdin.end();
+    }
+    const outputs = await Promise.all(
+      procs.map(async (p) => {
+        const [code, out, err] = await Promise.all([
+          p.exited,
+          new Response(p.stdout).text(),
+          new Response(p.stderr).text(),
+        ]);
+        if (code !== 0) throw Error("racer failed (" + code + "): " + err);
+        return JSON.parse(out.trim());
+      }),
+    );
+    return outputs;
+  }
+
+  try {
+    // 1. Six concurrent processes publish the EXACT same demandKey -> at most 1 posting, 1 spawn.
+    const sameDemand = Array.from({ length: 6 }, () => ({
+      demandKey: "rust-perf-same",
+      role: "perf1",
+      employee: "rustacean1",
+      caps: "rust,perf",
+    }));
+    const res1 = await runRace(sameDemand);
+    expect(res1.filter((r) => r.created).length).toBe(1);
+    expect(res1.filter((r) => r.spawned).length).toBe(1);
+    expect(new Set(res1.map((r) => r.postingId)).size).toBe(1);
+
+    const logLines = readFileSync(spawnLog, "utf8").trim().split("\n").filter(Boolean);
+    expect(logLines).toEqual(["rustacean1"]);
+
+    // 2. Now headcount is 2/2 (lead1 + rustacean1). Two concurrent NEW demands must both be blocked.
+    const overCap = [
+      { demandKey: "rust-perf-extra-a", role: "perf2", employee: "rustacean2", caps: "cuda" },
+      { demandKey: "rust-perf-extra-b", role: "auditor", employee: "rustacean3", caps: "cuda" },
+    ];
+    const res2 = await runRace(overCap);
+    expect(res2.every((r) => !r.spawned)).toBe(true);
+    expect(res2.every((r) => r.outcome === "pending_approval" && r.reason === "headcount_limit")).toBe(true);
+
+    const verify = new Board(path, "alpha");
+    try {
+      const live = verify.contracts
+        .listAppointments("alpha", "studio")
+        .filter((a) => a.revokedAt === null);
+      expect(live.map((a) => a.agent).sort()).toEqual(["lead1", "rustacean1"]);
+    } finally {
+      verify.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("blocks spawn when exceeding headcount, #12 CostLedger limits, or auto-approve threshold until resolved", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-limits-"));
+  const { path, board } = makeBoard(dir);
+  let spawnCalls = 0;
+  try {
+    setupOrg(board);
+    const ledger = CostLedger.create(costLedgerPath(path), "alpha");
+    ledger.configure(basePolicy({ feeLimitMicroUSD: 1000, maxCallMicroUSD: 200, maxCalls: 5 }));
+    board.attachCost(ledger);
+
+    const ms = new Membership(board, "studio", "bridge");
+    const rec = new Recruitment(board, ms, {
+      spawner: (req) => {
+        spawnCalls++;
+        return { employee: req.employee, session: "sess-" + req.employee };
+      },
+    });
+    rec.configurePolicy("bridge", {
+      maxHeadcount: 3,
+      autoApproveBudgetMicroUSD: 500,
+    });
+    ms.join("bridge", { employee: "lead1", role: "lead", session: "s-lead1" });
+
+    // A. Exceeds #12 CostLedger remainingMicroUSD (1500 > 1000) -> blocked, spawner NOT called.
+    const overFee = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "over-fee",
+        role: "auditor",
+        responsibilities: "Heavy audit",
+        capabilities: ["audit"],
+        workload: 1,
+        budgetMicroUSD: 1500,
+        estimatedCalls: 2,
+        acceptanceCriteria: "Report delivered",
+      },
+      { employee: "aud1" },
+    );
+    expect(overFee.outcome).toBe("pending_approval");
+    expect(overFee.reason).toBe("cost_limit");
+    expect(overFee.spawned).toBe(false);
+    expect(spawnCalls).toBe(0);
+
+    // Even if operator approves without topping up CostLedger, #12 ledger still blocks spawn.
+    rec.decideApproval("operator", overFee.posting.id, "approve");
+    const stillBlocked = await rec.requestSpawn("lead1", overFee.posting.id, { employee: "aud1" });
+    expect(stillBlocked.status).toBe("pending_approval");
+    expect(stillBlocked.reason).toBe("cost_limit");
+    expect(spawnCalls).toBe(0);
+
+    // B. Exceeds #12 CostLedger callsRemaining (10 > 5) -> blocked.
+    const overCalls = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "over-calls",
+        role: "perf1",
+        responsibilities: "Many calls",
+        capabilities: ["perf"],
+        workload: 1,
+        budgetMicroUSD: 300,
+        estimatedCalls: 10,
+        acceptanceCriteria: "Done",
+      },
+      { employee: "p1" },
+    );
+    expect(overCalls.outcome).toBe("pending_approval");
+    expect(overCalls.reason).toBe("cost_limit");
+    expect(spawnCalls).toBe(0);
+
+    // C. When #12 CostLedger is paused by operator, even a small within-budget demand is blocked.
+    board.costDecision("operator", "pause", { reason: "review" });
+    const whilePaused = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "while-paused",
+        role: "perf2",
+        responsibilities: "Small task",
+        capabilities: ["perf2"],
+        workload: 1,
+        budgetMicroUSD: 200,
+        estimatedCalls: 1,
+        acceptanceCriteria: "Done",
+      },
+      { employee: "p2" },
+    );
+    expect(whilePaused.outcome).toBe("pending_approval");
+    expect(whilePaused.reason).toBe("cost_paused");
+    expect(spawnCalls).toBe(0);
+
+    // Resume and top up CostLedger via #12's operator decision API.
+    board.costDecision("operator", "resume");
+    board.costDecision("operator", "topup", { addFeeMicroUSD: 2000, addCalls: 5 });
+
+    // D. Above autoApproveBudgetMicroUSD (800 > 500) but within #12 CostLedger -> pending_approval.
+    const needsApproval = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "needs-approval",
+        role: "dev1",
+        responsibilities: "Complex feature",
+        capabilities: ["ml"],
+        workload: 1,
+        budgetMicroUSD: 800,
+        estimatedCalls: 2,
+        acceptanceCriteria: "Model trained",
+      },
+      { employee: "ml1" },
+    );
+    expect(needsApproval.outcome).toBe("pending_approval");
+    expect(needsApproval.reason).toBe("budget_approval_required");
+    expect(spawnCalls).toBe(0);
+
+    // Non-operator cannot approve.
+    expect(() => rec.decideApproval("lead1", needsApproval.posting.id, "approve")).toThrow("FORBIDDEN");
+
+    // Operator approves -> now spawn succeeds!
+    rec.decideApproval("operator", needsApproval.posting.id, "approve");
+    const hired = await rec.requestSpawn("lead1", needsApproval.posting.id, { employee: "ml1" });
+    expect(hired.status).toBe("filled");
+    expect(hired.spawned).toBe(true);
+    expect(hired.member?.employee).toBe("ml1");
+    expect(spawnCalls).toBe(1);
+
+    // And the earlier overFee posting (already operator-approved) now succeeds after top-up.
+    rec.decideApproval("operator", overFee.posting.id, "approve");
+    const hired2 = await rec.requestSpawn("lead1", overFee.posting.id, { employee: "aud1" });
+    expect(hired2.status).toBe("filled");
+    expect(hired2.spawned).toBe(true);
+    expect(spawnCalls).toBe(2);
+
+    // E. Headcount is now 3/3 (lead1, ml1, aud1) -> next spawn blocked by headcount_limit.
+    const overCap = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "over-headcount",
+        role: "dev2",
+        responsibilities: "Extra dev",
+        capabilities: ["go"],
+        workload: 1,
+        budgetMicroUSD: 200,
+        estimatedCalls: 1,
+        acceptanceCriteria: "Done",
+      },
+      { employee: "go1" },
+    );
+    expect(overCap.outcome).toBe("pending_approval");
+    expect(overCap.reason).toBe("headcount_limit");
+    expect(spawnCalls).toBe(2);
+
+    ledger.close();
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("newly spawned employee completes first independent delivery, then downsizing hands over unfinished work and revokes permissions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-delivery-downsize-"));
+  const { path, board } = makeBoard(dir);
+  try {
+    setupOrg(board);
+    const ledger = CostLedger.create(costLedgerPath(path), "alpha");
+    ledger.configure(basePolicy({ feeLimitMicroUSD: 5000, maxCallMicroUSD: 200, maxCalls: 20 }));
+    board.attachCost(ledger);
+
+    const ms = new Membership(board, "studio", "bridge");
+    const rec = new Recruitment(board, ms, {
+      spawner: (req) => ({
+        employee: req.employee,
+        session: "sess-" + req.employee,
+        name: "Security " + req.employee,
+        read: req.read,
+        publish: req.publish,
+      }),
+    });
+    rec.configurePolicy("bridge", {
+      maxHeadcount: 4,
+      autoApproveBudgetMicroUSD: 1000,
+    });
+
+    const lead = ms.join("bridge", {
+      employee: "lead1",
+      role: "lead",
+      session: "s-lead1",
+      read: ["room", "work", "audit"],
+      publish: ["room", "work", "audit"],
+    });
+    ms.join("bridge", {
+      employee: "dev1",
+      role: "dev1",
+      session: "s-dev1",
+      read: ["room", "work", "audit"],
+      publish: ["room", "work", "audit"],
+    });
+    ms.join("bridge", {
+      employee: "dev2",
+      role: "dev2",
+      session: "s-dev2",
+      read: ["room"],
+      publish: ["room"],
+    });
+    rec.setProfile("bridge", { employee: "dev1", capabilities: ["typescript"] });
+    rec.setProfile("bridge", { employee: "dev2", capabilities: ["docs"] });
+
+    // 1. Spawn new specialist employee sec1 on demand (within auto-approve & limits).
+    const staffed = await rec.staffDemand(
+      "lead1",
+      {
+        demandKey: "sec-audit-q1",
+        role: "auditor",
+        responsibilities: "Complete security audit",
+        capabilities: ["security-audit"],
+        workload: 1,
+        budgetMicroUSD: 400,
+        estimatedCalls: 2,
+        acceptanceCriteria: "Audit report accepted by lead",
+      },
+      {
+        employee: "sec1",
+        read: ["room", "audit"],
+        publish: ["room", "audit"],
+      },
+    );
+    expect(staffed.outcome).toBe("filled");
+    expect(staffed.spawned).toBe(true);
+    expect(staffed.member?.employee).toBe("sec1");
+    expect(staffed.member?.generation).toBe(1);
+
+    // Identity lives in #3 contract_appointments.
+    const liveAppt = board.contracts.activeAppointment("alpha", "studio", "auditor");
+    expect(liveAppt?.agent).toBe("sec1");
+    expect(ms.authenticate("sess-sec1").employee).toBe("sec1");
+
+    // 2. First independent delivery: Board job + ContractsV2 dispatch -> ack -> submit -> accept.
+    board.subscribe({ agent: "sec1", name: "audit-tasks", all: [{ topic: "audit", type: "task" }] });
+    const taskEvent = board.publish(
+      "lead1",
+      { topic: "audit", type: "task", summary: "Audit auth module" },
+      "audit-task-1",
+    );
+    board.dispatch();
+
+    const dispatched = board.contracts.dispatch({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-audit-1",
+      task: "task-audit-1",
+      title: "Audit auth module",
+      role: "auditor",
+      workflow: taskEvent.workflow,
+      event: taskEvent.id,
+    });
+
+    const job = board.claim("sec1");
+    expect(job).not.toBeNull();
+    board.contracts.acknowledge({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-audit-1",
+      attemptId: dispatched.attemptId,
+      token: dispatched.token,
+      eventId: taskEvent.id,
+    });
+
+    const completed = board.complete(job!, {
+      topic: "audit",
+      type: "report",
+      summary: "Auth audit clean: 0 critical findings",
+      artifacts: [{ uri: "file:///reports/auth-audit-v1.md", version: "1" }],
+    });
+    expect(completed).toBe(true);
+    expect(board.history().some((f) => f.author === "sec1" && f.type === "report")).toBe(true);
+
+    const sub = board.contracts.submit({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-audit-1",
+      attemptId: dispatched.attemptId,
+      token: dispatched.token,
+      artifact: "file:///reports/auth-audit-v1.md",
+      summary: "Auth audit clean: 0 critical findings",
+    });
+    expect(sub.version).toBe(1);
+
+    const accepted = board.contracts.accept({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      actor: { agent: "lead1", role: "lead", generation: lead.generation },
+      action: "act-audit-1",
+      version: 1,
+      verdict: "accepted",
+      evidence: "Verified report and test coverage",
+    });
+    expect(accepted.verdict).toBe("accepted");
+    expect(board.contracts.report("alpha", "studio", "act-audit-1").state).toBe("accepted");
+
+    // 3. Queue a new unfinished task for sec1, then test downsizing safeguards & handover.
+    board.publish("lead1", { topic: "audit", type: "task", summary: "Follow-up audit #2" }, "audit-task-2");
+    board.dispatch();
+
+    // Refuses downsize without a successor when unfinished work exists.
+    expect(() =>
+      rec.downsize("bridge", { employee: "sec1", action: "pause", reason: "no successor" }),
+    ).toThrow("STATE_CONFLICT");
+
+    // Refuses downsize when successor (dev2) lacks read scope for "audit".
+    expect(() =>
+      rec.downsize("bridge", { employee: "sec1", action: "pause", handoverTo: "dev2" }),
+    ).toThrow("FORBIDDEN");
+
+    // Downsize with action: "pause" and valid successor dev1.
+    const paused = rec.downsize("bridge", {
+      employee: "sec1",
+      action: "pause",
+      handoverTo: "dev1",
+      handover: [{ title: "Follow-up audit #2", summary: "Take over pending audit task" }],
+      reason: "pause after Q1",
+    });
+    expect(paused.action).toBe("pause");
+    expect(paused.movedJobs).toBe(1);
+    expect(paused.pausedAt).not.toBeNull();
+    expect(paused.handover.some((h) => h.title === "Follow-up audit #2")).toBe(true);
+
+    // Original permissions of paused sec1 are invalidated.
+    expect(() => ms.authenticate("sess-sec1")).toThrow("FORBIDDEN");
+    expect(() =>
+      board.publish("sec1", { topic: "audit", type: "report", summary: "unauthorized" }, "bad-1"),
+    ).toThrow("publish denied");
+    expect(board.claim("sec1")).toBeNull();
+
+    // Successor dev1 receives and completes the handed-over job!
+    const handedJob = board.claim("dev1");
+    expect(handedJob).not.toBeNull();
+    expect(handedJob!.inputs[0]!.summary).toBe("Follow-up audit #2");
+    board.complete(handedJob!, { topic: "audit", type: "report", summary: "dev1 finished #2" });
+
+    // Resume sec1, queue another unfinished job, then permanently downsize with action: "revoke".
+    const resumed = rec.resume("bridge", {
+      employee: "sec1",
+      session: "sess-sec1-v2",
+      read: ["room", "audit"],
+      publish: ["room", "audit"],
+    });
+    expect(resumed.status).toBe("active");
+    board.subscribe({ agent: "sec1", name: "audit-tasks-2", all: [{ topic: "audit", type: "task" }] });
+    board.publish("lead1", { topic: "audit", type: "task", summary: "Final audit #3" }, "audit-task-3");
+    board.dispatch();
+
+    const revoked = rec.downsize("bridge", {
+      employee: "sec1",
+      action: "revoke",
+      handoverTo: "dev1",
+      handover: [{ title: "Final audit #3", summary: "Handing off before role elimination" }],
+      reason: "Q2 downsizing",
+    });
+    expect(revoked.action).toBe("revoke");
+    expect(revoked.movedJobs).toBe(1);
+    expect(revoked.revoked).toHaveLength(1);
+    expect(revoked.revoked[0]!.revokedAt).not.toBeNull();
+
+    // Successor dev1 gets unfinished job #3.
+    const handedJob3 = board.claim("dev1");
+    expect(handedJob3).not.toBeNull();
+    expect(handedJob3!.inputs[0]!.summary).toBe("Final audit #3");
+    board.complete(handedJob3!, { topic: "audit", type: "report", summary: "dev1 finished #3" });
+
+    // sec1's original permissions are permanently invalidated across Membership, Board, and ContractsV2.
+    expect(board.contracts.activeAppointment("alpha", "studio", "auditor")).toBeNull();
+    expect(() => ms.authenticate("sess-sec1-v2")).toThrow("FORBIDDEN");
+    expect(() =>
+      board.publish("sec1", { topic: "audit", type: "report", summary: "ghost publish" }, "bad-2"),
+    ).toThrow("publish denied");
+    expect(board.claim("sec1")).toBeNull();
+    expect(() =>
+      rec.postDemand("sec1", {
+        demandKey: "ghost-demand",
+        role: "auditor",
+        responsibilities: "none",
+        capabilities: ["audit"],
+        workload: 1,
+        budgetMicroUSD: 100,
+        acceptanceCriteria: "none",
+      }),
+    ).toThrow("STALE_GENERATION");
+
+    ledger.close();
+  } finally {
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -190,6 +190,64 @@ const migrations: string[] = [
     PRIMARY KEY(project, source, event)
   );
 `,
+  // v7 -> v8: capability-based recruitment, offers/applications, policy and downsizing (#4). v1..v7 never change.
+  `
+  CREATE TABLE IF NOT EXISTS recruitment_policies(
+    project TEXT NOT NULL, org TEXT NOT NULL,
+    max_headcount INTEGER NOT NULL,
+    auto_approve_budget_micro INTEGER NOT NULL,
+    offer_ttl_ms INTEGER NOT NULL,
+    authorized_posters TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org)
+  );
+  CREATE TABLE IF NOT EXISTS recruitment_profiles(
+    project TEXT NOT NULL, org TEXT NOT NULL, agent TEXT NOT NULL,
+    capabilities TEXT NOT NULL,
+    max_workload INTEGER NOT NULL DEFAULT 1,
+    paused_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org, agent)
+  );
+  CREATE TABLE IF NOT EXISTS recruitment_postings(
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL, org TEXT NOT NULL,
+    demand_key TEXT NOT NULL,
+    posted_by TEXT NOT NULL,
+    role TEXT NOT NULL,
+    responsibilities TEXT NOT NULL,
+    capabilities TEXT NOT NULL,
+    workload INTEGER NOT NULL,
+    budget_micro INTEGER NOT NULL,
+    estimated_calls INTEGER NOT NULL,
+    acceptance_criteria TEXT NOT NULL,
+    status TEXT NOT NULL,
+    assigned_agent TEXT,
+    spawn_employee TEXT,
+    approval_reason TEXT,
+    approved_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(project, org, demand_key)
+  );
+  CREATE INDEX IF NOT EXISTS recruitment_postings_org_status
+    ON recruitment_postings(project, org, status);
+  CREATE TABLE IF NOT EXISTS recruitment_applications(
+    id TEXT PRIMARY KEY,
+    posting_id TEXT NOT NULL,
+    project TEXT NOT NULL, org TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    responded_at INTEGER,
+    UNIQUE(posting_id, agent)
+  );
+  CREATE INDEX IF NOT EXISTS recruitment_apps_posting
+    ON recruitment_applications(posting_id, status);
+`,
 ];
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
@@ -200,6 +258,8 @@ export const BOARD_CONTRACT_SCHEMA_VERSION = 5;
 export const BOARD_MEMBERSHIP_SCHEMA_VERSION = 6;
 /** Schedule & external event schema; reached only through an explicit Store.migrate call. */
 export const BOARD_SCHEDULE_SCHEMA_VERSION = 7;
+/** Recruitment schema (#4); reached only through an explicit Store.migrate call. */
+export const BOARD_RECRUITMENT_SCHEMA_VERSION = 8;
 /** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 

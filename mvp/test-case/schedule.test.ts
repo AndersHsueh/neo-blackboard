@@ -116,7 +116,7 @@ test("v6 fixture matches 72b3f25 storage.ts; v6 -> v7 alone, v4 -> v7 stepwise, 
   if (ref.exitCode === 0) expect(readFileSync(fixture, "utf8")).toBe(ref.stdout.toString());
 
   expect(BOARD_SCHEDULE_SCHEMA_VERSION).toBe(7);
-  expect(BOARD_SCHEMA_VERSION).toBe(7);
+  expect(BOARD_SCHEMA_VERSION).toBeGreaterThanOrEqual(7);
 
   const dir = mkdtempSync(join(tmpdir(), "neo-schedule-schema-"));
   try {
@@ -157,10 +157,10 @@ test("v6 fixture matches 72b3f25 storage.ts; v6 -> v7 alone, v4 -> v7 stepwise, 
     // CLI status reports schemaVersion 6 and latestSchemaVersion 7.
     const st6 = cli("status", v6Path);
     expect(st6.code).toBe(0);
-    expect(JSON.parse(st6.out)).toMatchObject({ schemaVersion: 6, latestSchemaVersion: 7 });
+    expect(JSON.parse(st6.out)).toMatchObject({ schemaVersion: 6, latestSchemaVersion: BOARD_SCHEMA_VERSION });
 
     // v6 -> v7 alone via CLI.
-    const up7 = cli("upgrade", v6Path);
+    const up7 = cli("upgrade", v6Path, "--to", "7");
     expect(up7.code).toBe(0);
     expect(JSON.parse(up7.out)).toMatchObject({
       from: 6,
@@ -176,14 +176,14 @@ test("v6 fixture matches 72b3f25 storage.ts; v6 -> v7 alone, v4 -> v7 stepwise, 
 
     // Repeat upgrade is idempotent and does not overwrite .v6.bak.
     const v6BakBytes = readFileSync(v6Path + ".v6.bak");
-    expect(Board.migrate(v6Path)).toEqual({ from: 7, to: 7, migrated: false, backup: null });
+    expect(Board.migrate(v6Path, { to: 7 })).toEqual({ from: 7, to: 7, migrated: false, backup: null });
     expect(readFileSync(v6Path + ".v6.bak").equals(v6BakBytes)).toBe(true);
 
     // Old v6 Store refuses to open v7 (fail-closed).
     expect(() => new V6.Store(v6Path, "shop", {})).toThrow("unsupported schema version");
 
     // 3. Stepwise v4 -> v5 -> v6 -> v7 creates per-step snapshots and rolls back cleanly.
-    const stepUp = cli("upgrade", v4Path);
+    const stepUp = cli("upgrade", v4Path, "--to", "7");
     expect(stepUp.code).toBe(0);
     expect(JSON.parse(stepUp.out)).toMatchObject({
       from: 4,
@@ -206,7 +206,7 @@ test("v6 fixture matches 72b3f25 storage.ts; v6 -> v7 alone, v4 -> v7 stepwise, 
     old6.close();
 
     // Upgrade v6 -> v7 again, then rollback directly v7 -> v4.
-    expect(cli("upgrade", v4Path).code).toBe(0);
+    expect(cli("upgrade", v4Path, "--to", "7").code).toBe(0);
     expect(version(v4Path)).toBe(7);
     const rb4 = cli("rollback", v4Path, "--to", "4");
     expect(rb4.code).toBe(0);
@@ -948,7 +948,7 @@ test("rollback with only a numbered snapshot names --backup <file> and accepts t
     expect(failed.err).toContain(first);
     expect(failed.err).toContain("--backup <file>");
     expect(failed.err).toContain(first + ".1");
-    expect(version(path)).toBe(7);
+    expect(version(path)).toBe(BOARD_SCHEMA_VERSION);
 
     const ok = cli("rollback", path, "--to", "6", "--backup", first + ".1");
     expect(ok.code).toBe(0);

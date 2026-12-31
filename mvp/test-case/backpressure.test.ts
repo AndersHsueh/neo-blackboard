@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
+import { BOARD_SCHEMA_VERSION } from "../src/storage";
 import { CostLedger, costLedgerPath } from "../src/cost";
 import {
   NOTIFY_SCHEMA_VERSION,
@@ -419,7 +420,7 @@ test("independent notify.sqlite keeps board schema at v4, enforces its own versi
       // Migrate board explicitly v4 -> v7 while sidecar is attached.
       const mig = b1.migrate();
       expect(mig.from).toBe(4);
-      expect(mig.to).toBe(7);
+      expect(mig.to).toBe(BOARD_SCHEMA_VERSION);
       // Buffer a deferred discussion so notify_pending has a row before rollback.
     } finally {
       b1.close();
