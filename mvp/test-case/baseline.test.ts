@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { appendFileSync, existsSync, readdirSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -356,7 +357,7 @@ test("parallel dual-person projects and four-member autonomous delivery form a c
     const exported = readFileSync(exportPath, "utf8");
     expect(exported).toBe(artifact);
     expect(exported).toBe(task.submission.artifact);
-    const stats = new Database(boardDb, { readonly: true });
+    const stats = openReadOnlyDatabase(boardDb);
     const retries = stats.query<{ n: number }, []>("SELECT count(*) n FROM jobs WHERE attempt > 1").get()!.n;
     stats.close();
     const facts: BaselineFacts = {
@@ -570,7 +571,7 @@ test("budget raise, restart rescue, proxy sign and mid-run code change all fail 
 
     // Raw evidence is kept untouched next to the failing report.
     writeReport(dir, facts, evaluation);
-    const raw = new Database(goalsDb, { readonly: true });
+    const raw = openReadOnlyDatabase(goalsDb);
     const commands = raw
       .query<{ command: string }, []>("SELECT command FROM goal_commands WHERE actor='operator' ORDER BY rowid")
       .all()
@@ -733,7 +734,7 @@ function incomingFrame(
 //       "before" = STATUS call and reply before the terminal time.
 function writeSession(sessions: string, member: string, goal: string, version: string, mode: "after" | "notice-only" | "before") {
   const finishAt = (() => {
-    const db = new Database(join(sessions, "..", "goals.sqlite"), { readonly: true });
+    const db = openReadOnlyDatabase(join(sessions, "..", "goals.sqlite"));
     try {
       return db
         .query<{ at: number }, []>("SELECT at FROM goal_commands WHERE command LIKE 'FINISH%' ORDER BY rowid DESC")
@@ -1053,7 +1054,7 @@ type RereadVariant = {
 
 // Rewrite every member's final re-read using real Neo incoming frames.
 function setRereadVariant(room: { dir: string; version: string }, variant: RereadVariant) {
-  const db = new Database(join(room.dir, "goals.sqlite"), { readonly: true });
+  const db = openReadOnlyDatabase(join(room.dir, "goals.sqlite"));
   const finishAt = db
     .query<{ at: number }, []>("SELECT at FROM goal_commands WHERE command LIKE 'FINISH%' ORDER BY rowid DESC")
     .get()!.at;

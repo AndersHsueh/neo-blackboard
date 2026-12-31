@@ -12,7 +12,7 @@
 // otherwise a plain child labelled 未沙箱.
 // Evidence written under evidence/ is redacted; raw runtime state stays in the
 // isolated run directory.
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -937,7 +937,7 @@ function sampleQueuePeak(
   const boardDb = join(p.stateDir, "rooms", "Board", "board.sqlite");
   if (!existsSync(boardDb)) return;
   try {
-    const db = new Database(boardDb, { readonly: true });
+    const db = openReadOnlyDatabase(boardDb);
     try {
       const n =
         db

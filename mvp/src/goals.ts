@@ -1,3 +1,4 @@
+import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { Database } from "bun:sqlite";
 import { name } from "./contracts";
 import { ContractError, type Capability, type ContractsV2 } from "./contracts-v2";
@@ -303,7 +304,7 @@ export class Goals {
     );
   }
   static inspect(path: string, id?: string): string {
-    const db = new Database(path, { readonly: true, strict: true });
+    const db = openReadOnlyDatabase(path, { strict: true });
     try {
       return Goals.view(db, id);
     } finally {

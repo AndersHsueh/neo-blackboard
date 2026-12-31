@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../src/sqlite-readonly";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,7 +36,7 @@ test("independent FINISH, fixed budget, terminal outbox and real Neo receipt rec
   const send = (id: string, body: string) =>
     peers.get(id)!.send("TestRoom", body, { expect_reply: false });
   function select(path: string, sql: string, ...params: string[]) {
-    const db = new Database(path, { readonly: true });
+    const db = openReadOnlyDatabase(path);
     try {
       return db.query(sql).all(...params) as Record<string, any>[];
     } finally {

@@ -1,7 +1,7 @@
 // Unattended four-member delivery baseline: evidence journal, intervention
 import { Goals } from "../../src/goals";
 // detection and redacted public summary. No model calls and no network.
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../../src/sqlite-readonly";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -124,7 +124,7 @@ export class BaselineJournal {
 }
 
 export function readOperatorActions(goalsDb: string) {
-  const db = new Database(goalsDb, { readonly: true });
+  const db = openReadOnlyDatabase(goalsDb);
   try {
     return db
       .query<{ actor: string; op: string; at: number }, []>(
@@ -138,7 +138,7 @@ export function readOperatorActions(goalsDb: string) {
 }
 
 export function readObservedBudget(goalsDb: string): ObservedBudget | null {
-  const db = new Database(goalsDb, { readonly: true });
+  const db = openReadOnlyDatabase(goalsDb);
   try {
     const row = db
       .query<{ value: string }, []>("SELECT value FROM goal_policy WHERE id=1")
@@ -452,7 +452,7 @@ export function collectOnlineFacts(input: OnlineCollectInput): BaselineFacts {
   const delivered = new Map<string, string[]>();
   let retries = 0;
   if (existsSync(boardDb)) {
-    const db = new Database(boardDb, { readonly: true });
+    const db = openReadOnlyDatabase(boardDb);
     try {
       const rows = db
         .query<{ agent: string; fact: string }, []>(
@@ -479,7 +479,7 @@ export function collectOnlineFacts(input: OnlineCollectInput): BaselineFacts {
   // Terminal time: when the FINISH that ended the goal was journaled.
   let terminalAt: number | undefined;
   if (existsSync(goalsDb)) {
-    const db = new Database(goalsDb, { readonly: true });
+    const db = openReadOnlyDatabase(goalsDb);
     try {
       const rows = db
         .query<{ command: string; result: string; at: number }, []>(

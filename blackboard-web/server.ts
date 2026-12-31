@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
 import { readFileSync, existsSync, lstatSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import type { Data, Source, Usage, Goal, Revision } from "./src/types";
 type Entry = Source & { file: string; last: number; solo: boolean };
 function read<T>(file: string, fn: (db: Database) => T) {
   if (lstatSync(file).isSymbolicLink()) throw Error("symlink");
-  const db = new Database(file, { readonly: true });
+  const db = openReadOnlyDatabase(file);
   try {
     db.exec("PRAGMA query_only=ON;PRAGMA busy_timeout=300");
     return db.transaction(() => fn(db)).deferred();

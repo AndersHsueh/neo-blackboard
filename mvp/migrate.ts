@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openReadOnlyDatabase } from "./src/sqlite-readonly";
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { BOARD_SCHEMA_VERSION, Store } from "./src/storage";
@@ -63,7 +63,7 @@ try {
       if (values.backup !== undefined || to !== undefined)
         throw Error("status does not accept --backup or --to");
       if (!existsSync(path)) throw Error("board database does not exist: " + path);
-      const db = new Database(path, { readonly: true, strict: true });
+      const db = openReadOnlyDatabase(path, { strict: true });
       try {
         const row = db.query("PRAGMA user_version").get() as {
           user_version: number;
