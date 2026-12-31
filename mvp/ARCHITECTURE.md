@@ -89,6 +89,17 @@ stateDiagram-v2
 
 交付按至少一次设计。租约保护数据库提交，不能阻止过期进程继续影响外部世界。进程内 Handler 必须配合 AbortSignal 终止 I/O。核心预算按工作流计算。交互项目另记 Neo 的实际用量回调，可配置估算单价。未限制全部进程的并发，无法直接读取真实账单。
 
+### schedule-host 运行约束
+
+schedule-host 每次触发并派发日程后，在同一个 tick 循环内执行到期的长期目标巡检，不调用模型。
+
+- 内存回调和自定义规则不能跨进程使用。独立的 schedule-host 只使用宿主通过 registerSnapshotFileSource 持久化登记的只读 JSON 快照；没有登记快照的目标记为 undetermined。自定义规则在该进程中不可用时，同样记为 undetermined。
+- 需要自定义验收回调的目标，schedule-host 无法执行巡检，该次尝试记为失败并告警。
+- reviews.sqlite 和白板库放在同一目录。
+- schedule-host 执行巡检时始终启用契约权限检查。
+- 快照文件使用与版本文件相同的只读检查：先检查 lstat，再以 O_NOFOLLOW|O_NONBLOCK 打开，通过 fstat 确认是同一普通文件（dev/ino 一致）后从文件描述符读取。符号链接、FIFO、目录等不合规文件会被拒绝，巡检记为 undetermined 并写审计。
+- 巡检按至少一次执行。每个周期最多尝试 3 次，reviews.sqlite 的 review_inspection_state.attempts 记录尝试次数；巡检完成后才写 last_run。3 次都未完成时，写审计并向项目宿主告警，然后进入下一周期。
+
 ## 信任边界与接入
 
 Board 是本机特权 API。宿主负责认证调用者并绑定角色。直接拥有 Board、数据库文件或同等系统权限的进程属于可信范围。Agent 只能拿到独立的 Input 副本，包含任务 ID、项目、角色、工作流、尝试次数和本次输入事实。宿主保留租约和管理员接口。注册同一个角色时若授权不同会拒绝，避免重启时意外扩大权限。白板文本中的审批、角色声明和命令都不能改变这些权限。

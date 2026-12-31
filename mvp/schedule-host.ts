@@ -5,6 +5,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Board } from "./src/board";
+import { runScheduledReviews } from "./src/scheduled-review";
 import { BOARD_SCHEMA_VERSION, BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand } from "./src/storage";
 
 const usage = [
@@ -125,6 +126,8 @@ async function main(args: string[]) {
           } while (batch === 64);
         } catch (error) {
           console.error("schedule-host dispatch failed (" + project + "): " + message(error));
+        } finally {
+          if (board) runScheduledReviews(board, now);
         }
       }
       count++;

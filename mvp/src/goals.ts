@@ -202,6 +202,15 @@ export class Goals {
       throw e;
     }
   }
+  /** Trusted host metadata used to reconnect a separate schedule host to this goal store. */
+  reviewBinding() {
+    const contracts = this.options.contracts;
+    return {
+      path: this.db.filename,
+      contractOrg: contracts ? contracts.org : null,
+      contractProject: contracts ? contracts.project : null,
+    };
+  }
   /** Whether this goal store was configured to use contracts. */
   get usesContracts() {
     return this.options.contracts !== undefined;
@@ -384,7 +393,7 @@ export class Goals {
     return JSON.stringify(row);
   }
 
-  command(actor: string, text: string, requestId: string): string {
+  command(actor: string, text: string, requestId: string, options?: { durationMs?: number }): string {
     if (this.options.contracts !== undefined) this.options.contracts.ledger.requireSchema();
     name(actor);
     name(requestId);
@@ -450,6 +459,7 @@ export class Goals {
         if (checked && JSON.stringify(g) !== checked.snapshot) throw Error("stale verification");
         let result: string;
         if (cmd.op === "GOPEN") {
+          if (options?.durationMs !== undefined && (!Number.isSafeInteger(options.durationMs) || options.durationMs < 1)) throw Error("invalid durationMs");
           if (this.options.creators && !this.options.creators.includes(actor))
             throw Error("creator denied");
           if (g) throw Error("goal exists");
@@ -462,7 +472,7 @@ export class Goals {
             commands: 0,
             progressAt: now,
             warned: false,
-            deadline: now + this.config.maxDurationMs,
+            deadline: now + (options?.durationMs ?? this.config.maxDurationMs),
           };
           result = "ACTIVE";
         } else {

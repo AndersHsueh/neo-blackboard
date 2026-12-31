@@ -711,7 +711,7 @@ const MAX_VERSION_FILE_BYTES = 2 * 1024 * 1024;
  * 3. fstatSync on the opened fd to re-confirm it is the same regular file (dev/ino) within size limit.
  * 4. Read all bytes from the fd once and close it.
  */
-function readRegularFileLimited(
+export function readRegularFileLimited(
   filePath: string,
   maxBytes = MAX_VERSION_FILE_BYTES,
 ): { kind: "ok"; bytes: Buffer } | { kind: "missing" } | { kind: "invalid"; reason: string } {

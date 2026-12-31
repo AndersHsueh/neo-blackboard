@@ -703,10 +703,21 @@ export class ExecHost {
     const ownBoard = !this.board;
     const board = this.board ?? this.openValidatedBoard();
     try {
-      this.authorizeQuarantineResolution(board, actorInput, agentInput);
+      const existing = this.authorizeQuarantineResolution(board, actorInput, agentInput);
       const actor = actorInput;
       const agent = agentInput;
       const store = board.storeHandle();
+      if (!existing) {
+        store.write(() => {
+          store.record(
+            "memory.snapshot_abandon_denied",
+            agent,
+            actor,
+            JSON.stringify({ agent, actor, reason: "not_quarantined" }),
+          );
+        });
+        throw new ContractError("STATE_CONFLICT", "agent " + agent + " is not quarantined");
+      }
       store.write(() => {
         store.run(
           "DELETE FROM checkpoints WHERE project=? AND agent=?",
