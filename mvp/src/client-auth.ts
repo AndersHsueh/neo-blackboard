@@ -731,12 +731,15 @@ export class ClientRegistry {
         if (row.paused_at !== null) paused.add(row.role);
       }
     }
-    for (const appt of liveRoles) {
-      if (paused.has(appt.role)) continue;
-      for (const cap of roles[appt.role] ?? []) merged.add(cap);
+    const activeRoles = liveRoles.filter((appt) => !paused.has(appt.role));
+    if (activeRoles.length === 0) {
+      throw new ContractError(
+        "FORBIDDEN",
+        "employee " + auth.employee + " has no active roles",
+      );
     }
-    if (liveRoles.length === 0) {
-      for (const cap of roles[auth.role] ?? []) merged.add(cap);
+    for (const appt of activeRoles) {
+      for (const cap of roles[appt.role] ?? []) merged.add(cap);
     }
     const contractCapabilities = [...merged];
 

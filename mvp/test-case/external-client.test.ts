@@ -1291,3 +1291,85 @@ test("OR1 fix: capabilities merges contract capabilities of all active unpaused 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("capabilities returns FORBIDDEN when all roles are paused or revoked before the credential is revoked", () => {
+  const scenarios = ["all paused", "all revoked", "one paused and one revoked"] as const;
+  for (const scenario of scenarios) {
+    const dir = mkdtempSync(join(tmpdir(), "nb-i5-caps-none-"));
+    const { board } = makeV9Board(dir, "board.sqlite", "alpha");
+    try {
+      setupOrg(board);
+      const ms = new Membership(board, "studio", "bridge");
+      const reg = new ClientRegistry(board, ms);
+      const inv = reg.createInvite("bridge", {
+        employee: "fay",
+        role: "maker",
+        read: ["room"],
+        publish: ["room"],
+      });
+      const redeemed = reg.redeemInvite(inv.token);
+      ms.join("bridge", {
+        employee: "fay",
+        role: "qa",
+        session: redeemed.credential.session,
+        read: ["room"],
+        publish: ["room"],
+      });
+
+      // Keep the earlier authenticated context so capabilities() itself must recheck the roles.
+      const auth = reg.authenticate(redeemed.token);
+      expect([...reg.capabilities(auth).contractCapabilities].sort()).toEqual(["accept", "submit"]);
+
+      const store = board.storeHandle();
+      const pause = (role: string) =>
+        store.run(
+          "UPDATE recruitment_role_states SET paused_at=? WHERE project=? AND org=? AND agent=? AND role=?",
+          Date.now(),
+          "alpha",
+          "studio",
+          "fay",
+          role,
+        );
+      const revoke = (role: string) =>
+        store.run(
+          "UPDATE contract_appointments SET revoked_at=?,revoked_by=? WHERE project=? AND org=? AND agent=? AND role=? AND revoked_at IS NULL",
+          Date.now(),
+          "bridge",
+          "alpha",
+          "studio",
+          "fay",
+          role,
+        );
+
+      if (scenario === "all paused") {
+        expect(pause("maker")).toBe(1);
+        expect(pause("qa")).toBe(1);
+      } else if (scenario === "all revoked") {
+        expect(revoke("maker")).toBe(1);
+        expect(revoke("qa")).toBe(1);
+      } else {
+        expect(pause("maker")).toBe(1);
+        expect(revoke("qa")).toBe(1);
+      }
+
+      const cred = store.one<{ revoked_at: number | null }>(
+        "SELECT revoked_at FROM client_credentials WHERE id=?",
+        redeemed.credential.id,
+      );
+      expect(cred).not.toBeNull();
+      expect(cred!.revoked_at).toBeNull();
+
+      let error: unknown;
+      try {
+        reg.capabilities(auth);
+      } catch (err) {
+        error = err;
+      }
+      expect(error).toBeInstanceOf(ContractError);
+      expect((error as ContractError).code).toBe("FORBIDDEN");
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
