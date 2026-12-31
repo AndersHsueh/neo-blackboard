@@ -1,3 +1,4 @@
+import { openReadOnlyDatabase } from "../../src/sqlite-readonly";
 import { Database, type SQLQueryBindings as Value } from "bun:sqlite";
 import {
   chmodSync,
@@ -295,7 +296,7 @@ function snapshotContent(db: Database): string {
 function sameSnapshot(db: Database, backup: string, version: number, content: () => string) {
   try {
     if (!lstatSync(backup).isFile()) return false;
-    const snap = new Database(backup, { readonly: true, strict: true });
+    const snap = openReadOnlyDatabase(backup, { strict: true });
     try {
       return versionOf(snap) === version && snapshotContent(snap) === content();
     } finally {
@@ -312,7 +313,7 @@ function createSnapshot(db: Database, destination: string, mode: number, paired 
     db.query("VACUUM INTO ?").run(temp);
     let check: { quick_check: string } | null;
     try {
-      const snap = new Database(temp, { readonly: true, strict: true });
+      const snap = openReadOnlyDatabase(temp, { strict: true });
       try {
         check = snap.query("PRAGMA quick_check").get() as { quick_check: string } | null;
       } finally {
@@ -382,7 +383,7 @@ function pairedBackupMatches(
 ): boolean {
   try {
     if (!lstatSync(candidate).isFile()) return false;
-    const board = new Database(candidate, { readonly: true, strict: true });
+    const board = openReadOnlyDatabase(candidate, { strict: true });
     let marked: boolean;
     try {
       marked = backupMarker(board);
@@ -404,7 +405,7 @@ function pairedBackupMatches(
 
 function hasBackupMarker(candidate: string): boolean {
   try {
-    const db = new Database(candidate, { readonly: true, strict: true });
+    const db = openReadOnlyDatabase(candidate, { strict: true });
     try {
       return backupMarker(db);
     } finally {
@@ -541,7 +542,7 @@ function upgrade(db: Database, path: string | null, options: MigrateOptions): St
 function boardVersionOfFile(path: string): number | null {
   if (!existsSync(path)) return null;
   try {
-    const db = new Database(path, { readonly: true, strict: true });
+    const db = openReadOnlyDatabase(path, { strict: true });
     try {
       return versionOf(db);
     } finally {
@@ -564,7 +565,7 @@ export function restoreSnapshot(path: string, backupFile: string, kind: "board" 
     if (a.dev === b.dev && a.ino === b.ino)
       throw Error("backup path must differ from database");
   }
-  const snap = new Database(backupFile, { readonly: true, strict: true });
+  const snap = openReadOnlyDatabase(backupFile, { strict: true });
   try {
     const check = snap.query("PRAGMA quick_check").get() as { quick_check: string } | null;
     if (check?.quick_check !== "ok") throw Error("backup integrity check failed");

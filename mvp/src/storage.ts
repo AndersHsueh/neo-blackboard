@@ -253,6 +253,24 @@ const migrations: string[] = [
     paused_at INTEGER, updated_at INTEGER NOT NULL,
     PRIMARY KEY(project, org, agent, role)
   );
+  -- Backfill per-role scopes for employees appointed before v8 (v6/v7 stored one shared scope
+  -- per agent in member_bindings). Each live appointment inherits that shared binding scope;
+  -- for a pre-v8 multi-role employee, revoking one role keeps the shared scope as long as
+  -- another role remains active (prefer under-revoking over mistakenly stripping permissions).
+  INSERT OR IGNORE INTO recruitment_role_states(project, org, agent, role, read_topics, publish_topics, paused_at, updated_at)
+  SELECT
+    a.project,
+    a.org,
+    a.agent,
+    a.role,
+    COALESCE(json_extract(b.scope, '$.read'), '["room"]'),
+    COALESCE(json_extract(b.scope, '$.publish'), '["room"]'),
+    NULL,
+    COALESCE(b.updated_at, a.appointed_at)
+  FROM contract_appointments a
+  LEFT JOIN member_bindings b
+    ON b.project = a.project AND b.org = a.org AND b.agent = a.agent
+  WHERE a.revoked_at IS NULL;
 `,
 ];
 

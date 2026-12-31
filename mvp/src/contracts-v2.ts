@@ -1005,7 +1005,10 @@ export class ContractsV2 {
       this.orgRow(project, org);
       const a = this.actionRow(project, org, action);
       const attempt = this.attemptFor(a, attemptId);
-      if (attempt.state === "superseded") throw new ContractError("LEASE_INVALID", "attempt has been superseded");
+      if (attempt.state === "superseded") {
+        this.requireAttemptAppointment(project, org, attempt);
+        throw new ContractError("LEASE_INVALID", "attempt has been superseded");
+      }
       if (attempt.acked_event !== null) {
         this.requireAttemptAppointment(project, org, attempt);
         if (attempt.token !== token)
@@ -1100,7 +1103,10 @@ export class ContractsV2 {
           };
         throw new ContractError("STATE_CONFLICT", "attempt already submitted with another artifact");
       }
-      if (attempt.state === "superseded") throw new ContractError("LEASE_INVALID", "attempt has been superseded");
+      if (attempt.state === "superseded") {
+        this.requireAttemptAppointment(project, org, attempt);
+        throw new ContractError("LEASE_INVALID", "attempt has been superseded");
+      }
       if (attempt.state === "submitted") throw new ContractError("STATE_CONFLICT", "attempt already submitted");
       this.requireAttemptAppointment(project, org, attempt);
       if (attempt.token !== token || attempt.lease_until <= this.now())
@@ -1484,8 +1490,10 @@ export class ContractsV2 {
     const attempt = this.row<AttemptRow>("SELECT * FROM attempts WHERE attempt_id=?", attemptId);
     if (!attempt || attempt.project !== action.project || attempt.org !== action.org || attempt.action !== action.action)
       throw new ContractError("LEASE_INVALID", "unknown attempt for action " + action.action);
-    if (attempt.attempt !== action.attempts)
+    if (attempt.attempt !== action.attempts) {
+      this.requireAttemptAppointment(action.project, action.org, attempt);
       throw new ContractError("LEASE_INVALID", "attempt " + attempt.attempt + " is not current");
+    }
     return attempt;
   }
 

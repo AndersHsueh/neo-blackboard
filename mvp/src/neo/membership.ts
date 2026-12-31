@@ -283,6 +283,8 @@ export class Membership {
       employee,
     );
     const byRole = new Map(rows.map((r) => [r.role, r]));
+    const binding = this.bindingRow(employee);
+    const fallback = binding ? parseScope(binding.scope) : null;
     const activeRoles: Appointment[] = [];
     const readSet = new Set<string>();
     const pubSet = new Set<string>();
@@ -293,6 +295,11 @@ export class Membership {
       if (st) {
         for (const t of JSON.parse(st.read_topics) as string[]) readSet.add(t);
         for (const t of JSON.parse(st.publish_topics) as string[]) pubSet.add(t);
+      } else if (fallback) {
+        // Fallback to shared binding scope when a live role lacks a role_states row
+        // (prefer under-revoking over mistakenly stripping permissions).
+        for (const t of fallback.read) readSet.add(t);
+        for (const t of fallback.publish) pubSet.add(t);
       }
     }
     return {
@@ -432,7 +439,14 @@ export class Membership {
       artifact: item.artifact !== undefined ? normalizeText(item.artifact, 2048, "handover artifact") : null,
     }));
 
-    const { revoked, appointed, fromStillActive } = this.store.write(() => {
+    const {
+      revoked,
+      appointed,
+      fromStillActive,
+      fromHasUnpaused,
+      fromNextScope,
+      toEffectiveScope,
+    } = this.store.write(() => {
       const current = this.board.contracts.activeAppointment(this.project, this.org, role);
       if (!current || current.agent !== from)
         throw new ContractError(
@@ -441,6 +455,7 @@ export class Membership {
         );
       if (session !== null) this.assertSessionAvailable(session, to);
 
+      const at = this.clock();
       const rev = this.board.contracts.revoke({
         v: 2,
         project: this.project,
@@ -450,11 +465,39 @@ export class Membership {
         generation: current.generation,
       });
 
+      if (this.hasRoleStates()) {
+        this.store.run(
+          "DELETE FROM recruitment_role_states WHERE project=? AND org=? AND agent=? AND role=?",
+          this.project,
+          this.org,
+          from,
+          role,
+        );
+      }
+
       const remaining = this.liveAppointmentsFor(from);
+      let fromNext: MemberScope | null = null;
+      let fromUnpaused = remaining.length > 0;
       if (!remaining.length) {
         this.store.run(
-          "UPDATE member_bindings SET session=NULL,updated_at=? WHERE project=? AND org=? AND agent=?",
-          this.clock(),
+          "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+          JSON.stringify({ read: [], publish: [] }),
+          at,
+          this.project,
+          this.org,
+          from,
+        );
+        fromNext = { read: [], publish: [] };
+      } else if (this.hasRoleStates()) {
+        const union = this.activeRoleUnionScope(from, remaining);
+        fromNext = union.scope;
+        fromUnpaused = union.activeRoles.length > 0;
+        this.store.run(
+          fromUnpaused
+            ? "UPDATE member_bindings SET scope=?,updated_at=? WHERE project=? AND org=? AND agent=?"
+            : "UPDATE member_bindings SET session=NULL,scope=?,updated_at=? WHERE project=? AND org=? AND agent=?",
+          JSON.stringify(fromNext),
+          at,
           this.project,
           this.org,
           from,
@@ -469,9 +512,22 @@ export class Membership {
         role,
         agent: to,
       });
-      this.upsertBinding(to, session, displayName, scope);
+      let toScope = scope;
+      if (this.hasRoleStates()) {
+        this.store.run(
+          "INSERT INTO recruitment_role_states(project,org,agent,role,read_topics,publish_topics,paused_at,updated_at) VALUES (?,?,?,?,?,?,NULL,?) ON CONFLICT(project,org,agent,role) DO UPDATE SET read_topics=excluded.read_topics,publish_topics=excluded.publish_topics,paused_at=NULL,updated_at=excluded.updated_at",
+          this.project,
+          this.org,
+          to,
+          role,
+          JSON.stringify(scope.read),
+          JSON.stringify(scope.publish),
+          at,
+        );
+        toScope = this.activeRoleUnionScope(to, this.liveAppointmentsFor(to)).scope;
+      }
+      this.upsertBinding(to, session, displayName, toScope);
 
-      const at = this.clock();
       for (const h of handoverItems) {
         this.store.run(
           `INSERT INTO member_handovers(
@@ -496,10 +552,17 @@ export class Membership {
         role,
         from + "#" + rev.generation + "->" + to + "#" + next.generation,
       );
-      return { revoked: rev, appointed: next, fromStillActive: remaining.length > 0 };
+      return {
+        revoked: rev,
+        appointed: next,
+        fromStillActive: remaining.length > 0,
+        fromHasUnpaused: fromUnpaused,
+        fromNextScope: fromNext,
+        toEffectiveScope: toScope,
+      };
     });
 
-    this.board.setGrant({ agent: to, read: scope.read, publish: scope.publish });
+    this.board.setGrant({ agent: to, read: toEffectiveScope.read, publish: toEffectiveScope.publish });
     this.board.control(to, "active");
 
     let movedJobs = 0;
@@ -507,8 +570,13 @@ export class Membership {
       movedJobs = this.board.handoverJobs(from, to, "post handover");
     }
     this.board.releaseJobs(from, "post handover");
+    if (fromNextScope !== null) {
+      this.board.setGrant({ agent: from, read: fromNextScope.read, publish: fromNextScope.publish });
+    }
     if (!fromStillActive) {
       this.board.control(from, "offline");
+    } else if (!fromHasUnpaused) {
+      this.board.control(from, "paused");
     }
 
     return {
@@ -521,8 +589,8 @@ export class Membership {
         generation: appointed.generation,
         session,
         name: displayName,
-        read: scope.read,
-        publish: scope.publish,
+        read: toEffectiveScope.read,
+        publish: toEffectiveScope.publish,
         status: "active",
       },
       handover: this.handoverFor(to),

@@ -92,6 +92,21 @@ function setupOrg(board: Board) {
 }
 
 test("schema v8 stepwise migration from v7, fail-closed v7 Store, default open stays v4, and rollbacks", () => {
+  const fixture = resolve(here, "fixtures/storage-v7.ts");
+  const repoRoot = resolve(here, "../..");
+  const ref = Bun.spawnSync(["git", "-C", repoRoot, "show", "d7d1c24:mvp/src/storage.ts"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (ref.exitCode === 0) {
+    const expected = ref.stdout
+      .toString()
+      .replace('from "./sqlite-readonly";', 'from "../../src/sqlite-readonly";')
+      .replace('from "./cost-schema";', 'from "../../src/cost-schema";')
+      .replace('from "./cost-backup";', 'from "../../src/cost-backup";');
+    expect(readFileSync(fixture, "utf8")).toBe(expected);
+  }
+
   expect(BOARD_DEFAULT_SCHEMA_VERSION).toBe(4);
   expect(BOARD_RECRUITMENT_SCHEMA_VERSION).toBe(8);
   expect(BOARD_SCHEMA_VERSION).toBe(8);
@@ -1281,7 +1296,7 @@ test("per-role pause/revoke enforces ContractsV2 FORBIDDEN, preserves other role
     ).toThrow("publish denied");
     board.publish("multi1", { topic: "work", type: "report", summary: "still ok" }, "mr-work-ok");
 
-    // 4. P4.leasedAttemptAfterRevoke: leased attempt requires handoverTo, transfers atomically with gen+1, old holder gets STALE_GENERATION.
+    // 4. P4.leasedAttemptAfterRevoke & pause refusal:
     ms.join("bridge", {
       employee: "aud2",
       role: "auditor",
@@ -1299,30 +1314,65 @@ test("per-role pause/revoke enforces ContractsV2 FORBIDDEN, preserves other role
       title: "leased transfer test",
       role: "auditor",
     });
-    // Without handoverTo -> rejected!
+
+    // 4a. Pause with a leased attempt is rejected, listing attempt_id.
+    let pauseErr = "";
+    try {
+      rec.downsize("bridge", { employee: "aud2", role: "auditor", action: "pause", handoverTo: "bak1" });
+    } catch (e: any) {
+      pauseErr = String(e.message);
+    }
+    expect(pauseErr).toContain(dispLeased.attemptId);
+    expect(pauseErr).toContain("revoke/transfer");
+
+    // 4b. Revoke without handoverTo or without dispatcher is rejected.
     expect(() =>
       rec.downsize("bridge", { employee: "aud2", role: "auditor", action: "revoke" }),
     ).toThrow("STATE_CONFLICT");
+    expect(() =>
+      rec.downsize("bridge", { employee: "aud2", role: "auditor", action: "revoke", handoverTo: "bak1" }),
+    ).toThrow("INVALID_CONTRACT");
 
+    // 4c. Dispatcher without dispatch capability fails and rolls back atomically (original appt & lease intact).
+    const bakAppt = board.contracts.activeAppointment("alpha", "studio", "backup")!;
+    expect(() =>
+      rec.downsize("bridge", {
+        employee: "aud2",
+        role: "auditor",
+        action: "revoke",
+        handoverTo: "bak1",
+        dispatcher: { agent: "bak1", role: "backup", generation: bakAppt.generation },
+      }),
+    ).toThrow("FORBIDDEN");
+    expect(board.contracts.activeAppointment("alpha", "studio", "auditor")?.agent).toBe("aud2");
+    const stillLeased = board
+      .storeHandle()
+      .one<{ agent: string; state: string }>(
+        "SELECT agent,state FROM contract_attempts WHERE attempt_id=?",
+        dispLeased.attemptId,
+      )!;
+    expect(stillLeased).toEqual({ agent: "aud2", state: "leased" });
+
+    // 4d. Valid revoke + dispatcher transfers appointment to bak1 and re-dispatches via ContractsV2.dispatch().
     const revLeased = rec.downsize("bridge", {
       employee: "aud2",
       role: "auditor",
       action: "revoke",
       handoverTo: "bak1",
+      dispatcher: { agent: "lead1", role: "lead", generation: lead.generation },
     });
     expect(revLeased.movedAttempts).toBe(1);
-    const transferred = board
-      .storeHandle()
-      .one<{ agent: string; generation: number; token: string; state: string }>(
-        "SELECT agent,generation,token,state FROM contract_attempts WHERE attempt_id=?",
-        dispLeased.attemptId,
-      )!;
-    expect(transferred.agent).toBe("bak1");
-    expect(transferred.generation).toBe(dispLeased.generation + 1);
-    expect(transferred.token).not.toBe(dispLeased.token);
-    expect(transferred.state).toBe("leased");
+    expect(revLeased.reassignedAttempts).toHaveLength(1);
+    const nextAttempt = revLeased.reassignedAttempts[0]!;
+    expect(nextAttempt.agent).toBe("bak1");
+    expect(nextAttempt.role).toBe("auditor");
+    expect(nextAttempt.attempt).toBe(2);
 
-    // Old holder attempting to submit with old token receives STALE_GENERATION.
+    // Old attempt is superseded and old holder receives STALE_GENERATION on submit.
+    const oldAtt = board
+      .storeHandle()
+      .one<{ state: string }>("SELECT state FROM contract_attempts WHERE attempt_id=?", dispLeased.attemptId)!;
+    expect(oldAtt.state).toBe("superseded");
     expect(() =>
       board.contracts.submit({
         v: 2,
@@ -1335,8 +1385,181 @@ test("per-role pause/revoke enforces ContractsV2 FORBIDDEN, preserves other role
         summary: "stale submit",
       }),
     ).toThrow("STALE_GENERATION");
+
+    // Successor bak1 completes acknowledge AND submit using the token returned in reassignedAttempts!
+    const evH = board.publish("lead1", { topic: "audit", type: "task", summary: "ev-leased-handover" }, "ev-lh-1");
+    const acked = board.contracts.acknowledge({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-leased-1",
+      attemptId: nextAttempt.attemptId,
+      token: nextAttempt.token,
+      eventId: evH.id,
+    });
+    expect(acked.attemptId).toBe(nextAttempt.attemptId);
+    const submitted = board.contracts.submit({
+      v: 2,
+      project: "alpha",
+      org: "studio",
+      action: "act-leased-1",
+      attemptId: nextAttempt.attemptId,
+      token: nextAttempt.token,
+      artifact: "file:///bak-delivery",
+      summary: "bak1 completed handed-over attempt",
+    });
+    expect(submitted.author).toBe("bak1");
+    expect(submitted.version).toBe(1);
   } finally {
     board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v7->v8 migration backfills role_states preserving permissions, v8 transfer syncs both sides, keep on all-paused remaining and foreign jobDisposition are rejected", () => {
+  const dir = mkdtempSync(join(tmpdir(), "recruitment-v7-upgrade-"));
+  try {
+    // 1. Pre-v8 employee retains authenticate & read/publish scopes after v7 -> v8 upgrade.
+    const v7Path = join(dir, "upgrade.sqlite");
+    new Board(v7Path, "alpha").close();
+    Board.migrate(v7Path, { to: 7 });
+    const b7 = new Board(v7Path, "alpha");
+    try {
+      b7.contracts.createOrganization({
+        v: 2,
+        project: "alpha",
+        org: "studio",
+        by: "bridge",
+        roles: { lead: ["dispatch", "accept"], dev1: ["submit"], dev2: ["submit"], auditor: ["submit"] },
+      });
+      const ms7 = new Membership(b7, "studio", "bridge");
+      ms7.join("bridge", {
+        employee: "alice",
+        role: "dev1",
+        session: "s-alice",
+        read: ["room", "work"],
+        publish: ["room", "work"],
+      });
+      // Multi-role pre-v8 employee carol shares scope across dev2 & auditor.
+      ms7.join("bridge", {
+        employee: "carol",
+        role: "dev2",
+        session: "s-carol",
+        read: ["room", "work", "audit"],
+        publish: ["room", "work", "audit"],
+      });
+      ms7.join("bridge", {
+        employee: "carol",
+        role: "auditor",
+        session: "s-carol",
+        read: ["room", "work", "audit"],
+        publish: ["room", "work", "audit"],
+      });
+    } finally {
+      b7.close();
+    }
+
+    expect(Board.migrate(v7Path)).toMatchObject({ from: 7, to: 8, migrated: true });
+    const b8 = new Board(v7Path, "alpha");
+    try {
+      const ms8 = new Membership(b8, "studio", "bridge");
+      const alicePeer = ms8.authenticate("s-alice");
+      expect(alicePeer.read).toEqual(["room", "work"]);
+      expect(alicePeer.publish).toEqual(["room", "work"]);
+      ms8.assertRead(alicePeer, ["room", "work"]);
+      ms8.assertPublish(alicePeer, "work");
+
+      // Multi-role pre-v8 employee revoking 1 role keeps shared scope while other role stays active.
+      const rec8 = new Recruitment(b8, ms8);
+      rec8.downsize("bridge", { employee: "carol", role: "auditor", action: "revoke" });
+      const carolPeer = ms8.authenticate("s-carol");
+      expect(carolPeer.read).toEqual(["audit", "room", "work"]);
+      expect(carolPeer.publish).toEqual(["audit", "room", "work"]);
+
+      // 2. Membership.transfer on v8 syncs both from and to role states so successor can publish.
+      ms8.transfer("bridge", {
+        from: "alice",
+        to: "bob",
+        role: "dev1",
+        session: "s-bob",
+        read: ["room", "work"],
+        publish: ["room", "work"],
+      });
+      const bobPeer = ms8.authenticate("s-bob");
+      expect(bobPeer.read).toEqual(["room", "work"]);
+      expect(bobPeer.publish).toEqual(["room", "work"]);
+      ms8.assertPublish(bobPeer, "work");
+      expect(() => ms8.authenticate("s-alice")).toThrow("FORBIDDEN");
+
+      // 3. Item 3 + Suggestion c: when remaining role (dev1) is already paused, keep on room job is rejected;
+      // foreign jobId in jobDisposition is also rejected.
+      ms8.join("bridge", {
+        employee: "lead1",
+        role: "lead",
+        session: "s-lead",
+        read: ["room", "work", "audit"],
+        publish: ["room", "work", "audit"],
+      });
+      ms8.join("bridge", {
+        employee: "m1",
+        role: "auditor",
+        session: "s-m1",
+        read: ["room", "audit"],
+        publish: ["room", "audit"],
+      });
+      // Transfer dev2 from carol to m1 so m1 holds dev2 + auditor, then pause dev2.
+      ms8.transfer("bridge", {
+        from: "carol",
+        to: "m1",
+        role: "dev2",
+        session: "s-m1",
+        read: ["room", "work"],
+        publish: ["room", "work"],
+      });
+      rec8.downsize("bridge", { employee: "m1", role: "dev2", action: "pause" });
+
+      b8.subscribe({ agent: "m1", name: "m1-room", all: [{ topic: "room", type: "task" }] });
+      b8.subscribe({ agent: "lead1", name: "lead-note", all: [{ topic: "room", type: "note" }] });
+      b8.publish("lead1", { topic: "room", type: "task", summary: "m1-room-job" }, "r-m1-1");
+      b8.publish("lead1", { topic: "room", type: "note", summary: "lead-foreign" }, "r-lead-1");
+      b8.dispatch();
+      const m1Job = b8.storeHandle().one<{ id: string }>("SELECT id FROM jobs WHERE agent='m1' AND state='ready'")!;
+      const leadJob = b8.storeHandle().one<{ id: string }>("SELECT id FROM jobs WHERE agent='lead1' AND state='ready'")!;
+
+      // Foreign job id rejected with INVALID_CONTRACT.
+      expect(() =>
+        rec8.downsize("bridge", {
+          employee: "m1",
+          role: "auditor",
+          action: "revoke",
+          handoverTo: "bob",
+          jobDisposition: { [leadJob.id]: "handover" },
+        }),
+      ).toThrow("INVALID_CONTRACT");
+
+      // Keep rejected when all remaining roles (dev2) are paused!
+      expect(() =>
+        rec8.downsize("bridge", {
+          employee: "m1",
+          role: "auditor",
+          action: "revoke",
+          handoverTo: "bob",
+          jobDisposition: { [m1Job.id]: "keep" },
+        }),
+      ).toThrow("STATE_CONFLICT");
+
+      // Without keep, m1's job is handed over cleanly to bob.
+      const ok = rec8.downsize("bridge", {
+        employee: "m1",
+        role: "auditor",
+        action: "revoke",
+        handoverTo: "bob",
+      });
+      expect(ok.movedJobs).toBe(1);
+    } finally {
+      b8.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
