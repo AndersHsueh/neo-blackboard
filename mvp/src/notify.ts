@@ -250,6 +250,38 @@ export function attach(s: Store, probeOnly = false) {
 }
 
 /**
+ * Detach the notify sidecar and checkpoint the board WAL so closing the Store
+ * cannot leave board.sqlite dependent on an unflushed -wal file. Paired restore
+ * and file copies assume the main database is self-contained after Board.close().
+ *
+ * Merge note (#10+#12): without this, Board.close after notify.attach leaves a
+ * tiny board.sqlite + large -wal; interrupted cost paired-restore then removes
+ * the -wal and cost-control tests 21/22 fail with a schema-version error instead
+ * of COST_RESTORE_INVALID. Main (no notify attach) does not hit this.
+ */
+export function detach(s: Store) {
+  if (!attachedStores.has(s)) return;
+  const db = s.database();
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    /* best-effort checkpoint before detach */
+  }
+  try {
+    db.exec("DETACH DATABASE notify_db");
+  } catch {
+    /* ignore detach error */
+  }
+  attachedStores.delete(s);
+  dropSidecarStatements(s);
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    /* best-effort checkpoint after detach */
+  }
+}
+
+/**
  * Bun caches statements created through db.query() in a small per-connection cache
  * (about 20 entries). The notify sidecar adds enough distinct statements to overflow it,
  * which made every board statement recompile on each call. notify therefore keeps its own

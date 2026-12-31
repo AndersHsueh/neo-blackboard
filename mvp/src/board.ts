@@ -69,6 +69,7 @@ export class Board {
       this.discoverCost();
     } catch (error) {
       this.ownedCost?.close();
+      notify.detach(this.s);
       this.s.close();
       throw error;
     }
@@ -716,6 +717,7 @@ export class Board {
   close() {
     this.unwatch();
     this.listeners.clear();
+    notify.detach(this.s);
     this.s.close();
     this.ownedCost?.close();
   }
