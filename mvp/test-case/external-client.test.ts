@@ -1373,3 +1373,117 @@ test("capabilities returns FORBIDDEN when all roles are paused or revoked before
     }
   }
 });
+
+test("concurrent host starts elect exactly one owner across 50 rounds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-race-"));
+  const { path: dbPath, board } = makeV9Board(dir, "board.sqlite", "alpha");
+  board.close();
+  const n = 4;
+  try {
+    for (let round = 0; round < 50; round++) {
+      const sockDir = join(dir, "r" + round);
+      mkdirSync(sockDir, { mode: 0o700 });
+      const sockPath = join(sockDir, "host.sock");
+      const script = [
+        'import { ClientHost } from "' + resolve(here, "../src/client-host") + '";',
+        'import { Board } from "' + resolve(here, "../src/board") + '";',
+        'import { Membership } from "' + resolve(here, "../src/neo/membership") + '";',
+        'import { lstatSync } from "node:fs";',
+        "const b = new Board(" + JSON.stringify(dbPath) + ', "alpha");',
+        'const ms = new Membership(b, "studio", "bridge");',
+        "const h = new ClientHost({ board: b, membership: ms, socketPath: " + JSON.stringify(sockPath) + " });",
+        'if ((await Bun.stdin.text()) !== "go") process.exit(2);',
+        "try {",
+        "  await h.start();",
+        "  console.log(JSON.stringify({ ok: true, ino: lstatSync(" + JSON.stringify(sockPath) + ").ino }));",
+        "} catch (e) {",
+        "  console.log(JSON.stringify({ ok: false, err: e instanceof Error ? e.message : String(e) }));",
+        "}",
+        "await Bun.sleep(400);",
+        "process.exit(0);",
+      ].join("\n");
+      const procs = Array.from({ length: n }, () =>
+        Bun.spawn([process.execPath, "-e", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }),
+      );
+      await Bun.sleep(250);
+      for (const pr of procs) {
+        pr.stdin.write("go");
+        pr.stdin.end();
+      }
+      const results = await Promise.all(
+        procs.map(async (pr) => {
+          const text = (await new Response(pr.stdout).text()).trim();
+          const line = text.split("\n").pop() ?? "";
+          try {
+            return JSON.parse(line) as { ok: boolean; ino?: number; err?: string };
+          } catch {
+            return { ok: false, err: "unparseable: " + text };
+          }
+        }),
+      );
+      const winners = results.filter((r) => r.ok);
+      expect(winners.length).toBe(1);
+      const finalIno = lstatSync(sockPath).ino;
+      expect(winners[0]!.ino).toBe(finalIno);
+      for (const loser of results.filter((r) => !r.ok)) {
+        expect(loser.err ?? "").toContain("another client host instance is already running");
+      }
+      expect(results.filter((r) => !r.ok).length).toBe(n - 1);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120000);
+
+test("a host killed with SIGKILL releases the directory lock so a new host can start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nb-i5-kill-"));
+  const { path: dbPath, board } = makeV9Board(dir, "board.sqlite", "alpha");
+  const sockDir = join(dir, "s");
+  mkdirSync(sockDir, { mode: 0o700 });
+  const sockPath = join(sockDir, "host.sock");
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let host: ClientHost | undefined;
+  try {
+    const script = [
+      'import { ClientHost } from "' + resolve(here, "../src/client-host") + '";',
+      'import { Board } from "' + resolve(here, "../src/board") + '";',
+      'import { Membership } from "' + resolve(here, "../src/neo/membership") + '";',
+      "const b = new Board(" + JSON.stringify(dbPath) + ', "alpha");',
+      'const ms = new Membership(b, "studio", "bridge");',
+      "const h = new ClientHost({ board: b, membership: ms, socketPath: " + JSON.stringify(sockPath) + " });",
+      "await h.start();",
+      'console.log("ready");',
+      "await Bun.sleep(60000);",
+    ].join("\n");
+    child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+    let out = "";
+    const deadline = Date.now() + 5000;
+    while (!out.includes("ready") && Date.now() < deadline) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      out += new TextDecoder().decode(chunk.value);
+    }
+    expect(out).toContain("ready");
+    expect(lstatSync(sockPath).isSocket()).toBe(true);
+    child.kill(9);
+    await child.exited;
+    expect(existsSync(join(sockDir, "host.lock"))).toBe(true);
+
+    const ms = new Membership(board, "studio", "bridge");
+    host = new ClientHost({ board, membership: ms, socketPath: sockPath });
+    await host.start();
+    expect(lstatSync(sockPath).isSocket()).toBe(true);
+    const probe = createConnection(sockPath);
+    await new Promise<void>((resolve, reject) => {
+      probe.once("connect", () => resolve());
+      probe.once("error", reject);
+    });
+    probe.destroy();
+  } finally {
+    if (child && child.exitCode === null) child.kill(9);
+    await host?.close();
+    board.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

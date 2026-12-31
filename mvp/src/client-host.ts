@@ -1,6 +1,18 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  unlinkSync,
+  type Stats,
+} from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { randomBytes } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
@@ -150,6 +162,26 @@ function parseArtifacts(value: unknown): Result["artifacts"] {
   });
 }
 
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const LOCK_UN = 8;
+const PROBE_TIMEOUT_MS = 500;
+
+let libcSymbols: {
+  flock: (fd: number, op: number) => number;
+} | null = null;
+
+/** libc flock(2), loaded on first use. Linux only. */
+function libc() {
+  if (!libcSymbols) {
+    const lib = dlopen("libc.so.6", {
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    });
+    libcSymbols = lib.symbols as unknown as NonNullable<typeof libcSymbols>;
+  }
+  return libcSymbols;
+}
+
 function sendFrame(socket: Socket, frame: Record<string, unknown>) {
   if (!socket.destroyed && socket.writable) {
     socket.write(JSON.stringify(frame) + "\n");
@@ -169,6 +201,9 @@ export class ClientHost {
   private watchers = new Set<Watcher>();
   private unwatchBoard: (() => void) | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private lockFd: number | null = null;
+  private boundIno: number | null = null;
+  private selfProbeToken: string | null = null;
 
   constructor(options: ClientHostOptions) {
     this.board = options.board;
@@ -190,14 +225,19 @@ export class ClientHost {
   }
 
   /** Try to connect to an existing socket path. Only ECONNREFUSED marks it as a dead leftover. */
-  private probeSocket(path: string): Promise<"live" | "refused" | "other"> {
+  private probeSocket(path: string): Promise<"live" | "refused" | "other" | "timeout"> {
     return new Promise((resolve) => {
       const probe = createConnection(path);
-      const done = (result: "live" | "refused" | "other") => {
+      let settled = false;
+      const done = (result: "live" | "refused" | "other" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         probe.removeAllListeners();
         probe.destroy();
         resolve(result);
       };
+      const timer = setTimeout(() => done("timeout"), PROBE_TIMEOUT_MS);
       probe.once("connect", () => done("live"));
       probe.once("error", (err: NodeJS.ErrnoException) =>
         done(err.code === "ECONNREFUSED" ? "refused" : "other"),
@@ -206,6 +246,44 @@ export class ClientHost {
   }
 
   /**
+   * Take the exclusive, non-blocking flock on <socket dir>/host.lock.
+   * The lock file is never deleted; the kernel releases the lock if the process dies.
+   */
+  private acquireLock(dir: string): void {
+    if (this.lockFd !== null) return;
+    const lockPath = join(dir, "host.lock");
+    const fd = openSync(
+      lockPath,
+      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW,
+      0o600,
+    );
+    let rc: number;
+    try {
+      rc = libc().flock(fd, LOCK_EX | LOCK_NB);
+    } catch (err) {
+      closeSync(fd);
+      throw err;
+    }
+    if (rc !== 0) {
+      closeSync(fd);
+      throw Error("another client host instance is already running on " + this.socketPath);
+    }
+    this.lockFd = fd;
+  }
+
+  private releaseLock(): void {
+    const fd = this.lockFd;
+    if (fd === null) return;
+    this.lockFd = null;
+    try {
+      libc().flock(fd, LOCK_UN);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /**
+   * Only called while holding the directory lock.
    * Before listening: a live socket means another instance is running (refuse);
    * a dead socket (ECONNREFUSED) is removed; anything that is not a socket,
    * including dangling symlinks, is refused and left untouched.
@@ -231,11 +309,68 @@ export class ClientHost {
     unlinkSync(this.socketPath);
   }
 
+  /**
+   * After listen: the path must still be the socket this server just created.
+   * The probe sends a one-time token; only this server can receive it.
+   */
+  private async verifyBoundSocket(server: Server): Promise<void> {
+    const st = this.lstatOrNull(this.socketPath);
+    if (!st || !st.isSocket()) {
+      throw Error("socket path " + this.socketPath + " is not the socket this host created; refusing to serve");
+    }
+    const ino = st.ino;
+    const token = "nb-self-probe " + randomBytes(16).toString("hex");
+    this.selfProbeToken = token;
+    const reachedSelf = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        server.off("connection", onConn);
+        probe.removeAllListeners();
+        probe.destroy();
+        resolve(ok);
+      };
+      const onConn = (sock: Socket) => {
+        let buf = "";
+        sock.on("data", (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          if (buf.includes("\n") && buf.trim() === token) finish(true);
+        });
+      };
+      const probe = createConnection(this.socketPath);
+      const timer = setTimeout(() => finish(false), PROBE_TIMEOUT_MS);
+      server.on("connection", onConn);
+      probe.once("error", () => finish(false));
+      probe.once("connect", () => {
+        probe.write(token + "\n");
+      });
+    });
+    this.selfProbeToken = null;
+    const again = this.lstatOrNull(this.socketPath);
+    if (!reachedSelf || !again || !again.isSocket() || again.ino !== ino) {
+      throw Error("socket path " + this.socketPath + " is not the socket this host created; refusing to serve");
+    }
+    this.boundIno = ino;
+  }
+
   async start(): Promise<void> {
     if (this.server) return;
     const dir = dirname(this.socketPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
+    this.acquireLock(dir);
+    try {
+      await this.startLocked(dir);
+    } catch (err) {
+      this.releaseLock();
+      throw err;
+    }
+  }
+
+  /** Probe, unlink and listen while holding the directory lock. */
+  private async startLocked(_dir: string): Promise<void> {
     await this.clearStaleSocket();
 
     const server = createServer((socket) => this.handleConnection(socket));
@@ -269,6 +404,14 @@ export class ClientHost {
       process.umask(previousUmask);
     }
 
+    try {
+      await this.verifyBoundSocket(server);
+    } catch (err) {
+      this.server = null;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      throw err;
+    }
+
     this.unwatchBoard = this.board.onWake(() => this.flushWatchers());
     this.timer = setInterval(() => this.flushWatchers(), this.pollIntervalMs);
   }
@@ -292,13 +435,17 @@ export class ClientHost {
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    if (existsSync(this.socketPath)) {
+    const ownedIno = this.boundIno;
+    this.boundIno = null;
+    if (ownedIno !== null && existsSync(this.socketPath)) {
       try {
-        if (lstatSync(this.socketPath).isSocket()) unlinkSync(this.socketPath);
+        const st = lstatSync(this.socketPath);
+        if (st.isSocket() && st.ino === ownedIno) unlinkSync(this.socketPath);
       } catch {
         /* already removed */
       }
     }
+    this.releaseLock();
   }
 
   /** Push any newly available events to active watchers, re-authenticating each watcher first. */
@@ -360,6 +507,7 @@ export class ClientHost {
   private handleConnection(socket: Socket) {
     this.sockets.add(socket);
     let buffer = "";
+    let checkedSelfProbe = false;
 
     const cleanup = () => {
       this.sockets.delete(socket);
@@ -372,7 +520,17 @@ export class ClientHost {
     socket.on("error", cleanup);
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      buffer += chunk;
+      if (!checkedSelfProbe && this.selfProbeToken !== null) {
+        buffer += chunk;
+        if (!buffer.includes("\n")) return;
+        checkedSelfProbe = true;
+        if (buffer.trim() === this.selfProbeToken) {
+          socket.destroy();
+          return;
+        }
+      } else {
+        buffer += chunk;
+      }
       if (buffer.length > MAX_LINE_BYTES * 2) {
         sendFrame(socket, {
           v: CLIENT_PROTOCOL_VERSION,
