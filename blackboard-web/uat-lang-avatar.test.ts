@@ -306,7 +306,7 @@ test("no identity / no Logto: legacy snapshot keeps default icon and original na
 
 test("lang: first HTML served by the server and source index.html declare zh-CN with a Chinese title", async () => {
   const src = await Bun.file(resolve(import.meta.dir, "src/index.html")).text();
-  expect(src).toContain('<html lang="zh-CN">');
+  expect(src).toContain('<html lang="zh-CN" translate="no">');
   expect(src).toContain("<title>Blackboard · 协作观察台</title>");
   const { appBase } = setup(false);
   // dist fixture here is irrelevant; check the fallback HTML when dist/index.html is missing

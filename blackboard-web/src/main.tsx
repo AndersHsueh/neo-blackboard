@@ -385,25 +385,15 @@ function App() {
   );
 }
 /**
- * Top-bar right side: prominent "+ 新项目" button next to the signed-in user area.
+ * Top-bar right side: the signed-in user area.
  * Rendered only for a signed-in human (me from /api/me); hidden when signed out or in
  * legacy read-only observer mode (me === null). Not hidden by any media query.
  * The admin badge is display-only and never used for permission checks.
  */
-export function HeaderUserArea({
-  me,
-  onOpenNewProject,
-}: {
-  me: Me | null;
-  onOpenNewProject: () => void;
-}) {
+export function HeaderUserArea({ me }: { me: Me | null }) {
   if (!me) return null;
   return (
     <>
-      <button type="button" className="header-new-project-btn" onClick={onOpenNewProject}>
-        <Plus size={15} />
-        <span>{tr("新项目")}</span>
-      </button>
       <span className="header-user" title={me.displayName}>
         <img className="header-user-avatar" src={me.avatarUrl} alt="" />
         <span className="header-user-name">{me.displayName}</span>
@@ -747,7 +737,7 @@ function Shell({
               >
                 {pause ? <Play /> : <Pause />}
               </button>
-              <HeaderUserArea me={me} onOpenNewProject={onOpenNewProject} />
+              <HeaderUserArea me={me} />
             </div>
           </header>
           {route === "board" && unavailable && (

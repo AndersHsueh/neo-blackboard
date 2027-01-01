@@ -15,9 +15,10 @@ function preferred(): Locale {
   } catch {}
   return DEFAULT_LOCALE;
 }
-/** Value for document.documentElement.lang: Chinese zh-CN, English en, Japanese ja-JP. */
+/** Value for document.documentElement.lang: Chinese zh-CN, English en, Japanese ja. */
 export function htmlLang(language: Locale): string {
-  return language === "en-US" ? "en" : language;
+  const codes: Record<Locale, string> = { "zh-CN": "zh-CN", "en-US": "en", "ja-JP": "ja" };
+  return codes[language];
 }
 type LangTarget = { documentElement: { lang: string }; title: string };
 function applyLanguage(language: Locale, doc: LangTarget | undefined = typeof document === "undefined" ? undefined : document) {
