@@ -24,7 +24,7 @@ test("lang: default html lang is zh-CN when no preference is stored", async () =
   expect(i18n.htmlLang("en-US")).toBe("en");
 });
 
-test("lang: switching to English sets en, switching back to Chinese sets zh-CN, Japanese sets ja", async () => {
+test("lang: switching to English sets en, switching back to Chinese sets zh-CN, Japanese sets ja-JP", async () => {
   const i18n = await import("./src/i18n");
   i18n.changeLanguage("en-US");
   expect(fakeDoc.documentElement.lang).toBe("en");
@@ -33,7 +33,7 @@ test("lang: switching to English sets en, switching back to Chinese sets zh-CN, 
   i18n.changeLanguage("zh-CN");
   expect(fakeDoc.documentElement.lang).toBe("zh-CN");
   i18n.changeLanguage("ja-JP");
-  expect(fakeDoc.documentElement.lang).toBe("ja");
+  expect(fakeDoc.documentElement.lang).toBe("ja-JP");
   i18n.changeLanguage("zh-CN");
   expect(fakeDoc.documentElement.lang).toBe("zh-CN");
 });

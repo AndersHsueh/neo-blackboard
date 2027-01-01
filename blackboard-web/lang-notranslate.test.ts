@@ -46,11 +46,11 @@ test("lang #37: en-US browser without a saved choice defaults to Chinese and zh-
   expect(invalid.browserReads).toBe(0);
 });
 
-test("lang #37: switching between English, Japanese and Chinese sets en, ja and zh-CN", () => {
+test("lang #37: switching between English, Japanese and Chinese sets en, ja-JP and zh-CN", () => {
   const r = runLanguageScenario(null);
   expect(r.switched.map((s: any) => [s.locale, s.lang, s.saved])).toEqual([
     ["en-US", "en", "en-US"],
-    ["ja-JP", "ja", "ja-JP"],
+    ["ja-JP", "ja-JP", "ja-JP"],
     ["zh-CN", "zh-CN", "zh-CN"],
   ]);
   expect(r.switched.map((s: any) => s.text)).toEqual(["New project", "新規プロジェクト", "新项目"]);
@@ -58,7 +58,7 @@ test("lang #37: switching between English, Japanese and Chinese sets en, ja and 
 });
 
 test("lang #37: saved choices are restored on load regardless of browser language", () => {
-  for (const [saved, lang] of [["zh-CN", "zh-CN"], ["en-US", "en"], ["ja-JP", "ja"]]) {
+  for (const [saved, lang] of [["zh-CN", "zh-CN"], ["en-US", "en"], ["ja-JP", "ja-JP"]]) {
     const r = runLanguageScenario(saved);
     expect(r.initial.locale).toBe(saved);
     expect(r.initial.lang).toBe(lang);
