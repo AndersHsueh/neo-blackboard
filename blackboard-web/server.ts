@@ -14,6 +14,7 @@ import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
 import { formatMemberDisplayName } from "../mvp/src/member-labels";
 import { Board } from "../mvp/src/board";
 import {
+  bearerRejected,
   createWebPostHandler,
   postError,
   type WebPostServerOptions,
@@ -779,6 +780,10 @@ export function createAppServer(options: CreateServerOptions = {}) {
 
       const isPostEndpoint =
         pathname === "/api/posts" || pathname === "/api/posts/context";
+
+      // Reject agent credentials on human posting endpoints before reading any session.
+      if (isPostEndpoint && bearerRejected(req))
+        return postError(403, "FORBIDDEN", "发帖接口只接受人类登录会话");
 
       // --- Legacy read-only mode (no auth configured) ---
       if (!options.auth) {

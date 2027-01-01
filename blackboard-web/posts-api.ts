@@ -148,9 +148,6 @@ export function createWebPostHandler(deps: WebPostHttpDeps) {
     member: HumanMember,
   ): Promise<Response> {
     try {
-      if (bearerRejected(req))
-        return postError(403, "FORBIDDEN", "发帖接口只接受人类登录会话");
-
       if (url.pathname === "/api/posts/context" && req.method === "GET") {
         const ids = url.searchParams.getAll("id");
         if (ids.length !== 1 || !/^[0-9a-f]{16}$/.test(ids[0]))

@@ -56,9 +56,9 @@ describe("#32 permissions", () => {
 
   test("bearer tokens are rejected and observer mode returns JSON 403 without writes", async () => {
     const h = { Authorization: "Bearer agent-test" };
-    expect((await f.context(null, f.ids.alpha, h)).status).toBe(401);
+    expect((await f.context(null, f.ids.alpha, h)).status).toBe(403);
     expect((await f.post(null, { content: "x" }, { headers: h })).status).toBe(
-      401,
+      403,
     );
     expect((await f.context("alice", f.ids.alpha, h)).status).toBe(403);
     const both = await f.post("alice", { content: "x" }, { headers: h });
@@ -84,6 +84,70 @@ describe("#32 permissions", () => {
     const wrong = await fetch(f.base + "/api/posts", { method: "PUT" });
     expect(wrong.status).toBe(403);
   });
+
+  for (const cookieKind of ["none", "valid", "invalid"] as const) {
+    test(
+      "bearer is rejected before session validation on both post endpoints: " +
+        cookieKind +
+        " cookie",
+      async () => {
+        const user = cookieKind === "valid" ? "alice" : null;
+        const headers: Record<string, string> = {
+          Authorization: "Bearer agent-test",
+        };
+        if (cookieKind === "invalid")
+          headers.Cookie = "nb_session=invalid-session";
+        const original = f.store.validateSession;
+        let validations = 0;
+        f.store.validateSession = function (
+          ...args: Parameters<typeof original>
+        ) {
+          validations++;
+          return original.apply(this, args);
+        };
+        try {
+          const c = await f.context(user, f.ids.alpha, headers);
+          expect(c.status).toBe(403);
+          expect(c.headers.get("cache-control")).toBe("no-store");
+          const cb: any = await c.json();
+          expect(cb.error.code).toBe("FORBIDDEN");
+          expect(cb.loginUrl).toBeUndefined();
+
+          const p = await f.post(
+            user,
+            { content: "agent attempt" },
+            { headers },
+          );
+          expect(p.status).toBe(403);
+          expect(p.headers.get("cache-control")).toBe("no-store");
+          expect(p.data.error.code).toBe("FORBIDDEN");
+          expect(p.data.loginUrl).toBeUndefined();
+          expect(validations).toBe(0);
+        } finally {
+          f.store.validateSession = original;
+        }
+        expect(f.events()).toHaveLength(0);
+        expect(f.audits("web_post")).toHaveLength(0);
+
+        // Other endpoints keep their existing session-based behavior.
+        const meHeaders: Record<string, string> = { ...headers };
+        if (user)
+          meHeaders.Cookie =
+            "nb_session=" +
+            f.store.createSession(f.users.alice.memberId).rawToken;
+        for (const path of ["/api/me", "/api/board?id=" + f.ids.alpha]) {
+          const r = await fetch(f.base + path, { headers: meHeaders });
+          if (user) expect(r.status).toBe(200);
+          else {
+            expect(r.status).toBe(401);
+            expect(((await r.json()) as any).error.code).toBe(
+              "UNAUTHENTICATED",
+            );
+          }
+        }
+      },
+    );
+  }
 
   test("CSRF, Origin and cross-site checks", async () => {
     const bobCsrf = (await f.context("bob")).status;
