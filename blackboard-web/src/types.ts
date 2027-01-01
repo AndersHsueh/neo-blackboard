@@ -40,6 +40,8 @@ export type Agent = {
   mode: string;
   origin?: "external" | "internal";
   capabilityLabels?: string[];
+  kind?: "human" | "agent" | "external" | "system";
+  displayLabel?: string;
 };
 export type Goal = {
   id: string;
