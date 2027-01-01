@@ -69,6 +69,17 @@ export function Art({ i }: { i: number }) {
   );
 }
 const hues = ["#e4a181", "#acc0ac", "#abc0d1", "#ddbb76", "#c1b6d4"];
+/**
+ * Avatar for a board member: uses the server-provided identity avatarUrl when present
+ * (human members with an identity store), otherwise the generated default icon.
+ */
+export function MemberAvatar({ index, src }: { index: number; src?: string }) {
+  if (src) {
+    return <img aria-hidden className="avatar avatar-img" src={src} alt="" />;
+  }
+  return <Avatar index={index} />;
+}
+
 export function Avatar({ index }: { index: number }) {
   const n = Math.abs(index) % 5;
   return (

@@ -77,7 +77,10 @@ export function UserMenu({
       >
         <img className="user-card-avatar" src={me.avatarUrl} alt="" />
         <span className="user-card-meta">
-          <strong className="user-card-name">{me.displayName}</strong>
+          <strong className="user-card-name">
+            {me.displayName}
+            {me.role === "admin" && <span className="admin-badge">{tr("管理员")}</span>}
+          </strong>
           {me.email ? <span className="user-card-email">{me.email}</span> : null}
         </span>
         <ChevronsUpDown size={15} className="user-card-caret" />
