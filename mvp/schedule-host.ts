@@ -5,6 +5,14 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Board } from "./src/board";
+import {
+  acquireHostLock,
+  removeHostHeartbeat,
+  SCHEDULE_HEARTBEAT_FILENAME,
+  SCHEDULE_LOCK_FILENAME,
+  scheduleHostDir,
+  writeHostHeartbeat,
+} from "./src/host-liveness";
 import { runScheduledReviews } from "./src/scheduled-review";
 import { BOARD_SCHEMA_VERSION, BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand } from "./src/storage";
 
@@ -55,6 +63,8 @@ async function main(args: string[]) {
   let wake: (() => void) | undefined;
   const boards = new Map<string, Board>();
   let inFlight: Promise<void> | undefined;
+  let hostLock: { release: () => void } | undefined;
+  const lockDir = scheduleHostDir(path);
 
   const onSignal = (signal: NodeJS.Signals) => {
     stopping = true;
@@ -96,6 +106,15 @@ async function main(args: string[]) {
     if (values.project !== undefined && !projects().includes(values.project))
       throw Error("project does not exist in board database: " + values.project);
 
+    hostLock = acquireHostLock(lockDir, SCHEDULE_LOCK_FILENAME, "schedule-host");
+    writeHostHeartbeat(lockDir, SCHEDULE_HEARTBEAT_FILENAME, {
+      service: "schedule-host",
+      pid: process.pid,
+      dbPath: path,
+      project: values.project ?? null,
+      at: Date.now(),
+      tick: 0,
+    });
     log({ status: "started", path, tickMs, project: values.project ?? null });
     let count = 0;
 
@@ -131,6 +150,14 @@ async function main(args: string[]) {
         }
       }
       count++;
+      writeHostHeartbeat(lockDir, SCHEDULE_HEARTBEAT_FILENAME, {
+        service: "schedule-host",
+        pid: process.pid,
+        dbPath: path,
+        project: values.project ?? null,
+        at: now,
+        tick: count,
+      });
       if (count === 1 || fired > 0 || dispatched > 0)
         log({ status: "tick", tick: count, at: now, fired, dispatched });
     };
@@ -158,6 +185,11 @@ async function main(args: string[]) {
       try {
         for (const board of boards.values()) board.close();
       } finally {
+        if (hostLock) {
+          removeHostHeartbeat(lockDir, SCHEDULE_HEARTBEAT_FILENAME);
+          hostLock.release();
+          hostLock = undefined;
+        }
         inspect?.close();
         process.off("SIGTERM", onSignal);
         process.off("SIGINT", onSignal);

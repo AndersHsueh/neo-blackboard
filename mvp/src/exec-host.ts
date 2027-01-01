@@ -21,6 +21,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
+import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
 import type { NeoActor } from "./neo/actor";
 import { Membership } from "./neo/membership";
@@ -290,6 +291,7 @@ export class ExecHost {
   private readonly activeAgents = new Set<string>();
   private readonly workerCloses = new Set<Promise<void>>();
   private hostIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lockFd: number | null = null;
   private board: Board | null = null;
   private runtime: Runtime | null = null;
@@ -935,6 +937,19 @@ export class ExecHost {
         },
         onError: (err) => this.log?.({ event: "runtime_error", error: String(err) }),
       });
+      const writeHeartbeat = () => {
+        writeHostHeartbeat(this.execDir, EXEC_HEARTBEAT_FILENAME, {
+          service: "exec-host",
+          pid: process.pid,
+          dbPath: this.dbPath,
+          project: this.project,
+          at: Date.now(),
+          mode: this.mode,
+        });
+      };
+      writeHeartbeat();
+      this.heartbeatTimer = setInterval(writeHeartbeat, Math.max(100, Math.min(this.scanMs * 2, 2_000)));
+      this.heartbeatTimer.unref?.();
       this.running = true;
       this.runtime.start();
       this.refreshHostIdleTimer();
@@ -965,6 +980,10 @@ export class ExecHost {
   async stop(): Promise<void> {
     if (!this.running && this.lockFd === null && !this.board) return;
     this.running = false;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.hostIdleTimer) {
       clearTimeout(this.hostIdleTimer);
       this.hostIdleTimer = null;
@@ -986,6 +1005,7 @@ export class ExecHost {
         this.board.close();
         this.board = null;
       }
+      removeHostHeartbeat(this.execDir, EXEC_HEARTBEAT_FILENAME);
       this.releaseLock();
       const resolvers = this.stopResolvers.splice(0);
       for (const r of resolvers) r();
