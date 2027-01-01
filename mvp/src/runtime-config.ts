@@ -208,8 +208,8 @@ function assertNoSecretValues(value: unknown, path: string): void {
 }
 
 /** Reject untrusted directories anywhere from / to the directory containing the runtime config. */
-function assertSafeRuntimeConfigDirectories(filePath: string): void {
-  const absolute = isAbsolute(filePath) ? filePath : process.cwd() + "/" + filePath;
+function assertSafeRuntimeConfigDirectories(filePath: string, label = "runtime config", baseDir = process.cwd()): void {
+  const absolute = isAbsolute(filePath) ? filePath : baseDir + "/" + filePath;
   const parts = absolute.split("/").filter((p) => p.length > 0);
   // The last component is the config file itself; readBoundedRegularFile checks that it is a regular file.
   const dirParts = parts.slice(0, -1);
@@ -223,23 +223,23 @@ function assertSafeRuntimeConfigDirectories(filePath: string): void {
       const code = (err as NodeJS.ErrnoException)?.code;
       throw new ContractError(
         "INVALID_CONTRACT",
-        "cannot inspect runtime config directory" + (code ? " (" + code + ")" : "") + ": " + dir,
+        "cannot inspect " + label + " directory" + (code ? " (" + code + ")" : "") + ": " + dir,
       );
     }
     if (st.isSymbolicLink()) {
-      throw new ContractError("INVALID_CONTRACT", "runtime config directory must not be a symlink: " + dir);
+      throw new ContractError("INVALID_CONTRACT", label + " directory must not be a symlink: " + dir);
     }
     if (!st.isDirectory()) {
-      throw new ContractError("INVALID_CONTRACT", "runtime config path component is not a directory: " + dir);
+      throw new ContractError("INVALID_CONTRACT", label + " path component is not a directory: " + dir);
     }
     if ((st.mode & 0o002) !== 0) {
-      throw new ContractError("INVALID_CONTRACT", "runtime config directory must not be world-writable: " + dir);
+      throw new ContractError("INVALID_CONTRACT", label + " directory must not be world-writable: " + dir);
     }
     if (uid !== undefined && st.uid === uid) return;
     if (st.uid === 0 && (st.mode & 0o022) === 0) return;
     throw new ContractError(
       "INVALID_CONTRACT",
-      "runtime config directory has an untrusted owner or permissions: " + dir,
+      label + " directory has an untrusted owner or permissions: " + dir,
     );
   };
 
@@ -273,6 +273,17 @@ function readBoundedRegularFile(
     const fst = fstatSync(fd);
     if (!fst.isFile()) {
       throw new ContractError("INVALID_CONTRACT", label + " must be a regular file: " + resolved);
+    }
+    if (label === "runtime config") {
+      if ((fst.mode & 0o7000) !== 0) {
+        throw new ContractError(
+          "INVALID_CONTRACT",
+          "runtime config must not have setuid, setgid, or sticky bits: " + resolved,
+        );
+      }
+      if (fst.nlink > 1) {
+        throw new ContractError("INVALID_CONTRACT", "runtime config must not be a hard link: " + resolved);
+      }
     }
     if (allowedModes && process.platform !== "win32") {
       const perm = fst.mode & 0o777;
@@ -465,7 +476,10 @@ function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
 export function validateRuntimeSettingsDir(settingsDir: string): string {
   const resolvedDir = resolve(settingsDir);
   const settingsPath = join(resolvedDir, "settings.json");
+  const unnormalized = settingsDir + "/settings.json";
+  assertSafeRuntimeConfigDirectories(unnormalized, "settingsDir");
   readBoundedRegularFile(settingsPath, [0o600], "settings.json");
+  assertSafeRuntimeConfigDirectories(unnormalized, "settingsDir");
   return settingsPath;
 }
 
@@ -486,6 +500,8 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
   const neoSource = resolvePathField(raw.neoSource, "neoSource", baseDir);
   const settingsDir = resolvePathField(raw.settingsDir, "settingsDir", baseDir);
   const policyFile = resolvePathField(raw.policyFile, "policyFile", baseDir);
+  const rawPolicyFile = (raw.policyFile as string).trim();
+  assertSafeRuntimeConfigDirectories((raw.settingsDir as string).trim() + "/settings.json", "settingsDir", baseDir);
   const workspaceRoot = resolvePathField(raw.workspaceRoot, "workspaceRoot", baseDir);
 
   if (!raw.roles || typeof raw.roles !== "object" || Array.isArray(raw.roles)) {
@@ -502,8 +518,15 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
 
   let policy: ModelPolicy;
   try {
+    assertSafeRuntimeConfigDirectories(rawPolicyFile, "policyFile", baseDir);
     const policyText = readBoundedRegularFile(policyFile, undefined, "policyFile");
-    const parsedPolicy: unknown = JSON.parse(policyText);
+    assertSafeRuntimeConfigDirectories(rawPolicyFile, "policyFile", baseDir);
+    let parsedPolicy: unknown;
+    try {
+      parsedPolicy = JSON.parse(policyText);
+    } catch {
+      throw new ContractError("INVALID_CONTRACT", "policyFile is not valid JSON");
+    }
     assertNoSecretValues(parsedPolicy, "policyFile");
     policy = normalizeModelPolicy(parsedPolicy);
   } catch (err) {
@@ -542,7 +565,7 @@ export function loadRuntimeConfig(filePath: string): RuntimeConfig {
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new ContractError("INVALID_CONTRACT", "runtime config is not valid JSON: " + resolved);
+    throw new ContractError("INVALID_CONTRACT", "runtime config is not valid JSON");
   }
   return normalizeRuntimeConfig(parsed, dirname(resolved));
 }

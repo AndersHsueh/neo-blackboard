@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
   readdirSync,
@@ -27,6 +28,7 @@ import { Runtime } from "../src/runtime";
 import {
   loadRuntimeConfig,
   normalizeRuntimeConfig,
+  validateRuntimeSettingsDir,
   type DeliverableContext,
   type RuntimeActorLike,
   type RuntimeConfig,
@@ -1021,6 +1023,7 @@ function securityConfigFixture() {
   standins.push(standin);
   const policyFile = join(dir, "policy.json");
   writeStandinPolicy(policyFile, standin);
+  mkdirSync(join(dir, "settings"), { mode: 0o700 });
   const cfg = {
     org: "acme",
     neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
@@ -1181,4 +1184,110 @@ test("#33 runtime config rejects secret-like values in nested fields without ech
   const policyMessage = errorText(() => loadRuntimeConfig(writeConfigFile(dir, "policy-secret.json", cfg)));
   expect(policyMessage).toBe("INVALID_CONTRACT: runtime config must not contain secret-like value in field: policyFile.pricing[0].model");
   expect(policyMessage).not.toContain("FAKEPOLICYVALUE123");
+});
+
+for (const field of ["policyFile", "settingsDir"] as const) {
+  test("#33 runtime config rejects symlinked " + field + " directories and ancestors", () => {
+    const { dir, cfg, policyFile } = securityConfigFixture();
+    const real = join(dir, "real");
+    const child = join(real, "child");
+    mkdirSync(child, { recursive: true, mode: 0o700 });
+    writeFileSync(join(real, "policy.json"), readFileSync(policyFile), { mode: 0o600 });
+    writeFileSync(join(child, "policy.json"), readFileSync(policyFile), { mode: 0o600 });
+    writeFileSync(join(real, "settings.json"), "{}", { mode: 0o600 });
+    writeFileSync(join(child, "settings.json"), "{}", { mode: 0o600 });
+    const link = join(dir, "link");
+    symlinkSync(real, link);
+    const value = (d: string) => (field === "policyFile" ? join(d, "policy.json") : d);
+
+    const load = (v: string) => loadRuntimeConfig(writeConfigFile(dir, "runtime.json", { ...cfg, [field]: v }));
+    expect(load(value(real)).org).toBe("acme");
+    expect(load(value(child)).org).toBe("acme");
+
+    const cases = [
+      value(link),
+      value(join(link, "child")),
+      field === "policyFile" ? link + "/../real/policy.json" : link + "/../real",
+      relative(dir, value(link)),
+    ];
+    for (const v of cases) {
+      expect(errorText(() => load(v))).toContain(field + " directory must not be a symlink: " + link);
+    }
+    if (field === "settingsDir") {
+      expect(validateRuntimeSettingsDir(real)).toBe(join(real, "settings.json"));
+      for (const v of [link, join(link, "child")]) {
+        expect(errorText(() => validateRuntimeSettingsDir(v))).toContain("settingsDir directory must not be a symlink: " + link);
+      }
+    }
+  });
+
+  test("#33 runtime config rejects world-writable " + field + " directories and ancestors", () => {
+    const { dir, cfg, policyFile } = securityConfigFixture();
+    const parent = join(dir, "parent");
+    const leaf = join(parent, "leaf");
+    mkdirSync(leaf, { recursive: true, mode: 0o700 });
+    writeFileSync(join(leaf, "policy.json"), readFileSync(policyFile), { mode: 0o600 });
+    writeFileSync(join(leaf, "settings.json"), "{}", { mode: 0o600 });
+    const file = writeConfigFile(dir, "runtime.json", {
+      ...cfg,
+      [field]: field === "policyFile" ? join(leaf, "policy.json") : leaf,
+    });
+    expect(loadRuntimeConfig(file).org).toBe("acme");
+    for (const target of [parent, leaf]) {
+      for (const mode of [0o777, 0o1777, 0o702]) {
+        chmodSync(target, mode);
+        try {
+          const expected = field + " directory must not be world-writable: " + target;
+          expect(errorText(() => loadRuntimeConfig(file))).toContain(expected);
+          if (field === "settingsDir") {
+            expect(errorText(() => validateRuntimeSettingsDir(leaf))).toContain(expected);
+          }
+        } finally {
+          chmodSync(target, 0o700);
+        }
+      }
+    }
+    expect(loadRuntimeConfig(file).org).toBe("acme");
+  });
+}
+
+test("#33 runtime config and policy JSON parse errors use fixed messages without echoing content", () => {
+  const { dir, cfg, policyFile } = securityConfigFixture();
+  const marker = "PRIVATE_FRAGMENT_91827";
+  const invalid = [marker, '{"' + marker + '": }', '{"ok":' + marker + "}"];
+  for (const content of invalid) {
+    const file = join(dir, "invalid-runtime.json");
+    writeFileSync(file, content, { mode: 0o600 });
+    chmodSync(file, 0o600);
+    const message = errorText(() => loadRuntimeConfig(file));
+    expect(message).toBe("INVALID_CONTRACT: runtime config is not valid JSON");
+    expect(message).not.toContain(marker);
+
+    writeFileSync(policyFile, content);
+    const validFile = writeConfigFile(dir, "runtime.json", cfg);
+    const policyMessage = errorText(() => loadRuntimeConfig(validFile));
+    expect(policyMessage).toBe("INVALID_CONTRACT: policyFile is not valid JSON");
+    expect(policyMessage).not.toContain(marker);
+  }
+});
+
+test("#33 runtime config rejects setuid, setgid, sticky bits, and hard links", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const file = writeConfigFile(dir, "runtime.json", cfg);
+  for (const base of [0o600, 0o640]) {
+    for (const special of [0o4000, 0o2000, 0o1000, 0o7000]) {
+      chmodSync(file, base | special);
+      expect(lstatSync(file).mode & 0o7777).toBe(base | special);
+      expect(errorText(() => loadRuntimeConfig(file))).toContain("runtime config must not have setuid, setgid, or sticky bits");
+    }
+    chmodSync(file, base);
+    expect(loadRuntimeConfig(file).org).toBe("acme");
+  }
+  const hard = join(dir, "hardlink.json");
+  linkSync(file, hard);
+  expect(lstatSync(file).nlink).toBe(2);
+  expect(errorText(() => loadRuntimeConfig(file))).toContain("runtime config must not be a hard link");
+  expect(errorText(() => loadRuntimeConfig(hard))).toContain("runtime config must not be a hard link");
+  rmSync(hard);
+  expect(loadRuntimeConfig(file).org).toBe("acme");
 });

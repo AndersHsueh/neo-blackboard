@@ -59,184 +59,191 @@ if (skipReason) {
       let host: ExecHost | undefined;
       let failure: string | null = null;
       let captured = "";
+      const waitForResult = (fn: () => boolean, timeoutMs: number): Promise<void> =>
+        waitFor(() => {
+          if (proxy.leakedUpstream()) throw new Error("API key detected in upstream response");
+          return fn();
+        }, timeoutMs);
       const capture = captureOutput();
       try {
-        const dbPath = join(dir, "demo.sqlite");
-        const init = new Board(dbPath, "demo");
-        init.close();
-        Board.migrate(dbPath, { to: BOARD_SCHEMA_VERSION });
+        await proxy.guard((async () => {
+          const dbPath = join(dir, "demo.sqlite");
+          const init = new Board(dbPath, "demo");
+          init.close();
+          Board.migrate(dbPath, { to: BOARD_SCHEMA_VERSION });
 
-        const settingsDir = join(dir, "settings");
-        mkdirSync(settingsDir, { mode: 0o700 });
-        // The worker receives only a placeholder. The metering proxy adds the real key in memory.
-        const settingsFile = join(settingsDir, "settings.json");
-        writePrivate(settingsFile, {
-          default_provider: REAL_MODEL_PROVIDER,
-          default_model_tier: "default",
-          classifier_provider: REAL_MODEL_PROVIDER,
-          classifier_model_name: REAL_MODEL_NAME,
-          providers: [
-            {
-              provider_name: REAL_MODEL_PROVIDER,
-              api_type: "anthropic",
-              provider_type: "anthropic",
-              base_url: proxy.url + "/v1",
-              api_key: "local-metering-proxy-placeholder",
-              default_model_name: REAL_MODEL_NAME,
-              deep_reasoning_model_name: REAL_MODEL_NAME,
-              balanced_model_name: REAL_MODEL_NAME,
-              fast_model_name: REAL_MODEL_NAME,
-              max_tokens: 256,
-              temperature: 0,
-              context_window: 100_000,
-            },
-          ],
-          retry: { max_attempts: 1 },
-          memory: { enabled: false },
-        });
-        expect(lstatSync(dir).mode & 0o777).toBe(0o700);
-        expect(lstatSync(settingsDir).mode & 0o777).toBe(0o700);
-        expect(lstatSync(settingsFile).mode & 0o777).toBe(0o600);
-
-        const policy = normalizeModelPolicy({
-          provider: REAL_MODEL_PROVIDER,
-          model: REAL_MODEL_NAME,
-          autoModel: false,
-          fallback: false,
-          advisor: "off",
-          maxCalls: REAL_MODEL_MAX_CALLS,
-          maxCallMicroUSD: 500_000,
-          feeLimitMicroUSD: 2_000_000,
-          principalCents: 10_000,
-          pricing: [{ provider: REAL_MODEL_PROVIDER, model: REAL_MODEL_NAME, input: 2, output: 8 }],
-        });
-        const policyFile = join(dir, "policy.json");
-        writePrivate(policyFile, policy);
-        const ledger = CostLedger.create(dbPath + ".cost.sqlite", "demo");
-        try {
-          ledger.configure(policy);
-        } finally {
-          ledger.close();
-        }
-
-        const board = new Board(dbPath, "demo");
-        try {
-          board.contracts.createOrganization({
-            v: 2,
-            project: "demo",
-            org: "acme",
-            by: "boss",
-            roles: { maker: ["submit"] },
-          });
-          board.register({
-            agent: "boss",
-            read: ["room", "reports", "alerts"],
-            publish: ["room", "reports", "alerts"],
-          });
-        } finally {
-          board.close();
-        }
-
-        const configFile = join(dir, "runtime.json");
-        writePrivate(configFile, {
-          org: "acme",
-          neoSource: source,
-          settingsDir,
-          policyFile,
-          workspaceRoot: join(dir, "workspaces"),
-          manager: "boss",
-          roles: {
-            maker: {
-              systemPrompt: "You are a maker. Follow the task and reply with a short answer.",
-              subscriptions: [{ topic: "room", type: "task" }],
-              toolTier: "text",
-              turnTimeoutMs: 90_000,
-            },
-          },
-          limits: { maxConcurrency: 1, scanIntervalMs: 200 },
-        });
-
-        host = new ExecHost({
-          dbPath,
-          project: "demo",
-          host: "boss",
-          actorRoot: join(dir, "actors"),
-          mode: "resident",
-          scanMs: 100,
-          timeoutMs: 100_000,
-          runtimeConfig: loadRuntimeConfig(configFile),
-          actorFactory: (ctx) =>
-            new NeoActor({
-              board: ctx.board,
-              agent: ctx.agent,
-              root: ctx.actorRoot,
-              system: ctx.roleConfig.systemPrompt,
-              source: ctx.runtimeConfig.neoSource,
-              settings: ctx.runtimeConfig.settingsDir,
-              policy: ctx.runtimeConfig.policy,
-              trace: (event) => {
-                if (event.kind === "start") traces.push({ kind: event.kind, provider: event.provider, model: event.model });
-                else if (event.kind === "done")
-                  traces.push({
-                    kind: event.kind,
-                    promptTokens: event.promptTokens,
-                    completionTokens: event.completionTokens,
-                  });
+          const settingsDir = join(dir, "settings");
+          mkdirSync(settingsDir, { mode: 0o700 });
+          // The worker receives only a random per-run local token. The metering proxy adds the real key in memory.
+          const settingsFile = join(settingsDir, "settings.json");
+          writePrivate(settingsFile, {
+            default_provider: REAL_MODEL_PROVIDER,
+            default_model_tier: "default",
+            classifier_provider: REAL_MODEL_PROVIDER,
+            classifier_model_name: REAL_MODEL_NAME,
+            providers: [
+              {
+                provider_name: REAL_MODEL_PROVIDER,
+                api_type: "anthropic",
+                provider_type: "anthropic",
+                base_url: proxy.url + "/v1",
+                api_key: proxy.localToken,
+                default_model_name: REAL_MODEL_NAME,
+                deep_reasoning_model_name: REAL_MODEL_NAME,
+                balanced_model_name: REAL_MODEL_NAME,
+                fast_model_name: REAL_MODEL_NAME,
+                max_tokens: 256,
+                temperature: 0,
+                context_window: 100_000,
               },
-            }),
-          log: (entry) => logs.push(entry),
-        });
-        host.start();
-        expect(host.registeredDynamicAgents()).toEqual([]);
-
-        const hiring = new Board(dbPath, "demo");
-        try {
-          hiring.register({ agent: "maker-real", read: ["room", "reports"], publish: ["room", "reports"] });
-          hiring.contracts.appoint({
-            v: 2,
-            project: "demo",
-            org: "acme",
-            role: "maker",
-            agent: "maker-real",
-            by: "boss",
+            ],
+            retry: { max_attempts: 1 },
+            memory: { enabled: false },
           });
-        } finally {
-          hiring.close();
-        }
-        const h = host;
-        await waitFor(() => h.registeredDynamicAgents().includes("maker-real"), 5_000);
+          expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+          expect(lstatSync(settingsDir).mode & 0o777).toBe(0o700);
+          expect(lstatSync(settingsFile).mode & 0o777).toBe(0o600);
 
-        const b = h.boardHandle();
-        const task = b.publish(
-          "boss",
-          { topic: "room", type: "task", summary: "Reply with exactly this text and nothing else: NB33-REAL-OK" },
-          "real-task-1",
-        );
-        await waitFor(() => {
-          if (proxy.stats.blocked > 0) return true;
-          if (b.audit().some((a) => a.action === "runtime.worker_start_failed")) return true;
-          return b
+          const policy = normalizeModelPolicy({
+            provider: REAL_MODEL_PROVIDER,
+            model: REAL_MODEL_NAME,
+            autoModel: false,
+            fallback: false,
+            advisor: "off",
+            maxCalls: REAL_MODEL_MAX_CALLS,
+            maxCallMicroUSD: 500_000,
+            feeLimitMicroUSD: 2_000_000,
+            principalCents: 10_000,
+            pricing: [{ provider: REAL_MODEL_PROVIDER, model: REAL_MODEL_NAME, input: 2, output: 8 }],
+          });
+          const policyFile = join(dir, "policy.json");
+          writePrivate(policyFile, policy);
+          const ledger = CostLedger.create(dbPath + ".cost.sqlite", "demo");
+          try {
+            ledger.configure(policy);
+          } finally {
+            ledger.close();
+          }
+
+          const board = new Board(dbPath, "demo");
+          try {
+            board.contracts.createOrganization({
+              v: 2,
+              project: "demo",
+              org: "acme",
+              by: "boss",
+              roles: { maker: ["submit"] },
+            });
+            board.register({
+              agent: "boss",
+              read: ["room", "reports", "alerts"],
+              publish: ["room", "reports", "alerts"],
+            });
+          } finally {
+            board.close();
+          }
+
+          const configFile = join(dir, "runtime.json");
+          writePrivate(configFile, {
+            org: "acme",
+            neoSource: source,
+            settingsDir,
+            policyFile,
+            workspaceRoot: join(dir, "workspaces"),
+            manager: "boss",
+            roles: {
+              maker: {
+                systemPrompt: "You are a maker. Follow the task and reply with a short answer.",
+                subscriptions: [{ topic: "room", type: "task" }],
+                toolTier: "text",
+                turnTimeoutMs: 90_000,
+              },
+            },
+            limits: { maxConcurrency: 1, scanIntervalMs: 200 },
+          });
+
+          host = new ExecHost({
+            dbPath,
+            project: "demo",
+            host: "boss",
+            actorRoot: join(dir, "actors"),
+            mode: "resident",
+            scanMs: 100,
+            timeoutMs: 100_000,
+            runtimeConfig: loadRuntimeConfig(configFile),
+            actorFactory: (ctx) =>
+              new NeoActor({
+                board: ctx.board,
+                agent: ctx.agent,
+                root: ctx.actorRoot,
+                system: ctx.roleConfig.systemPrompt,
+                source: ctx.runtimeConfig.neoSource,
+                settings: ctx.runtimeConfig.settingsDir,
+                policy: ctx.runtimeConfig.policy,
+                trace: (event) => {
+                  if (event.kind === "start") traces.push({ kind: event.kind, provider: event.provider, model: event.model });
+                  else if (event.kind === "done")
+                    traces.push({
+                      kind: event.kind,
+                      promptTokens: event.promptTokens,
+                      completionTokens: event.completionTokens,
+                    });
+                },
+              }),
+            log: (entry) => logs.push(entry),
+          });
+          host.start();
+          expect(host.registeredDynamicAgents()).toEqual([]);
+
+          const hiring = new Board(dbPath, "demo");
+          try {
+            hiring.register({ agent: "maker-real", read: ["room", "reports"], publish: ["room", "reports"] });
+            hiring.contracts.appoint({
+              v: 2,
+              project: "demo",
+              org: "acme",
+              role: "maker",
+              agent: "maker-real",
+              by: "boss",
+            });
+          } finally {
+            hiring.close();
+          }
+          const h = host;
+          await waitForResult(() => h.registeredDynamicAgents().includes("maker-real"), 5_000);
+
+          const b = h.boardHandle();
+          const task = b.publish(
+            "boss",
+            { topic: "room", type: "task", summary: "Reply with exactly this text and nothing else: NB33-REAL-OK" },
+            "real-task-1",
+          );
+          await waitForResult(() => {
+            if (proxy.stats.blocked > 0) return true;
+            if (b.audit().some((a) => a.action === "runtime.worker_start_failed")) return true;
+            return b
+              .history()
+              .some((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-real");
+          }, 105_000);
+
+          if (proxy.stats.blocked > 0) throw new Error("real model call limit exceeded");
+          const result = b
             .history()
-            .some((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-real");
-        }, 105_000);
+            .find((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-real");
+          if (!result) throw new Error("real model worker did not publish a result; upstream statuses: " + proxy.stats.statuses.join(","));
+          expect(result.parents).toContain(task.id);
+          assertNoSecret("result", result.summary, key);
+          expect(result.summary).toContain("NB33-REAL-OK");
+          expect(proxy.stats.calls).toBeGreaterThanOrEqual(1);
+          expect(proxy.stats.calls).toBeLessThanOrEqual(REAL_MODEL_MAX_CALLS);
+          expect(proxy.stats.statuses.every((s) => s >= 200 && s < 300)).toBe(true);
+          expect(proxy.stats.inputTokens).toBeGreaterThan(0);
+          expect(proxy.stats.outputTokens).toBeGreaterThan(0);
+          expect(traces.some((t) => t.kind === "start" && t.provider === REAL_MODEL_PROVIDER && t.model === REAL_MODEL_NAME)).toBe(true);
 
-        if (proxy.stats.blocked > 0) throw new Error("real model call limit exceeded");
-        const result = b
-          .history()
-          .find((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-real");
-        if (!result) throw new Error("real model worker did not publish a result; upstream statuses: " + proxy.stats.statuses.join(","));
-        expect(result.parents).toContain(task.id);
-        assertNoSecret("result", result.summary, key);
-        expect(result.summary).toContain("NB33-REAL-OK");
-        expect(proxy.stats.calls).toBeGreaterThanOrEqual(1);
-        expect(proxy.stats.calls).toBeLessThanOrEqual(REAL_MODEL_MAX_CALLS);
-        expect(proxy.stats.statuses.every((s) => s >= 200 && s < 300)).toBe(true);
-        expect(proxy.stats.inputTokens).toBeGreaterThan(0);
-        expect(proxy.stats.outputTokens).toBeGreaterThan(0);
-        expect(traces.some((t) => t.kind === "start" && t.provider === REAL_MODEL_PROVIDER && t.model === REAL_MODEL_NAME)).toBe(true);
-
-        assertNoSecret("board events", JSON.stringify(b.history()), key);
-        assertNoSecret("audit log", JSON.stringify(b.audit()), key);
+          assertNoSecret("board events", JSON.stringify(b.history()), key);
+          assertNoSecret("audit log", JSON.stringify(b.audit()), key);
+        })());
       } catch (err) {
         failure = safeError(err, key);
       } finally {
@@ -246,6 +253,7 @@ if (skipReason) {
           failure ??= safeError(err, key);
         }
         await proxy.stop();
+        if (proxy.leakedUpstream()) failure = "API key detected in upstream response";
         capture.restore();
         captured = capture.text();
         try {

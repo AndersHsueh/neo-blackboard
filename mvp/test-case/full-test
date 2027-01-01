@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# The default full suite is offline and must not inherit real-model credentials.
+unset MINIMAX_API_KEY NB_REAL_MODEL
 checkout="${NEO_SOURCE_DIR:-$(dirname "$0")/../../../neo}"
 if [[ ! -f "$checkout/src/project.ts" || ! -d "$checkout/node_modules" ]]; then
   printf 'Full integration tests require the paired Neo checkout and its dependencies. Set NEO_SOURCE_DIR.\n' >&2
