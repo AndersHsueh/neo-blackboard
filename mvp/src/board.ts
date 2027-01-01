@@ -385,17 +385,32 @@ export class Board {
     const s = this.s;
     notify.attachIfPresent(s);
     return s.write(() => {
-      const count = s.run(
-        `UPDATE jobs SET state='cancelled',reason='goal ended'
-         WHERE project=? AND state='ready' AND EXISTS (
+      // Preserve the existing room behavior. On other topics only unclaimed discussion digests
+      // are cancelled; work and critical jobs remain available.
+      const jobs = s.all<{ id: string; agent: string; dedup: string }>(
+        `SELECT jobs.id,jobs.agent,jobs.dedup FROM jobs
+         WHERE jobs.project=? AND jobs.state='ready' AND EXISTS (
            SELECT 1 FROM events e WHERE e.id=json_extract(jobs.inputs,'$[0]')
-           AND e.author<>? AND json_extract(e.fact,'$.topic')='room'
-           AND json_extract(e.fact,'$.goal')=?
-         )`,
+           AND e.author<>? AND json_extract(e.fact,'$.goal')=?
+           AND (json_extract(e.fact,'$.topic')='room' OR substr(jobs.dedup,1,7)='digest:')
+         )
+         ORDER BY jobs.rowid`,
         s.project,
         host,
         goal,
       );
+      let count = 0;
+      for (const job of jobs) {
+        const changed = s.run(
+          "UPDATE jobs SET state='cancelled',reason='goal ended' WHERE project=? AND id=? AND state='ready'",
+          s.project,
+          job.id,
+        );
+        if (changed) {
+          count += changed;
+          if (job.dedup.startsWith("digest:")) s.record("suppress", job.agent, job.id, "goal_ended");
+        }
+      }
       notify.endDiscussion(s, goal, host);
       if (count) s.record("close_discussion", host, goal, String(count));
       return count;

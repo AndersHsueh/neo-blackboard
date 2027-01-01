@@ -161,3 +161,107 @@ for (const topic of ["delivery", "room"]) {
     expect(pending()).toEqual([]);
   });
 }
+
+for (const topic of ["delivery", "room"]) {
+  test("ending a goal cancels ready digest jobs on " + topic + " but keeps running digests", () => {
+    const board = new Board(":memory:", "p", { notify: { digestDelayMs: 0 } });
+    boards.push(board);
+    const s = board.storeHandle();
+    for (const agent of ["host", "worker", "ready-agent", "running-agent", "work-agent"])
+      board.register({ agent, read: ["room", "delivery"], publish: ["room", "delivery"] });
+    for (const agent of ["ready-agent", "running-agent"])
+      board.subscribe({ agent, name: "discussion", all: [{ topic, type: "discussion", from: "worker" }] });
+    board.subscribe({ agent: "work-agent", name: "task", all: [{ topic, type: "task" }] });
+    board.subscribe({ agent: "work-agent", name: "result", all: [{ topic, type: "result" }] });
+
+    const root = board.publish("host", { topic, type: "task", summary: "目标任务" }, "root", undefined, "g");
+    const other = board.publish(
+      "host",
+      { topic, type: "task", summary: "其他目标" },
+      "other",
+      undefined,
+      "other-goal",
+    );
+    const discussion = board.reply(
+      "worker",
+      root.id,
+      { topic, type: "discussion", summary: "目标结束前的讨论" },
+      "discussion",
+    );
+    const result = board.reply(
+      "worker",
+      root.id,
+      { topic, type: "result", summary: "目标结果" },
+      "result",
+    );
+    const otherDiscussion = board.reply(
+      "worker",
+      other.id,
+      { topic, type: "discussion", summary: "其他目标的讨论" },
+      "other-discussion",
+    );
+    board.dispatch();
+
+    const jobFor = (agent: string, event: string) => {
+      const jobs = s.all<{
+        id: string;
+        state: string;
+        dedup: string;
+        inputs: string;
+        reason: string | null;
+        token: string | null;
+      }>("SELECT id,state,dedup,inputs,reason,token FROM jobs WHERE project='p' AND agent=?", agent);
+      const matches = jobs.filter((j) => (JSON.parse(j.inputs) as string[]).includes(event));
+      expect(matches).toHaveLength(1);
+      return matches[0]!;
+    };
+
+    const claimed = board.claim("running-agent");
+    expect(claimed).not.toBeNull();
+    expect(claimed!.inputs[0]!.id).toBe(discussion.id);
+
+    const ready = jobFor("ready-agent", discussion.id);
+    const running = jobFor("running-agent", discussion.id);
+    expect(ready.dedup.startsWith("digest:")).toBe(true);
+    expect(ready.state).toBe("ready");
+    expect(running.dedup.startsWith("digest:")).toBe(true);
+    expect(running.state).toBe("running");
+    const workRoot = jobFor("work-agent", root.id);
+    const workResult = jobFor("work-agent", result.id);
+    expect(workRoot.dedup).toBe("event:" + root.id);
+    expect(workResult.dedup).toBe("event:" + result.id);
+
+    const count = board.closeDiscussion("g", "host");
+
+    expect(jobFor("ready-agent", discussion.id).state).toBe("cancelled");
+    expect(jobFor("ready-agent", discussion.id).reason).toBe("goal ended");
+    expect(
+      s.all(
+        "SELECT agent,ref,detail FROM audit_log WHERE project='p' AND action='suppress' AND ref=? AND detail='goal_ended'",
+        ready.id,
+      ),
+    ).toEqual([{ agent: "ready-agent", ref: ready.id, detail: "goal_ended" }]);
+
+    expect(jobFor("running-agent", discussion.id)).toEqual(running);
+    expect(board.complete(claimed!)).toBeTrue();
+
+    // Room previously cancelled every ready job of the ended goal; keep that behavior.
+    const workState = topic === "room" ? "cancelled" : "ready";
+    // The root task was published by the host, so it is always kept.
+    expect(jobFor("work-agent", root.id).state).toBe("ready");
+    expect(jobFor("work-agent", result.id).state).toBe(workState);
+    expect(count).toBe(topic === "room" ? 2 : 1);
+
+    expect(jobFor("ready-agent", otherDiscussion.id).state).toBe("ready");
+    expect(jobFor("running-agent", otherDiscussion.id).state).toBe("ready");
+    expect(jobFor("work-agent", other.id).state).toBe("ready");
+
+    expect(board.closeDiscussion("g", "host")).toBe(0);
+    expect(
+      s.all(
+        "SELECT 1 FROM audit_log WHERE project='p' AND action='suppress' AND ref=? AND detail='goal_ended'",
+        ready.id,
+      ),
+    ).toHaveLength(1);
+  });
+}
