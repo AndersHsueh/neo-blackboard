@@ -981,7 +981,7 @@ export function endDiscussion(s: Store, goal: string, host: string) {
   if (!attachedStores.has(s)) return 0;
   const rows = qAll<{ agent: string; event: string }>(s,
     "SELECT p.agent agent,p.event event FROM notify_db.notify_pending p JOIN main.events e ON e.id=p.event " +
-      "WHERE p.project=? AND p.tier='discussion' AND json_extract(e.fact,'$.topic')='room' " +
+      "WHERE p.project=? AND p.tier='discussion' " +
       "AND json_extract(e.fact,'$.goal')=? AND e.author<>?",
     s.project,
     goal,
