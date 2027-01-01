@@ -1,4 +1,10 @@
-import type { DeliverableContext, DeliverableHandler } from "./runtime-config";
+import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
+import type {
+  DeliverableContext,
+  DeliverableHandler,
+  DeliverableReview,
+  DeliverableReviewsProvider,
+} from "./runtime-config";
 // G4: Host-side deliverable bundle validation, preflight report, reviewer gate,
 // atomic site directory replacement, and loopback HTTP verification.
 import { createHash, randomUUID } from "node:crypto";
@@ -24,7 +30,8 @@ import { MAX_WORKSPACE_FILE_BYTES, VALID_SEGMENT_RE } from "./neo/workspace-tool
 
 export const DEFAULT_DELIVERABLE_FILENAME = "index.html";
 export const MAX_DELIVERABLE_FILE_BYTES = MAX_WORKSPACE_FILE_BYTES; // 256 KiB
-export const MAX_DELIVERABLE_TOTAL_BYTES = 1024 * 1024; // 1 MiB
+/** Defensive fallback only when the total size limit is missing (1 MiB). */
+export const MAX_DELIVERABLE_TOTAL_BYTES = DEFAULT_DEPLOY_MAX_TOTAL_BYTES;
 export const ALLOWED_EXTRA_EXTENSIONS = [".css", ".js", ".svg", ".png"] as const;
 /** Rejects external script URLs (http:, https:, protocol-relative //). */
 export const EXTERNAL_SCRIPT_SRC_RE = /<script\b[^>]*\bsrc\s*=\s*(?:["']\s*(?:https?:|\/\/)|(?:https?:|\/\/))/i;
@@ -72,13 +79,6 @@ export interface PreflightReport {
   files: DeliverableFileMeta[];
 }
 
-export interface ReviewDecision {
-  reviewer: string;
-  verdict: "approved" | "rejected";
-  reason?: string;
-  round?: number;
-}
-
 export interface ReviewGateResult {
   allowed: boolean;
   state: "pending" | "approved" | "rejected" | "terminated";
@@ -107,7 +107,7 @@ function isAllowedDeliverableName(
  * - must contain index.html
  * - other files may only have extensions .css, .js, .svg, .png
  * - forbids subdirectories, symlinks, non-regular files, and executable bits (mode & 0111)
- * - single file <= 256 KiB; total size <= 1 MiB
+ * - single file <= 256 KiB; total size <= configured maxTotalBytes
  * - index.html is non-empty valid UTF-8 and contains no external <script src=...>
  */
 export function validateDeliverableBundle(
@@ -359,13 +359,13 @@ export function validateDeliverableBundle(
 }
 
 /**
- * Evaluate Reviewer decisions:
- * - Requires Reviewer verdict === "approved" to deploy.
+ * Evaluate Reviewer decisions in chronological order:
+ * - Requires the latest Reviewer verdict === "pass" to deploy.
  * - First rejection blocks deployment (worker may revise for round 2).
  * - Second rejection terminates the workflow permanently (no further waiting or deployment).
  */
-export function evaluateReviewGate(reviews: readonly ReviewDecision[] = []): ReviewGateResult {
-  if (reviews.length === 0) {
+export function evaluateReviewGate(reviews?: readonly DeliverableReview[]): ReviewGateResult {
+  if (!reviews || reviews.length === 0) {
     return {
       allowed: false,
       state: "pending",
@@ -374,9 +374,20 @@ export function evaluateReviewGate(reviews: readonly ReviewDecision[] = []): Rev
       reason: "awaiting Reviewer approval before deployment",
     };
   }
+  if (reviews.some((r) => !r || typeof r.at !== "number" || !Number.isFinite(r.at))) {
+    return {
+      allowed: false,
+      state: "pending",
+      rejectionCount: 0,
+      code: "REVIEW_PENDING",
+      reason: "invalid Reviewer decision timestamp",
+    };
+  }
+  // Stable sort: equal timestamps retain their original board order.
+  const ordered = [...reviews].sort((a, b) => a.at - b.at);
   let rejectionCount = 0;
-  for (const r of reviews) {
-    if (r.verdict === "rejected") {
+  for (const r of ordered) {
+    if (r.verdict === "reject") {
       rejectionCount++;
       if (rejectionCount >= 2) {
         return {
@@ -384,15 +395,13 @@ export function evaluateReviewGate(reviews: readonly ReviewDecision[] = []): Rev
           state: "terminated",
           rejectionCount,
           code: "REVIEW_TERMINATED",
-          reason:
-            "Reviewer rejected deliverable twice (round 2); deployment terminated" +
-            (r.reason ? ": " + r.reason : ""),
+          reason: "Reviewer rejected deliverable twice (round 2); deployment terminated",
         };
       }
     }
   }
-  const latest = reviews[reviews.length - 1]!;
-  if (latest.verdict === "approved") {
+  const latest = ordered[ordered.length - 1]!;
+  if (latest.verdict === "pass") {
     return { allowed: true, state: "approved", rejectionCount };
   }
   return {
@@ -400,11 +409,102 @@ export function evaluateReviewGate(reviews: readonly ReviewDecision[] = []): Rev
     state: "rejected",
     rejectionCount,
     code: "REVIEW_REJECTED",
-    reason:
-      "Reviewer rejected deliverable (round " +
-      rejectionCount +
-      "/1)" +
-      (latest.reason ? ": " + latest.reason : ""),
+    reason: "Reviewer rejected deliverable (round " + rejectionCount + "/1)",
+  };
+}
+
+/** Board topic and type from which the host reads Reviewer decisions. */
+export const DELIVERABLE_REVIEW_TOPIC = "review";
+export const DELIVERABLE_REVIEW_TYPE = "deliverable.review";
+
+export interface BoardDeliverableReviewsOptions {
+  /**
+   * Host-designated reviewer agent identities.
+   * When omitted, only the active `reviewer` appointment in the deliverable's project and org is trusted.
+   */
+  reviewers?: readonly string[];
+}
+
+function mapBoardVerdict(verdict: unknown): DeliverableReview["verdict"] | undefined {
+  switch (verdict) {
+    case "pass":
+    case "approved":
+    case "通过":
+      return "pass";
+    case "reject":
+    case "rejected":
+    case "打回":
+      return "reject";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Host provider for ExecHostOptions.getDeliverableReviews.
+ *
+ * Each review post: topic "review", type "deliverable.review", summary is JSON:
+ *   { "taskId": "<input id or input fact id>", "agent": "<maker>", "verdict": "pass" | "reject", "reason"?: "..." }
+ * Legacy verdicts approved/rejected and the Chinese 通过/打回 are mapped to pass/reject.
+ * Identity and time always come from the board fact's author and createdAt.
+ */
+export function createBoardDeliverableReviewsProvider(
+  options: BoardDeliverableReviewsOptions = {},
+): DeliverableReviewsProvider {
+  const designated = options.reviewers ? [...options.reviewers] : undefined;
+  return (ctx) => {
+    try {
+      if (ctx.board.project !== ctx.project) return undefined;
+      const appointment = designated
+        ? null
+        : ctx.board.contracts.activeAppointment(ctx.project, ctx.org, "reviewer");
+      if (!designated && !appointment) return undefined;
+
+      const taskIds = new Set<string>([ctx.input.id, ...ctx.input.inputs.map((fact) => fact.id)]);
+      const reviews: DeliverableReview[] = [];
+      for (const fact of ctx.board.history()) {
+        if (
+          fact.project !== ctx.project ||
+          fact.topic !== DELIVERABLE_REVIEW_TOPIC ||
+          fact.type !== DELIVERABLE_REVIEW_TYPE ||
+          fact.author === ctx.agent
+        ) {
+          continue;
+        }
+        if (designated) {
+          if (!designated.includes(fact.author)) continue;
+        } else if (
+          fact.author !== appointment!.agent ||
+          fact.createdAt < appointment!.appointedAt
+        ) {
+          continue;
+        }
+
+        let body: unknown;
+        try {
+          body = JSON.parse(fact.summary);
+        } catch {
+          continue;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) continue;
+        const review = body as Record<string, unknown>;
+        if (
+          typeof review.taskId !== "string" ||
+          !taskIds.has(review.taskId) ||
+          review.agent !== ctx.agent
+        ) {
+          continue;
+        }
+        const verdict = mapBoardVerdict(review.verdict);
+        if (!verdict) continue;
+        reviews.push({ verdict, reviewer: fact.author, at: fact.createdAt });
+      }
+      if (reviews.length === 0) return undefined;
+      return reviews.sort((a, b) => a.at - b.at);
+    } catch {
+      // Unreadable board or missing reviewer appointment: fail closed.
+      return undefined;
+    }
   };
 }
 
@@ -486,8 +586,8 @@ export function generatePreflightReport(options: PreflightPublishOptions): Prefl
 export interface DeployDeliverableOptions extends DeliverableValidationOptions {
   /** Target site directory on the host (configured per environment, e.g. /home/pi/neo-uat/sites/hello-world/). */
   siteDir: string;
-  /** Reviewer decisions governing whether deployment may proceed. */
-  reviews: readonly ReviewDecision[];
+  /** Reviewer decisions governing whether deployment may proceed. Missing decisions block deployment. */
+  reviews?: readonly DeliverableReview[];
   /** Optional local HTTP URL (must be 127.0.0.1 / localhost) to verify HTTP 200 after deployment. */
   checkUrl?: string;
   /** Optional substring expected in the HTTP response body (e.g. "Hello, world"). */
@@ -554,10 +654,10 @@ function hashDirectoryFiles(dir: string): DeliverableFileMeta[] {
 /**
  * Host deployment pipeline (G4 + TL0 supplement):
  * 1. Validate all deliverables in workspaceDir (index.html required, allowed extensions,
- *    no subdirs/symlinks/exec bits, <= 256 KiB/file, <= 1 MiB total).
+ *    no subdirs/symlinks/exec bits, <= 256 KiB/file, <= configured maxTotalBytes total).
  *    On failure: refuse deployment and publish reports/blocked.
  * 2. Generate and publish preflight report (file list, hashes, sizes) for Reviewer.
- * 3. Check Reviewer gate: only deploy on "approved"; block on 1st rejection; terminate on 2nd rejection.
+ * 3. Check Reviewer gate: only deploy on "pass"; block on 1st rejection; terminate on 2nd rejection.
  * 4. Atomic replacement of siteDir via sibling temp dir on the same filesystem + rename
  *    (preserves old site completely on any failure, leaving no half-baked files).
  * 5. Hash deployed files in siteDir, run loopback 127.0.0.1 HTTP GET check, and publish
@@ -893,16 +993,10 @@ export function startLocalStaticServer(siteDir: string, port = 0) {
 }
 
 export interface DeliverableHandlerAdapterOptions {
-  /** Provide Reviewer decisions for the current deliverable (defaults to [] -> REVIEW_PENDING). */
-  getReviews?: (
-    ctx: DeliverableContext,
-  ) => readonly ReviewDecision[] | Promise<readonly ReviewDecision[]>;
   /** Publisher identity on the board (default: "host"). */
   host?: string;
   /** Override siteDir when not set in runtimeConfig.deploy.dir. */
   siteDir?: string;
-  /** Maximum total bundle size in bytes (default: 1 MiB). */
-  maxTotalBytes?: number;
   /** Optional callback receiving the DeployDeliverableResult for observability/testing. */
   onResult?: (result: DeployDeliverableResult, ctx: DeliverableContext) => void;
 }
@@ -918,13 +1012,12 @@ export function createDeliverableHandler(
   return async (ctx: DeliverableContext) => {
     const siteDir = options.siteDir ?? ctx.deploy?.dir;
     if (!siteDir) return;
-    const reviews = options.getReviews ? await options.getReviews(ctx) : [];
     const result = await deployDeliverableSite({
       workspaceDir: ctx.workspaceDir,
       siteDir,
-      reviews,
+      reviews: ctx.reviews,
       maxFileBytes: ctx.deploy?.maxBytes ?? MAX_DELIVERABLE_FILE_BYTES,
-      maxTotalBytes: options.maxTotalBytes ?? MAX_DELIVERABLE_TOTAL_BYTES,
+      maxTotalBytes: ctx.deploy?.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
       checkUrl: ctx.deploy?.checkUrl,
       expectedText: ctx.deploy?.expectedText,
       board: ctx.board,

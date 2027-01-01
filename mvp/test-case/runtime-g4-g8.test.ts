@@ -21,8 +21,12 @@ import { checkCostAlerts } from "../src/cost-alert";
 import {
   MAX_DELIVERABLE_FILE_BYTES,
   MAX_DELIVERABLE_TOTAL_BYTES,
+  DELIVERABLE_REVIEW_TOPIC,
+  DELIVERABLE_REVIEW_TYPE,
+  createBoardDeliverableReviewsProvider,
   createDeliverableHandler,
   deployDeliverableSite,
+  type DeployDeliverableResult,
   evaluateReviewGate,
   generatePreflightReport,
   startLocalStaticServer,
@@ -46,7 +50,9 @@ import {
   wsWrite,
 } from "../src/neo/workspace-tools";
 import { normalizeModelPolicy } from "../src/policy";
-import type { TurnContext } from "../src/types";
+import type { Fact, Input, TurnContext } from "../src/types";
+import { loadRuntimeConfig, type RuntimeDeployConfig, type DeliverableContext, type DeliverableReview, type DeliverableReviewsProvider, type RuntimeConfig } from "../src/runtime-config";
+import { createRuntimeAgentHandler } from "../src/runtime-handler";
 
 const neoSource = resolve(
   process.env.NEO_SOURCE_DIR ?? join(import.meta.dir, "../../../../neo"),
@@ -503,7 +509,7 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
       const deployed = await deployDeliverableSite({
         workspaceDir: ws,
         siteDir,
-        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        reviews: [{ reviewer: "reviewer", verdict: "pass", at: 1800000000000 }],
         checkUrl: `${staticServer.url}/index.html`,
         expectedText: "Hello, world",
         board,
@@ -553,7 +559,7 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
     const board = new Board(join(dir, "board.sqlite"), "proj-val");
     board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
     const siteDir = join(dir, "site");
-    const approved = [{ reviewer: "reviewer", verdict: "approved" as const }];
+    const approved = [{ reviewer: "reviewer", verdict: "pass" as const, at: 1800000000000 }];
 
     const makeFreshWs = (name: string) => {
       const ws = join(dir, name);
@@ -769,7 +775,7 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
       const rRej1 = await deployDeliverableSite({
         workspaceDir: ws,
         siteDir,
-        reviews: [{ reviewer: "reviewer", verdict: "rejected", round: 1, reason: "missing footer" }],
+        reviews: [{ reviewer: "reviewer", verdict: "reject", at: 1800000001000 }],
         board,
         publishKey: "k-rev-rej1",
       });
@@ -784,8 +790,8 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
         workspaceDir: ws,
         siteDir,
         reviews: [
-          { reviewer: "reviewer", verdict: "rejected", round: 1, reason: "missing footer" },
-          { reviewer: "reviewer", verdict: "rejected", round: 2, reason: "still broken" },
+          { reviewer: "reviewer", verdict: "reject", at: 1800000001000 },
+          { reviewer: "reviewer", verdict: "reject", at: 1800000002000 },
         ],
         board,
         publishKey: "k-rev-rej2",
@@ -798,9 +804,9 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
 
       // Once rejected twice, a later approved entry cannot revive the terminated workflow.
       const gAfterTerm = evaluateReviewGate([
-        { reviewer: "reviewer", verdict: "rejected", round: 1 },
-        { reviewer: "reviewer", verdict: "rejected", round: 2 },
-        { reviewer: "reviewer", verdict: "approved", round: 3 },
+        { reviewer: "reviewer", verdict: "reject", at: 1800000001000 },
+        { reviewer: "reviewer", verdict: "reject", at: 1800000002000 },
+        { reviewer: "reviewer", verdict: "pass", at: 1800000003000 },
       ]);
       expect(gAfterTerm.allowed).toBe(false);
       expect(gAfterTerm.state).toBe("terminated");
@@ -810,8 +816,8 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
         workspaceDir: ws,
         siteDir,
         reviews: [
-          { reviewer: "reviewer", verdict: "rejected", round: 1, reason: "fix typo" },
-          { reviewer: "reviewer", verdict: "approved", round: 2 },
+          { reviewer: "reviewer", verdict: "reject", at: 1800000001000 },
+          { reviewer: "reviewer", verdict: "pass", at: 1800000002000 },
         ],
         board,
         publishKey: "k-rev-pass",
@@ -850,7 +856,7 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
       const rFail = await deployDeliverableSite({
         workspaceDir: ws,
         siteDir,
-        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        reviews: [{ reviewer: "reviewer", verdict: "pass", at: 1800000000000 }],
         board,
         publishKey: "k-atomic-fail",
         beforeSwap: () => {
@@ -868,7 +874,7 @@ describe("G4: NeoActor workspace tier + tool allowlist + host deployment + prefl
       const rOk = await deployDeliverableSite({
         workspaceDir: ws,
         siteDir,
-        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        reviews: [{ reviewer: "reviewer", verdict: "pass", at: 1800000000000 }],
         checkUrl: `${staticServer.url}/index.html`,
         expectedText: "Hello, world v2",
         board,
@@ -1060,8 +1066,10 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
         project: "proj-ob2-int",
         org: "org1",
         by: "host",
-        roles: { maker: ["submit"] },
+        roles: { maker: ["submit"], reviewer: ["accept"] },
       });
+      setup.register({ agent: "reviewer", read: ["room", "reports", "review"], publish: ["review"] });
+      setup.contracts.appoint({ v: 2, project: "proj-ob2-int", org: "org1", role: "reviewer", agent: "reviewer", by: "host" });
       setup.register({ agent: "maker", read: ["room", "reports"], publish: ["room", "reports"] });
       setup.contracts.appoint({ v: 2, project: "proj-ob2-int", org: "org1", role: "maker", agent: "maker", by: "host" });
     } finally {
@@ -1069,6 +1077,7 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
     }
 
     let deployDone = false;
+    let injectedReviews: DeliverableReview[] | undefined;
     const eh = new ExecHost({
       dbPath,
       project: "proj-ob2-int",
@@ -1098,14 +1107,38 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
           expectedText: "Hello, world",
         },
       },
-      actorFactory: createSandboxedActorFactory(),
+      actorFactory: (ctx) => {
+        const actor = createSandboxedActorFactory()(ctx);
+        return {
+          async send(input, ...rest) {
+            const answer = await actor.send(input, ...rest);
+            ctx.board.publish(
+              "reviewer",
+              {
+                topic: DELIVERABLE_REVIEW_TOPIC,
+                type: DELIVERABLE_REVIEW_TYPE,
+                summary: JSON.stringify({ taskId: input.inputs[0]!.id, agent: ctx.agent, verdict: "approved" }),
+              },
+              "review-int-1",
+            );
+            return answer;
+          },
+          close() {
+            return actor.close();
+          },
+        };
+      },
       onDeliverable: createDeliverableHandler({
         host: "host",
-        getReviews: () => [{ reviewer: "reviewer", verdict: "approved" }],
         onResult: (r) => {
           if (r.ok) deployDone = true;
         },
       }),
+      getDeliverableReviews: async (ctx) => {
+        const reviews = await createBoardDeliverableReviewsProvider()(ctx);
+        injectedReviews = reviews;
+        return reviews;
+      },
     });
 
     eh.start();
@@ -1131,6 +1164,9 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
     }
 
     expect(deployDone).toBe(true);
+    expect(injectedReviews).toHaveLength(1);
+    expect(injectedReviews?.[0]?.verdict).toBe("pass");
+    expect(injectedReviews?.[0]?.reviewer).toBe("reviewer");
     expect(standin.requests.length).toBeGreaterThanOrEqual(2);
     for (const req of standin.requests) {
       expect([...req.toolNames].sort()).toEqual(["ws_list", "ws_read", "ws_write"]);
@@ -1150,4 +1186,324 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
+});
+
+describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalBytes", () => {
+  const roleConfig = {
+    systemPrompt: "maker",
+    subscriptions: [{ topic: "room", type: "task" }],
+    toolTier: "workspace" as const,
+  };
+
+  async function withAdapter(
+    fn: (f: {
+      dir: string;
+      board: Board;
+      ws: string;
+      siteDir: string;
+      taskId: string;
+      input: Input;
+      post: (verdict: string, overrides?: Record<string, unknown>, author?: string) => Fact;
+      run: (options?: {
+        provider?: DeliverableReviewsProvider;
+        deploy?: RuntimeDeployConfig;
+      }) => Promise<{ ctx: DeliverableContext; result: DeployDeliverableResult }>;
+      loadDeploy: (maxTotalBytes?: number) => RuntimeDeployConfig;
+      direct: (reviews?: DeliverableReview[]) => Promise<DeployDeliverableResult>;
+    }) => Promise<void>,
+  ) {
+    const parent = resolve(import.meta.dir, "../.data");
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(parent, "nb-g4-adapter-"));
+    chmodSync(dir, 0o700);
+    const dbPath = join(dir, "board.sqlite");
+    new Board(dbPath, "proj-adapter").close();
+    Board.migrate(dbPath, { to: 11 });
+    const board = new Board(dbPath, "proj-adapter");
+    try {
+      board.register({ agent: "host", read: ["room", "reports", "review"], publish: ["room", "reports"] });
+      board.register({ agent: "maker", read: ["room", "reports"], publish: ["room", "review"] });
+      board.register({ agent: "reviewer", read: ["reports", "review"], publish: ["review", "reports"] });
+      board.register({ agent: "outsider", read: ["reports", "review"], publish: ["review"] });
+      board.contracts.createOrganization({
+        v: 2, project: "proj-adapter", org: "org1", by: "host",
+        roles: { maker: ["submit"], reviewer: ["accept"] },
+      });
+      board.contracts.appoint({ v: 2, project: "proj-adapter", org: "org1", role: "maker", agent: "maker", by: "host" });
+      board.contracts.appoint({ v: 2, project: "proj-adapter", org: "org1", role: "reviewer", agent: "reviewer", by: "host" });
+
+      const ws = join(dir, "ws");
+      const siteDir = join(dir, "site");
+      mkdirSync(ws, { mode: 0o700 });
+      writeFileSync(join(ws, "index.html"), "<h1>Hello, world</h1>");
+      const task = board.publish("host", { topic: "room", type: "task", summary: "make page" }, "task");
+      const input: Input = {
+        id: "job-adapter", project: "proj-adapter", agent: "maker",
+        workflow: task.workflow, inputs: [task], attempt: 1,
+      };
+      let seq = 0;
+      let turn = 0;
+      const policyFile = join(dir, "policy.json");
+
+      const loadDeploy = (maxTotalBytes?: number): RuntimeDeployConfig => {
+        const standin = startModelStandin();
+        try {
+          writeStandinPolicy(policyFile, standin);
+          const file = join(dir, "runtime.json");
+          writeFileSync(file, JSON.stringify({
+            org: "org1",
+            neoSource,
+            settingsDir: makeSettingsDir(dir, Number(new URL(standin.url).port)),
+            policyFile,
+            workspaceRoot: join(dir, "workspaces"),
+            roles: { maker: roleConfig },
+            deploy: {
+              dir: siteDir,
+              allowedFiles: ["index.html"],
+              maxBytes: MAX_DELIVERABLE_FILE_BYTES,
+              ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+            },
+          }), { mode: 0o600 });
+          return loadRuntimeConfig(file).deploy!;
+        } finally {
+          standin.stop();
+        }
+      };
+
+      const run = async (options: {
+        provider?: DeliverableReviewsProvider;
+        deploy?: RuntimeDeployConfig;
+      } = {}) => {
+        let captured: DeliverableContext | undefined;
+        let result: DeployDeliverableResult | undefined;
+        const handler = createDeliverableHandler({
+          host: "host",
+          onResult: (r, ctx) => {
+            result = r;
+            captured = ctx;
+          },
+        });
+        const runtimeConfig: RuntimeConfig = {
+          org: "org1",
+          neoSource,
+          settingsDir: join(dir, "settings"),
+          policyFile,
+          policy: makePolicy(),
+          workspaceRoot: join(dir, "workspaces"),
+          roles: { maker: roleConfig },
+          deploy: options.deploy ?? {
+            dir: siteDir,
+            allowedFiles: ["index.html"],
+            maxBytes: MAX_DELIVERABLE_FILE_BYTES,
+            maxTotalBytes: 1024 * 1024,
+          },
+        };
+        const runtime = createRuntimeAgentHandler({
+          board, project: "proj-adapter", org: "org1", agent: "maker", role: "maker",
+          roleConfig, workspaceDir: ws, runtimeConfig,
+          actor: { async send() { return "done"; }, close() {} },
+          onDeliverable: handler,
+          ...(options.provider ? { getDeliverableReviews: options.provider } : {}),
+        });
+        // Each delivery is a new worker turn for the same task fact.
+        const turnInput: Input = { ...input, id: input.id + "-" + ++turn };
+        await runtime(turnInput, new AbortController().signal, makeTurnContext());
+        if (!captured || !result) throw Error("deliverable handler did not return a result");
+        return { ctx: captured, result };
+      };
+
+      await fn({
+        dir, board, ws, siteDir, taskId: task.id, input,
+        post: (verdict, overrides = {}, author = "reviewer") =>
+          board.publish(
+            author,
+            {
+              topic: DELIVERABLE_REVIEW_TOPIC,
+              type: DELIVERABLE_REVIEW_TYPE,
+              summary: JSON.stringify({ taskId: task.id, agent: "maker", verdict, ...overrides }),
+            },
+            "review-" + ++seq,
+          ),
+        run,
+        loadDeploy,
+        direct: async (reviews) => {
+          let result: DeployDeliverableResult | undefined;
+          await createDeliverableHandler({ onResult: (r) => { result = r; } })({
+            board, project: "proj-adapter", org: "org1", agent: "maker", role: "maker",
+            roleConfig, workspaceDir: ws, input: { ...input, id: input.id + "-" + ++turn }, answer: "done",
+            deploy: { dir: siteDir, allowedFiles: ["index.html"], maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+            ...(reviews !== undefined ? { reviews } : {}),
+          });
+          if (!result) throw Error("deliverable handler did not return a result");
+          return result;
+        },
+      });
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const at = (n: number) => 1_800_000_000_000 + n * 1000;
+  const pass = (n: number): DeliverableReview => ({ reviewer: "reviewer", verdict: "pass", at: at(n) });
+  const reject = (n: number): DeliverableReview => ({ reviewer: "reviewer", verdict: "reject", at: at(n) });
+
+  test("14. adapter fails closed when reviews are undefined or empty", async () => {
+    await withAdapter(async (f) => {
+      const absentHost = await f.run();
+      expect(absentHost.ctx.reviews).toBeUndefined();
+      expect(absentHost.result.code).toBe("REVIEW_PENDING");
+
+      const undefinedReviews = await f.run({ provider: () => undefined });
+      expect(undefinedReviews.ctx.reviews).toBeUndefined();
+      expect(undefinedReviews.result.ok).toBe(false);
+      expect(undefinedReviews.result.code).toBe("REVIEW_PENDING");
+
+      const empty = await f.run({ provider: () => [] });
+      expect(empty.ctx.reviews).toEqual([]);
+      expect(empty.result.ok).toBe(false);
+      expect(empty.result.code).toBe("REVIEW_PENDING");
+
+      expect((await f.direct()).code).toBe("REVIEW_PENDING");
+      expect((await f.direct([])).code).toBe("REVIEW_PENDING");
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
+
+  test("15. adapter blocks a single rejection", async () => {
+    await withAdapter(async (f) => {
+      const { result } = await f.run({ provider: () => [reject(1)] });
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("REVIEW_REJECTED");
+      expect(result.rejectionCount).toBe(1);
+      expect(result.terminated).toBe(false);
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
+
+  test("16. adapter deploys after rejection then pass, using chronological order", async () => {
+    await withAdapter(async (f) => {
+      const { ctx, result } = await f.run({ provider: () => [pass(2), reject(1)] });
+      expect(ctx.reviews).toEqual([pass(2), reject(1)]);
+      expect(result.ok).toBe(true);
+      expect(result.reviewState).toBe("approved");
+      expect(result.rejectionCount).toBe(1);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+
+      // The latest decision by timestamp wins even if the array is out of order.
+      expect(evaluateReviewGate([reject(4), pass(3)]).state).toBe("rejected");
+    });
+  });
+
+  test("17. adapter terminates permanently after two rejections", async () => {
+    await withAdapter(async (f) => {
+      const twice = await f.run({ provider: () => [reject(2), reject(1)] });
+      expect(twice.result.ok).toBe(false);
+      expect(twice.result.code).toBe("REVIEW_TERMINATED");
+      expect(twice.result.terminated).toBe(true);
+      expect(twice.result.rejectionCount).toBe(2);
+
+      const laterPass = await f.run({ provider: () => [pass(3), reject(1), reject(2)] });
+      expect(laterPass.result.code).toBe("REVIEW_TERMINATED");
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
+
+  test("18. deployment total limit comes from loaded RuntimeDeployConfig.maxTotalBytes", async () => {
+    await withAdapter(async (f) => {
+      // Exactly 1.5 MiB across six files, each within the per-file limit.
+      writeFileSync(join(f.ws, "index.html"), "<h1>" + "a".repeat(256 * 1024 - 9) + "</h1>");
+      for (let i = 0; i < 5; i++) writeFileSync(join(f.ws, "part" + i + ".css"), "c".repeat(256 * 1024));
+      const total = readdirSync(f.ws).reduce((sum, n) => sum + statSync(join(f.ws, n)).size, 0);
+      expect(total).toBe(1.5 * 1024 * 1024);
+
+      const one = f.loadDeploy(1024 * 1024);
+      const rejected = await f.run({ provider: () => [pass(1)], deploy: one });
+      expect(one.maxTotalBytes).toBe(1024 * 1024);
+      expect(rejected.result.ok).toBe(false);
+      expect(rejected.result.code).toBe("TOTAL_SIZE_EXCEEDED");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      const defaulted = f.loadDeploy();
+      expect(defaulted.maxTotalBytes).toBe(1024 * 1024);
+      expect((await f.run({ provider: () => [pass(1)], deploy: defaulted })).result.code).toBe("TOTAL_SIZE_EXCEEDED");
+
+      // Direct callers that omit the field still get the defensive 1 MiB fallback.
+      const missing = { ...one };
+      delete missing.maxTotalBytes;
+      expect((await f.direct([pass(1)])).code).toBe("TOTAL_SIZE_EXCEEDED");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      const two = f.loadDeploy(2 * 1024 * 1024);
+      const accepted = await f.run({ provider: () => [pass(1)], deploy: two });
+      expect(accepted.ctx.deploy?.maxTotalBytes).toBe(2 * 1024 * 1024);
+      expect(accepted.result.ok).toBe(true);
+      expect(accepted.result.preflight?.totalBytes).toBe(total);
+      expect(existsSync(join(f.siteDir, "part4.css"))).toBe(true);
+    });
+  });
+
+  test("19. board Reviewer posts flow through the host provider into DeliverableContext and the deployment gate", async () => {
+    await withAdapter(async (f) => {
+      const provider = createBoardDeliverableReviewsProvider();
+      const none = await f.run({ provider });
+      expect(none.ctx.reviews).toBeUndefined();
+      expect(none.result.code).toBe("REVIEW_PENDING");
+
+      // Ignore self-review, unauthorized authors, unrelated tasks/agents, and malformed posts.
+      f.post("pass", {}, "maker");
+      f.post("pass", { reviewer: "reviewer" }, "outsider");
+      f.post("pass", { taskId: "another-task" });
+      f.post("pass", { agent: "another-maker" });
+      f.post("unknown");
+      f.board.publish("reviewer", {
+        topic: DELIVERABLE_REVIEW_TOPIC, type: DELIVERABLE_REVIEW_TYPE, summary: "not json",
+      }, "malformed");
+      f.board.publish("reviewer", {
+        topic: "reports", type: DELIVERABLE_REVIEW_TYPE,
+        summary: JSON.stringify({ taskId: f.taskId, agent: "maker", verdict: "pass" }),
+      }, "wrong-topic");
+      const ignored = await f.run({ provider });
+      expect(ignored.ctx.reviews).toBeUndefined();
+      expect(ignored.result.code).toBe("REVIEW_PENDING");
+
+      const first = f.post("rejected", { reason: "missing footer" });
+      const blocked = await f.run({ provider });
+      expect(blocked.ctx.reviews).toEqual([{ verdict: "reject", reviewer: "reviewer", at: first.createdAt }]);
+      expect(blocked.result.code).toBe("REVIEW_REJECTED");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      // Turn numbers for this test: 1 = no reviews, 2 = ignored posts, 3 = first rejection, 4 = approval.
+      const second = f.post("approved", { taskId: f.input.id + "-4", reviewer: "forged", at: 1 });
+      const deployed = await f.run({ provider });
+      expect(deployed.ctx.reviews).toEqual([
+        { verdict: "reject", reviewer: "reviewer", at: first.createdAt },
+        { verdict: "pass", reviewer: "reviewer", at: second.createdAt },
+      ]);
+      expect(deployed.result.ok).toBe(true);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+
+      // A revoked reviewer no longer provides valid decisions.
+      f.board.contracts.revoke({ v: 2, project: "proj-adapter", org: "org1", role: "reviewer", by: "host" });
+      rmSync(f.siteDir, { recursive: true, force: true });
+      const revoked = await f.run({ provider });
+      expect(revoked.ctx.reviews).toBeUndefined();
+      expect(revoked.result.code).toBe("REVIEW_PENDING");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      // A newly appointed reviewer can reject; two rejections terminate deployment.
+      f.board.register({ agent: "reviewer2", read: ["reports", "review"], publish: ["review"] });
+      f.board.contracts.appoint({ v: 2, project: "proj-adapter", org: "org1", role: "reviewer", agent: "reviewer2", by: "host" });
+      f.post("打回", {}, "reviewer2");
+      const explicit = await f.run({ provider: createBoardDeliverableReviewsProvider({ reviewers: ["reviewer2"] }) });
+      expect(explicit.ctx.reviews?.map((r) => [r.reviewer, r.verdict])).toEqual([["reviewer2", "reject"]]);
+      expect(explicit.result.code).toBe("REVIEW_REJECTED");
+
+      f.post("reject", {}, "reviewer2");
+      const terminated = await f.run({ provider });
+      expect(terminated.ctx.reviews?.map((r) => r.verdict)).toEqual(["reject", "reject"]);
+      expect(terminated.result.code).toBe("REVIEW_TERMINATED");
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
 });
