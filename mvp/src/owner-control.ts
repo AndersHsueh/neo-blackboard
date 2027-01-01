@@ -27,6 +27,39 @@ export type PurchaseAuthorizationStatus =
   | "revoked"
   | "consumed";
 
+/** Structured reconciliation evidence (10.5A + §11): never stores raw evidence text. */
+export interface StructuredReconciliationEvidence {
+  source: string;
+  externalReceiptId?: string | null;
+  amount?: number | null;
+  occurredAt?: number | null;
+  summarySha256: string;
+}
+
+export interface HostReconcileInput {
+  authorizationId: string;
+  outcome: "executed" | "execution_failed";
+  mode: "external_query" | "manual_evidence";
+  evidence: StructuredReconciliationEvidence;
+  activeLeaseHeld?: boolean;
+  executorStoppedConfirmed?: boolean;
+}
+
+export interface OwnerReconciliationRecord {
+  id: string;
+  authorizationId: string;
+  project: string;
+  outcome: "executed" | "execution_failed";
+  reconciledBy: string;
+  mode: "external_query" | "manual_evidence";
+  evidenceSource: string;
+  externalReceiptId: string | null;
+  amount: number | null;
+  occurredAt: number | null;
+  summarySha256: string;
+  createdAt: number;
+}
+
 export type PurchaseExecutionState =
   | "consumed_pending_execution"
   | "executed"
@@ -175,6 +208,22 @@ CREATE TABLE IF NOT EXISTS purchase_execution_tokens (
   token_hash TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_reconciliations (
+  id TEXT PRIMARY KEY,
+  authorization_id TEXT NOT NULL,
+  project TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  reconciled_by TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  evidence_source TEXT NOT NULL,
+  external_receipt_id TEXT,
+  amount REAL,
+  occurred_at INTEGER,
+  summary_sha256 TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_reconciliations_auth
+  ON owner_reconciliations(project, authorization_id, created_at);
 `;
 
 function nonEmpty(v: string, label: string, max = 2000): string {
@@ -201,11 +250,47 @@ function positiveQuantity(v: number): number {
 function canonicalValue(v: unknown): unknown {
   if (v === null || typeof v !== "object") return v;
   if (Array.isArray(v)) return v.map(canonicalValue);
-  const out: Record<string, unknown> = {};
-  for (const k of Object.keys(v as Record<string, unknown>).sort()) {
-    out[k] = canonicalValue((v as Record<string, unknown>)[k]);
+  const src = v as Record<string, unknown>;
+  const normalizedPairs: [string, unknown][] = [];
+  const seen = new Set<string>();
+  for (const rawKey of Object.keys(src)) {
+    const nfcKey = rawKey.normalize("NFC");
+    if (seen.has(nfcKey)) {
+      throw new ContractError(
+        "INVALID_CONTRACT",
+        "duplicate condition key after NFC normalization: " + nfcKey,
+      );
+    }
+    seen.add(nfcKey);
+    normalizedPairs.push([nfcKey, canonicalValue(src[rawKey])]);
+  }
+  normalizedPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const [k, val] of normalizedPairs) {
+    Object.defineProperty(out, k, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
+}
+
+function normalizeStoredConditionsForComparison(stored: string): string {
+  try {
+    const parsed = JSON.parse(stored) as unknown;
+    if (typeof parsed === "string") return JSON.stringify(parsed);
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+      return JSON.stringify((parsed as string[]).map(normalizeConditionItem));
+    }
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(canonicalValue(parsed));
+    }
+  } catch {
+    // fall through to exact string comparison
+  }
+  return stored;
 }
 
 function normalizeConditionItem(v: string): string {
@@ -273,9 +358,14 @@ function policyViolations(
               present = items.some((item) => normalizeConditionItem(item as string) === expected);
             }
           } else if (parsed !== null && typeof parsed === "object") {
-            present =
-              Object.prototype.hasOwnProperty.call(parsed, required) &&
-              (parsed as Record<string, unknown>)[required] === true;
+            const expectedKey = required.normalize("NFC");
+            const obj = parsed as Record<string, unknown>;
+            for (const rawKey of Object.keys(obj)) {
+              if (rawKey.normalize("NFC") === expectedKey) {
+                present = obj[rawKey] === true;
+                break;
+              }
+            }
           }
         }
         // Free-text strings and all other values never satisfy a required condition.
@@ -706,7 +796,7 @@ export class OwnerControl {
     const expectedConditions = normalizeConditions(expected.conditions);
     const decisionNote = note ? nonEmpty(note, "note", 1000) : null;
 
-    const { record, alreadyApproved, policyDenied, policyVersion } = this.db.transaction(() => {
+    const { record, alreadyApproved, policyDenied, policyVersion, policyVersionMismatch } = this.db.transaction(() => {
       const row = this.db
         .query<Record<string, unknown>, [string, string]>(
           "SELECT * FROM purchase_authorizations WHERE id=? AND project=?",
@@ -720,7 +810,7 @@ export class OwnerControl {
         expected.item !== current.item ||
         expected.amount !== current.amount ||
         expected.quantity !== current.quantity ||
-        expectedConditions !== current.conditions ||
+        expectedConditions !== normalizeStoredConditionsForComparison(current.conditions) ||
         (expected.policyVersion !== undefined && expected.policyVersion !== current.policyVersion)
       ) {
         throw new ContractError("STATE_CONFLICT", "binding_mismatch: authorization terms changed");
@@ -734,9 +824,23 @@ export class OwnerControl {
           alreadyApproved: true,
           policyDenied: (repeatViolations.length > 0 ? repeatViolations : null) as string[] | null,
           policyVersion: currentPolicy.version,
+          policyVersionMismatch: null as { boundPolicyVersion: number; currentPolicyVersion: number } | null,
         };
       }
       if (current.status !== "pending") {
+        const curPolicy = this.getCurrentPolicy();
+        if (current.status === "revoked" && current.policyVersion !== curPolicy.version) {
+          return {
+            record: current,
+            alreadyApproved: false,
+            policyDenied: null as string[] | null,
+            policyVersion: curPolicy.version,
+            policyVersionMismatch: {
+              boundPolicyVersion: current.policyVersion,
+              currentPolicyVersion: curPolicy.version,
+            },
+          };
+        }
         throw new ContractError("STATE_CONFLICT", "authorization is " + current.status);
       }
       if (now >= current.expiresAt) {
@@ -752,7 +856,16 @@ export class OwnerControl {
             "UPDATE purchase_authorizations SET status='revoked', decision_note=?, updated_at=? WHERE id=? AND project=?",
           )
           .run("policy_version_mismatch", now, authId, this.project);
-        throw new ContractError("STATE_CONFLICT", "policy_version_mismatch");
+        return {
+          record: current,
+          alreadyApproved: false,
+          policyDenied: null as string[] | null,
+          policyVersion: policy.version,
+          policyVersionMismatch: {
+            boundPolicyVersion: current.policyVersion,
+            currentPolicyVersion: policy.version,
+          },
+        };
       }
       const approvalViolations = policyViolations(policy.rules, current);
       if (approvalViolations.length > 0) {
@@ -761,6 +874,7 @@ export class OwnerControl {
           alreadyApproved: false,
           policyDenied: approvalViolations as string[] | null,
           policyVersion: policy.version,
+          policyVersionMismatch: null as { boundPolicyVersion: number; currentPolicyVersion: number } | null,
         };
       }
 
@@ -777,8 +891,19 @@ export class OwnerControl {
         alreadyApproved: false,
         policyDenied: null as string[] | null,
         policyVersion: policy.version,
+        policyVersionMismatch: null as { boundPolicyVersion: number; currentPolicyVersion: number } | null,
       };
     }).immediate();
+
+    if (policyVersionMismatch) {
+      this.audit("owner.purchase_policy_denied", owner, authId, {
+        reason: "policy_version_mismatch",
+        operation: "approvePurchase",
+        boundPolicyVersion: policyVersionMismatch.boundPolicyVersion,
+        currentPolicyVersion: policyVersionMismatch.currentPolicyVersion,
+      });
+      throw new ContractError("STATE_CONFLICT", "policy_version_mismatch");
+    }
 
     if (policyDenied) {
       this.denyPolicyViolation(owner, authId, "approvePurchase", policyVersion, policyDenied, record);
@@ -1098,6 +1223,17 @@ export class OwnerControl {
       }
 
       if (current.status !== "approved") {
+        const curPolicy = this.getCurrentPolicy();
+        if (current.status === "revoked" && current.policyVersion !== curPolicy.version) {
+          return {
+            kind: "blocked" as const,
+            reason: "authorization_revoked: policy_version_mismatch",
+            policyVersionMismatch: {
+              boundPolicyVersion: current.policyVersion,
+              currentPolicyVersion: curPolicy.version,
+            },
+          };
+        }
         return {
           kind: "blocked" as const,
           reason: current.status === "pending" ? "not_approved" : "authorization_" + current.status,
@@ -1118,7 +1254,14 @@ export class OwnerControl {
             "UPDATE purchase_authorizations SET status='revoked', decision_note=?, updated_at=? WHERE id=? AND project=?",
           )
           .run("policy_version_mismatch", now, authId, this.project);
-        return { kind: "blocked" as const, reason: "policy_version_mismatch" };
+        return {
+          kind: "blocked" as const,
+          reason: "policy_version_mismatch",
+          policyVersionMismatch: {
+            boundPolicyVersion: current.policyVersion,
+            currentPolicyVersion: policy.version,
+          },
+        };
       }
 
       // Re-check the rules of the policy version bound to this authorization before consuming it.
@@ -1144,7 +1287,7 @@ export class OwnerControl {
         execution.item !== current.item ||
         execution.amount !== current.amount ||
         execution.quantity !== current.quantity ||
-        expectedConditions !== current.conditions ||
+        expectedConditions !== normalizeStoredConditionsForComparison(current.conditions) ||
         (execution.policyVersion !== undefined && execution.policyVersion !== current.policyVersion)
       ) {
         return { kind: "blocked" as const, reason: "binding_mismatch" };
@@ -1170,6 +1313,18 @@ export class OwnerControl {
     }).immediate();
 
     if (outcome.kind === "blocked") {
+      if ("policyVersionMismatch" in outcome && outcome.policyVersionMismatch) {
+        this.audit("owner.purchase_policy_denied", executor, authId, {
+          reason: "policy_version_mismatch",
+          operation: "consumeForExecution",
+          boundPolicyVersion: outcome.policyVersionMismatch.boundPolicyVersion,
+          currentPolicyVersion: outcome.policyVersionMismatch.currentPolicyVersion,
+          item: execution.item,
+          amount: execution.amount,
+          quantity: execution.quantity,
+        });
+        throw new ContractError("FORBIDDEN", "purchase execution blocked: " + outcome.reason);
+      }
       if ("policyDenied" in outcome && outcome.policyDenied) {
         this.audit("owner.purchase_policy_denied", executor, authId, {
           operation: "consumeForExecution",
@@ -1292,6 +1447,191 @@ export class OwnerControl {
     const result = run(check.authorization);
     const updated = this.recordExecutionOutcome(check.authorization.id, { ok: true, result }, check.executionToken);
     return { executed: true, authorization: updated, result };
+  }
+
+  /**
+   * Host-only reconciliation entry for authorizations stuck in consumed_pending_execution
+   * when the plaintext execution token was lost (10.5A + §11).
+   * Stores ONLY structured evidence fields (never raw evidence text) and invalidates any old token hash.
+   */
+  reconcileConsumedAuthorization(
+    caller: OwnerCaller,
+    input: HostReconcileInput,
+  ): { authorization: PurchaseAuthorizationRecord; reconciliationId: string; idempotent: boolean } {
+    const { owner } = this.requireOwner(caller, "reconcileConsumedAuthorization");
+    const authId = name(input.authorizationId);
+    if (input.outcome !== "executed" && input.outcome !== "execution_failed") {
+      throw new ContractError("INVALID_CONTRACT", "invalid reconciliation outcome: " + String(input.outcome));
+    }
+    if (input.mode !== "external_query" && input.mode !== "manual_evidence") {
+      throw new ContractError("INVALID_CONTRACT", "invalid reconciliation mode: " + String(input.mode));
+    }
+    if (!input.evidence || typeof input.evidence !== "object") {
+      throw new ContractError("INVALID_CONTRACT", "reconciliation requires structured evidence");
+    }
+    const evidenceSource = nonEmpty(input.evidence.source, "evidence.source", 200);
+    const summarySha256 =
+      typeof input.evidence.summarySha256 === "string" ? input.evidence.summarySha256.trim().toLowerCase() : "";
+    if (!/^[0-9a-f]{64}$/.test(summarySha256)) {
+      throw new ContractError("INVALID_CONTRACT", "evidence.summarySha256 must be a 64-char hex SHA-256 digest");
+    }
+    const externalReceiptId =
+      input.evidence.externalReceiptId !== undefined && input.evidence.externalReceiptId !== null
+        ? nonEmpty(input.evidence.externalReceiptId, "evidence.externalReceiptId", 200)
+        : null;
+    if (input.outcome === "executed" && !externalReceiptId) {
+      throw new ContractError("INVALID_CONTRACT", "executed reconciliation requires evidence.externalReceiptId");
+    }
+    let amount: number | null = null;
+    if (input.evidence.amount !== undefined && input.evidence.amount !== null) {
+      if (typeof input.evidence.amount !== "number" || !Number.isFinite(input.evidence.amount) || input.evidence.amount < 0) {
+        throw new ContractError("INVALID_CONTRACT", "evidence.amount must be a non-negative finite number");
+      }
+      amount = input.evidence.amount;
+    }
+    let occurredAt: number | null = null;
+    if (input.evidence.occurredAt !== undefined && input.evidence.occurredAt !== null) {
+      if (!Number.isSafeInteger(input.evidence.occurredAt) || input.evidence.occurredAt < 0) {
+        throw new ContractError("INVALID_CONTRACT", "evidence.occurredAt must be a non-negative integer timestamp");
+      }
+      occurredAt = input.evidence.occurredAt;
+    }
+    if (input.activeLeaseHeld === true) {
+      throw new ContractError("STATE_CONFLICT", "cannot reconcile while active executor lease is held");
+    }
+    if (input.mode === "manual_evidence" && input.executorStoppedConfirmed !== true) {
+      throw new ContractError(
+        "STATE_CONFLICT",
+        "manual reconciliation requires executorStoppedConfirmed=true",
+      );
+    }
+
+    const now = this.clock();
+    const recId = "rec-" + randomBytes(12).toString("hex");
+    const txResult = this.db.transaction(() => {
+      const current = this.getAuthorization(authId);
+      if (!current) {
+        throw new ContractError("UNKNOWN_ACTION", "purchase authorization not found: " + authId);
+      }
+      if (current.executionState === "executed" || current.executionState === "execution_failed") {
+        const prev = this.db
+          .query<Record<string, unknown>, [string, string]>(
+            "SELECT * FROM owner_reconciliations WHERE project=? AND authorization_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(this.project, authId);
+        if (
+          current.executionState === input.outcome &&
+          prev &&
+          (prev.external_receipt_id ?? null) === externalReceiptId &&
+          prev.summary_sha256 === summarySha256
+        ) {
+          return {
+            authorization: current,
+            reconciliationId: prev.id as string,
+            idempotent: true,
+          };
+        }
+        throw new ContractError(
+          "STATE_CONFLICT",
+          "terminal execution outcome already recorded: " + current.executionState,
+        );
+      }
+      if (current.status !== "consumed" || current.executionState !== "consumed_pending_execution") {
+        throw new ContractError(
+          "STATE_CONFLICT",
+          "authorization is not consumed_pending_execution: " + current.status + "/" + String(current.executionState),
+        );
+      }
+
+      const structuredResult = {
+        reconciled: true,
+        reconciliationId: recId,
+        mode: input.mode,
+        evidenceSource,
+        externalReceiptId,
+        amount,
+        occurredAt,
+        summarySha256,
+        reconciledBy: owner,
+        reconciledAt: now,
+      };
+      const upd = this.db
+        .query(
+          "UPDATE purchase_authorizations " +
+            "SET execution_state=?, execution_result=?, execution_at=?, updated_at=? " +
+            "WHERE id=? AND project=? AND status='consumed' AND execution_state='consumed_pending_execution'",
+        )
+        .run(input.outcome, JSON.stringify(structuredResult), now, now, authId, this.project);
+      if (upd.changes !== 1) {
+        throw new ContractError("STATE_CONFLICT", "concurrent execution outcome update on " + authId);
+      }
+      this.db
+        .query("DELETE FROM purchase_execution_tokens WHERE authorization_id=? AND project=?")
+        .run(authId, this.project);
+      this.db
+        .query(
+          "INSERT INTO owner_reconciliations(" +
+            "id, authorization_id, project, outcome, reconciled_by, mode, " +
+            "evidence_source, external_receipt_id, amount, occurred_at, summary_sha256, created_at" +
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          recId,
+          authId,
+          this.project,
+          input.outcome,
+          owner,
+          input.mode,
+          evidenceSource,
+          externalReceiptId,
+          amount,
+          occurredAt,
+          summarySha256,
+          now,
+        );
+      return {
+        authorization: this.getAuthorization(authId)!,
+        reconciliationId: recId,
+        idempotent: false,
+      };
+    }).immediate();
+
+    if (!txResult.idempotent) {
+      this.audit("owner.authorization_reconciled", owner, authId, {
+        reconciliationId: txResult.reconciliationId,
+        outcome: input.outcome,
+        mode: input.mode,
+        evidenceSource,
+        externalReceiptId,
+        amount,
+        occurredAt,
+        summarySha256,
+      });
+    }
+    return txResult;
+  }
+
+  getReconciliations(authIdInput: string): OwnerReconciliationRecord[] {
+    const authId = name(authIdInput);
+    return this.db
+      .query<Record<string, unknown>, [string, string]>(
+        "SELECT * FROM owner_reconciliations WHERE project=? AND authorization_id=? ORDER BY created_at ASC, id ASC",
+      )
+      .all(this.project, authId)
+      .map((r) => ({
+        id: r.id as string,
+        authorizationId: r.authorization_id as string,
+        project: r.project as string,
+        outcome: r.outcome as "executed" | "execution_failed",
+        reconciledBy: r.reconciled_by as string,
+        mode: r.mode as "external_query" | "manual_evidence",
+        evidenceSource: r.evidence_source as string,
+        externalReceiptId: (r.external_receipt_id as string | null) ?? null,
+        amount: (r.amount as number | null) ?? null,
+        occurredAt: (r.occurred_at as number | null) ?? null,
+        summarySha256: r.summary_sha256 as string,
+        createdAt: r.created_at as number,
+      }));
   }
 
   getAuthorization(authIdInput: string): PurchaseAuthorizationRecord | null {

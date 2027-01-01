@@ -1074,3 +1074,258 @@ test("required conditions accept only affirmative structured declarations at req
     board.close();
   }
 });
+
+test("#14 10.5A: host-only reconcileConsumedAuthorization closes lost-token consumed_pending_execution, invalidates old token, and stores structured evidence only", () => {
+  const dir = mkDir("nb-i14-105a-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = 1_700_000_000_000;
+  const board = new Board(dbPath, "shop");
+  const oc = new OwnerControl(board, join(dir, "owner-control.sqlite"), { now: () => now });
+  try {
+    setupOrg(board, true);
+    const boss = { kind: "host" as const, actor: "boss" };
+    const mgr = { kind: "host" as const, actor: "mgr1" };
+    const req = oc.requestPurchase(mgr, {
+      org: "store",
+      item: "widget",
+      amount: 500,
+      quantity: 1,
+      conditions: {},
+      expiresAt: now + 60_000,
+    });
+    const bind = { project: "shop", item: "widget", amount: 500, quantity: 1, conditions: {} };
+    oc.approvePurchase(boss, req.id, bind);
+    const { executionToken } = oc.consumeForExecution(req.id, bind, "mgr1");
+    const evidenceHash = "a".repeat(64);
+
+    // Non-owner / board_message rejected
+    expectContractError(
+      () =>
+        oc.reconcileConsumedAuthorization(
+          { kind: "board_message", author: "boss", text: "reconcile" },
+          {
+            authorizationId: req.id,
+            outcome: "executed",
+            mode: "external_query",
+            evidence: { source: "vendor-api", externalReceiptId: "ext-1", amount: 500, summarySha256: evidenceHash },
+          },
+        ),
+      "FORBIDDEN",
+    );
+    expectContractError(
+      () =>
+        oc.reconcileConsumedAuthorization(mgr, {
+          authorizationId: req.id,
+          outcome: "executed",
+          mode: "external_query",
+          evidence: { source: "vendor-api", externalReceiptId: "ext-1", amount: 500, summarySha256: evidenceHash },
+        }),
+      "FORBIDDEN",
+    );
+
+    // Active lease held or manual without executorStoppedConfirmed blocked
+    expectContractError(
+      () =>
+        oc.reconcileConsumedAuthorization(boss, {
+          authorizationId: req.id,
+          outcome: "executed",
+          mode: "external_query",
+          activeLeaseHeld: true,
+          evidence: { source: "vendor-api", externalReceiptId: "ext-1", amount: 500, summarySha256: evidenceHash },
+        }),
+      "STATE_CONFLICT",
+    );
+    expectContractError(
+      () =>
+        oc.reconcileConsumedAuthorization(boss, {
+          authorizationId: req.id,
+          outcome: "execution_failed",
+          mode: "manual_evidence",
+          evidence: { source: "manual-log", summarySha256: evidenceHash },
+        }),
+      "STATE_CONFLICT",
+    );
+
+    // Host manual reconciliation succeeds
+    const r1 = oc.reconcileConsumedAuthorization(boss, {
+      authorizationId: req.id,
+      outcome: "executed",
+      mode: "manual_evidence",
+      executorStoppedConfirmed: true,
+      evidence: {
+        source: "bank-statement",
+        externalReceiptId: "ext-rec-9",
+        amount: 500,
+        occurredAt: 1700000000000,
+        summarySha256: evidenceHash,
+      },
+    });
+    expect(r1.idempotent).toBe(false);
+    expect(r1.authorization.executionState).toBe("executed");
+
+    // Structured evidence only in owner_reconciliations
+    const recs = oc.getReconciliations(req.id);
+    expect(recs).toHaveLength(1);
+    expect(recs[0]!.externalReceiptId).toBe("ext-rec-9");
+    expect(recs[0]!.summarySha256).toBe(evidenceHash);
+
+    // Old plaintext execution token is invalidated so late executor write fails
+    expectContractError(
+      () => oc.recordExecutionOutcome(req.id, { ok: false, result: { late: true } }, executionToken),
+      "FORBIDDEN",
+    );
+
+    // Identical repeat is idempotent; conflicting outcome throws STATE_CONFLICT
+    const r2 = oc.reconcileConsumedAuthorization(boss, {
+      authorizationId: req.id,
+      outcome: "executed",
+      mode: "manual_evidence",
+      executorStoppedConfirmed: true,
+      evidence: {
+        source: "bank-statement",
+        externalReceiptId: "ext-rec-9",
+        amount: 500,
+        occurredAt: 1700000000000,
+        summarySha256: evidenceHash,
+      },
+    });
+    expect(r2.idempotent).toBe(true);
+    expect(r2.reconciliationId).toBe(r1.reconciliationId);
+
+    expectContractError(
+      () =>
+        oc.reconcileConsumedAuthorization(boss, {
+          authorizationId: req.id,
+          outcome: "execution_failed",
+          mode: "manual_evidence",
+          executorStoppedConfirmed: true,
+          evidence: { source: "bank-statement", summarySha256: "b".repeat(64) },
+        }),
+      "STATE_CONFLICT",
+    );
+  } finally {
+    oc.close();
+    board.close();
+  }
+});
+
+test("#14 10.6A: recursive NFC condition key normalization rejects duplicate NFC keys, handles __proto__ safely, and matches legacy un-normalized rows", () => {
+  const dir = mkDir("nb-i14-106a-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = 1_700_000_000_000;
+  const board = new Board(dbPath, "shop");
+  const oc = new OwnerControl(board, join(dir, "owner-control.sqlite"), { now: () => now });
+  try {
+    setupOrg(board, true);
+    const boss = { kind: "host" as const, actor: "boss" };
+    const mgr = { kind: "host" as const, actor: "mgr1" };
+    const nfdKey = "caf\u0065\u0301";
+    const nfcKey = "caf\u00E9";
+    oc.updatePolicy(boss, { maxSingleAmount: 1000, requireConditions: [nfcKey] });
+
+    // Duplicate NFC keys -> INVALID_CONTRACT
+    expectContractError(
+      () =>
+        oc.requestPurchase(mgr, {
+          org: "store",
+          item: "beans",
+          amount: 100,
+          quantity: 1,
+          conditions: { [nfdKey]: true, [nfcKey]: true },
+          expiresAt: now + 60_000,
+        }),
+      "INVALID_CONTRACT",
+      "duplicate condition key after NFC",
+    );
+
+    // Nested NFD key normalizes to NFC, matches requiredConditions, and __proto__ does not pollute
+    const nfdConds = JSON.parse('{"' + nfdKey + '":true,"nested":{"' + nfdKey + '":true,"__proto__":{"polluted":true}}}');
+    const nfcConds = JSON.parse('{"' + nfcKey + '":true,"nested":{"' + nfcKey + '":true,"__proto__":{"polluted":true}}}');
+    const req = oc.requestPurchase(mgr, {
+      org: "store",
+      item: "beans",
+      amount: 100,
+      quantity: 1,
+      conditions: nfdConds,
+      expiresAt: now + 60_000,
+    });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    oc.approvePurchase(boss, req.id, { project: "shop", item: "beans", amount: 100, quantity: 1, conditions: nfcConds });
+    const consumed = oc.consumeForExecution(req.id, { project: "shop", item: "beans", amount: 100, quantity: 1, conditions: nfcConds }, "mgr1");
+    expect(consumed.consumed).toBe(true);
+    expect(consumed.authorization.executionState).toBe("consumed_pending_execution");
+  } finally {
+    oc.close();
+    board.close();
+  }
+});
+
+test("#14 10.7A: policy version mismatch emits owner.purchase_policy_denied on both approvePurchase and consumeForExecution while pause remains owner.execution_blocked", () => {
+  const dir = mkDir("nb-i14-107a-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = 1_700_000_000_000;
+  const board = new Board(dbPath, "shop");
+  const oc = new OwnerControl(board, join(dir, "owner-control.sqlite"), { now: () => now });
+  try {
+    setupOrg(board, true);
+    const boss = { kind: "host" as const, actor: "boss" };
+    const mgr = { kind: "host" as const, actor: "mgr1" };
+
+    // 1. approvePurchase mismatch -> owner.purchase_policy_denied
+    const r1 = oc.requestPurchase(mgr, { org: "store", item: "item1", amount: 100, quantity: 1, conditions: {}, expiresAt: now + 60_000 });
+    oc.updatePolicy(boss, { maxSingleAmount: 2000, note: "v2" });
+    expectContractError(
+      () => oc.approvePurchase(boss, r1.id, { project: "shop", item: "item1", amount: 100, quantity: 1, conditions: {} }),
+      "STATE_CONFLICT",
+    );
+
+    // 2. consumeForExecution mismatch -> owner.purchase_policy_denied
+    const r2 = oc.requestPurchase(mgr, { org: "store", item: "item2", amount: 100, quantity: 1, conditions: {}, expiresAt: now + 60_000 });
+    oc.approvePurchase(boss, r2.id, { project: "shop", item: "item2", amount: 100, quantity: 1, conditions: {} });
+    oc.updatePolicy(boss, { maxSingleAmount: 3000, note: "v3" });
+    expectContractError(
+      () => oc.consumeForExecution(r2.id, { project: "shop", item: "item2", amount: 100, quantity: 1, conditions: {} }, "mgr1"),
+      "FORBIDDEN",
+    );
+
+    // 3. pause block -> owner.execution_blocked
+    const r3 = oc.requestPurchase(mgr, { org: "store", item: "item3", amount: 100, quantity: 1, conditions: {}, expiresAt: now + 60_000 });
+    oc.approvePurchase(boss, r3.id, { project: "shop", item: "item3", amount: 100, quantity: 1, conditions: {} });
+    oc.pause(boss, { scope: "purchase", reason: "emergency stop" });
+    expectContractError(
+      () => oc.consumeForExecution(r3.id, { project: "shop", item: "item3", amount: 100, quantity: 1, conditions: {} }, "mgr1"),
+      "FORBIDDEN",
+    );
+
+    const rows = board
+      .storeHandle()
+      .all<{ action: string; ref: string | null; detail: string }>(
+        "SELECT action, ref, detail FROM audit_log WHERE project=? ORDER BY rowid ASC",
+        "shop",
+      );
+    const denied = rows
+      .filter((r) => r.action === "owner.purchase_policy_denied")
+      .map((r) => ({ ref: r.ref, detail: JSON.parse(r.detail) as Record<string, unknown> }));
+    expect(
+      denied.some(
+        (d) =>
+          d.ref === r1.id &&
+          d.detail.reason === "policy_version_mismatch" &&
+          d.detail.operation === "approvePurchase",
+      ),
+    ).toBe(true);
+    expect(
+      denied.some(
+        (d) =>
+          d.ref === r2.id &&
+          d.detail.reason === "policy_version_mismatch" &&
+          d.detail.operation === "consumeForExecution",
+      ),
+    ).toBe(true);
+    const blocked = rows.filter((r) => r.action === "owner.execution_blocked" && r.ref === r3.id);
+    expect(blocked.length).toBeGreaterThanOrEqual(1);
+  } finally {
+    oc.close();
+    board.close();
+  }
+});

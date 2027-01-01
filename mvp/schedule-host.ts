@@ -2,7 +2,15 @@
 import { openReadOnlyDatabase } from "./src/sqlite-readonly";
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import {
+  ActionAdapterRegistry,
+  ActionJournal,
+  createBuiltinSimulatedRegistry,
+  DEFAULT_RECONCILE_TICK_BUDGET_MS,
+  DEFAULT_RECONCILE_TICK_BUSY_TIMEOUT_MS,
+  DEFAULT_RECONCILE_TICK_MAX_ACTIONS,
+} from "./src/action-journal";
 import { parseArgs } from "node:util";
 import { Board } from "./src/board";
 import {
@@ -29,6 +37,53 @@ function log(data: Record<string, unknown>) {
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * #14 10.4B + §11: Bounded read-only action reconciliation hook for schedule-host ticks.
+ * Reconciles at most N=5 actions within 1000ms budget with busy_timeout=200ms;
+ * skips cleanly when actions.sqlite is locked or absent without delaying schedules.
+ */
+export async function reconcileActionsForBoard(
+  board: Board,
+  actionsDbPath: string,
+  registry?: ActionAdapterRegistry,
+): Promise<{ reconciled: number; skippedBusy: boolean; budgetExhausted: boolean; outboxDelivered: number }> {
+  if (!existsSync(actionsDbPath)) {
+    return { reconciled: 0, skippedBusy: false, budgetExhausted: false, outboxDelivered: 0 };
+  }
+  let journal: ActionJournal | undefined;
+  try {
+    journal = new ActionJournal(board, actionsDbPath, {
+      busyTimeoutMs: DEFAULT_RECONCILE_TICK_BUSY_TIMEOUT_MS,
+    });
+    if (registry) {
+      return await journal.reconcilePendingTick(registry, {
+        maxActions: DEFAULT_RECONCILE_TICK_MAX_ACTIONS,
+        budgetMs: DEFAULT_RECONCILE_TICK_BUDGET_MS,
+      });
+    }
+    const ob = journal.flushOutbox();
+    return { reconciled: 0, skippedBusy: false, budgetExhausted: false, outboxDelivered: ob.delivered };
+  } catch (error) {
+    if (/SQLITE_BUSY|SQLITE_LOCKED|actions\.sqlite busy/i.test(message(error))) {
+      return { reconciled: 0, skippedBusy: true, budgetExhausted: false, outboxDelivered: 0 };
+    }
+    throw error;
+  } finally {
+    journal?.close();
+  }
+}
+
+/**
+ * §11.2 #2/#4: built-in simulated registry for CLI ticks, created lazily and only when
+ * actions.sqlite exists, so no simulated-external.sqlite is created otherwise.
+ */
+let builtinRegistry: ActionAdapterRegistry | undefined;
+function builtinRegistryFor(actionsDbPath: string): ActionAdapterRegistry | undefined {
+  if (!existsSync(actionsDbPath)) return undefined;
+  builtinRegistry ??= createBuiltinSimulatedRegistry(dirname(actionsDbPath));
+  return builtinRegistry;
 }
 
 async function main(args: string[]) {
@@ -146,7 +201,18 @@ async function main(args: string[]) {
         } catch (error) {
           console.error("schedule-host dispatch failed (" + project + "): " + message(error));
         } finally {
-          if (board) runScheduledReviews(board, now);
+          if (board) {
+            runScheduledReviews(board, now);
+            try {
+              await reconcileActionsForBoard(
+                board,
+                join(dirname(path), "actions.sqlite"),
+                builtinRegistryFor(join(dirname(path), "actions.sqlite")),
+              );
+            } catch (error) {
+              console.error("schedule-host action reconcile failed (" + project + "): " + message(error));
+            }
+          }
         }
       }
       count++;

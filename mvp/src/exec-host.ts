@@ -18,6 +18,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
+import {
+  ActionAdapterRegistry,
+  ActionJournal,
+  DEFAULT_RECONCILE_TICK_BUDGET_MS,
+  DEFAULT_RECONCILE_TICK_BUSY_TIMEOUT_MS,
+  DEFAULT_RECONCILE_TICK_MAX_ACTIONS,
+} from "./action-journal";
 import { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
@@ -250,6 +257,10 @@ export interface ExecHostOptions {
   hostEventTopic?: string;
   /** Optional structured log callback. */
   log?: (entry: Record<string, unknown>) => void;
+  /** Optional #14 actions.sqlite path for startup read-only reconciliation. */
+  actionsDbPath?: string;
+  /** Optional host-registered ActionAdapterRegistry for startup read-only reconciliation. */
+  actionRegistry?: ActionAdapterRegistry;
 }
 
 /** @internal Test-only knobs; never exposed on the public CLI. */
@@ -286,6 +297,8 @@ export class ExecHost {
   private readonly scanMs: number;
   private readonly hostEventTopic?: string;
   private readonly log?: (entry: Record<string, unknown>) => void;
+  private readonly actionsDbPath?: string;
+  private readonly actionRegistry?: ActionAdapterRegistry;
   private readonly agentConfigs = new Map<string, ExecAgentConfig>();
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly activeAgents = new Set<string>();
@@ -327,9 +340,45 @@ export class ExecHost {
     this.scanMs = options.scanMs ?? 1_000;
     this.hostEventTopic = options.hostEventTopic;
     this.log = options.log;
+    this.actionsDbPath = options.actionsDbPath ? resolve(options.actionsDbPath) : undefined;
+    this.actionRegistry = options.actionRegistry;
     for (const cfg of options.agents ?? []) {
       const a = name(cfg.agent);
       this.agentConfigs.set(a, { ...cfg, agent: a, mode: cfg.mode ?? "managed" });
+    }
+  }
+
+  /**
+   * #14 startup action reconciliation: scans actions.sqlite (if present) for sending/unknown
+   * and triggers read-only lookup reconciliation (never blind resend).
+   */
+  async reconcilePendingActionsOnStartup(): Promise<{
+    reconciled: number;
+    skippedBusy: boolean;
+    budgetExhausted: boolean;
+    outboxDelivered: number;
+  }> {
+    if (!this.actionsDbPath || !existsSync(this.actionsDbPath)) {
+      return { reconciled: 0, skippedBusy: false, budgetExhausted: false, outboxDelivered: 0 };
+    }
+    const ownBoard = !this.board;
+    const board = this.board ?? this.openValidatedBoard();
+    let journal: ActionJournal | undefined;
+    try {
+      journal = new ActionJournal(board, this.actionsDbPath, {
+        busyTimeoutMs: DEFAULT_RECONCILE_TICK_BUSY_TIMEOUT_MS,
+      });
+      if (this.actionRegistry) {
+        return await journal.reconcilePendingTick(this.actionRegistry, {
+          maxActions: DEFAULT_RECONCILE_TICK_MAX_ACTIONS,
+          budgetMs: DEFAULT_RECONCILE_TICK_BUDGET_MS,
+        });
+      }
+      const ob = journal.flushOutbox();
+      return { reconciled: 0, skippedBusy: false, budgetExhausted: false, outboxDelivered: ob.delivered };
+    } finally {
+      journal?.close();
+      if (ownBoard) board.close();
     }
   }
 
@@ -901,6 +950,11 @@ export class ExecHost {
       this.board = new Board(this.dbPath, this.project);
       // 3. Startup recovery before launching Runtime.
       const report = this.recover();
+      if (this.actionsDbPath && existsSync(this.actionsDbPath)) {
+        void this.reconcilePendingActionsOnStartup().catch((err) =>
+          this.log?.({ event: "action_reconcile_error", error: String(err) }),
+        );
+      }
       // 4. Build wrapped handlers that manage per-agent idle timers and dead alerts.
       const handlers: Record<string, Handler> = {};
       for (const [agent, cfg] of this.agentConfigs.entries()) {

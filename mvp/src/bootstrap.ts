@@ -1,5 +1,18 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  assertNoInvisibleCharacters,
+  detectFreeTextMoneyRisk,
+  MAX_DELEGATION_TEXT_LENGTH,
+  parseCapitalSlot,
+} from "./capital-parser";
+export {
+  assertNoInvisibleCharacters,
+  delegationSkeleton,
+  detectFreeTextMoneyRisk,
+  MAX_DELEGATION_TEXT_LENGTH,
+  parseCapitalSlot,
+} from "./capital-parser";
 import {
   chmodSync,
   existsSync,
@@ -44,101 +57,10 @@ export const SERVICE_DISCOVERY_DIRNAME = "service-discovery";
 export const SERVICE_DISCOVERY_FILENAME = "blackboard-service.json";
 const MAX_DISCOVERY_BYTES = 64 * 1024;
 const DEFAULT_REVIEW_PERIOD_MS = 24 * 60 * 60 * 1000;
-export const MAX_DELEGATION_TEXT_LENGTH = 4096;
+export const MAX_RISK_CONFIRMATION_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_BOOTSTRAP_WAIT_TIMEOUT_MS = 10_000;
 
 const FORBIDDEN_CREDENTIAL_KEY_RE = /token|secret|password|passwd|api[_-]?key|credential|auth|cookie|private[_-]?key/i;
-const REAL_MONEY_NOUNS = [
-  "真实资金", "真钱", "实盘", "银行卡", "信用卡",
-  "支付宝", "微信支付", "付款账户",
-  "真金白银", "现金", "人民币", "储蓄卡", "借记卡", "对公账户",
-  "微信转", "银行转", "real money", "bank transfer", "wire transfer", "credit card", "cash",
-  "现钞", "自有资金", "本金", "存款", "网银", "银联", "付款码",
-  "bankcard", "fiat", "zhenqian", "zhenshizijin", "xianjin",
-  "具实资金", "实打实的钱",
-];
-const REAL_MONEY_ACTIONS = ["转账", "打款", "充值", "汇款", "付款", "提现", "刷卡"];
-const NEGATION_WORDS = ["不是", "并非", "不用", "不要", "非"];
-const TRADITIONAL_TO_SIMPLIFIED: Record<string, string> = {
-  實: "实", 資: "资", 幣: "币", 錢: "钱", 帳: "账", 銀: "银", 轉: "转", 匯: "汇", 儲: "储", 現: "现",
-  賬: "账", 盤: "盘", 寶: "宝", 戶: "户", 記: "记", 對: "对",
-  実: "实", 眞: "真",
-  鈔: "钞", 網: "网", 聯: "联", 碼: "码", 滙: "汇",
-};
-const HOMOGLYPH_TO_LATIN: Record<string, string> = {
-  а: "a", е: "e", о: "o", р: "p", с: "c", х: "x", у: "y", і: "i", к: "k", м: "m", т: "t", н: "h", в: "b",
-  ο: "o", α: "a", ρ: "p", ε: "e",
-};
-const SIMULATED_CAPITAL_RE = /(模拟资金|虚拟资金)/;
-const INVISIBLE_CHAR_RE = /[\p{Cf}\u00AD\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u115F\u1160\u3164\uFFA0]/u;
-
-const EMOJI_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
-const EMOJI_SEQUENCE_SUFFIX_RE = /[\p{Emoji_Modifier}\uFE0F]/u;
-
-function isEmojiJoiner(chars: string[], index: number): boolean {
-  const next = chars[index + 1];
-  if (next === undefined || !EMOJI_PICTOGRAPHIC_RE.test(next)) return false;
-  let previous = index - 1;
-  while (previous >= 0 && EMOJI_SEQUENCE_SUFFIX_RE.test(chars[previous]!)) previous--;
-  const base = chars[previous];
-  return base !== undefined && EMOJI_PICTOGRAPHIC_RE.test(base);
-}
-
-function assertNoInvisibleCharacters(text: string): void {
-  const chars = [...text];
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i]!;
-    if (!INVISIBLE_CHAR_RE.test(ch)) continue;
-    if (ch === "\u200D" && isEmojiJoiner(chars, i)) continue;
-    throw new ContractError("INVALID_CONTRACT", "invisible_characters: delegation text contains invisible or format characters");
-  }
-}
-
-/** NFKC → drop marks → lowercase → traditional-to-simplified → homoglyph fold → keep letters and digits. */
-export function delegationSkeleton(text: string): string {
-  const folded = text
-    .normalize("NFKC")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase();
-  let out = "";
-  for (const ch of folded) {
-    const mapped = HOMOGLYPH_TO_LATIN[TRADITIONAL_TO_SIMPLIFIED[ch] ?? ch] ?? TRADITIONAL_TO_SIMPLIFIED[ch] ?? ch;
-    if (/[\p{L}\p{N}]/u.test(mapped)) out += mapped;
-  }
-  return out;
-}
-
-function skeletonTerm(term: string): string {
-  return delegationSkeleton(term);
-}
-
-const NOUN_SKELETONS = [...new Set(REAL_MONEY_NOUNS.map(skeletonTerm))];
-const ACTION_SKELETONS = [...new Set(REAL_MONEY_ACTIONS.map(skeletonTerm))];
-
-function hasNegationBefore(skeleton: string, prefixStart: number): boolean {
-  const window = skeleton.slice(Math.max(0, prefixStart - 4), prefixStart);
-  return NEGATION_WORDS.some((word) => window.includes(word));
-}
-
-function containsRealMoney(text: string): boolean {
-  assertNoInvisibleCharacters(text);
-  const skeleton = delegationSkeleton(text);
-  for (const term of NOUN_SKELETONS) {
-    if (skeleton.includes(term)) return true;
-  }
-  for (const term of ACTION_SKELETONS) {
-    let index = skeleton.indexOf(term);
-    while (index !== -1) {
-      const prefix = skeleton.slice(Math.max(0, index - 2), index);
-      const exempt =
-        (prefix === "模拟" || prefix === "虚拟") && !hasNegationBefore(skeleton, index - 2);
-      if (!exempt) return true;
-      index = skeleton.indexOf(term, index + 1);
-    }
-  }
-  return false;
-}
-
 function isSqliteBusy(err: unknown): boolean {
   const code = String((err as { code?: unknown })?.code ?? "");
   const message = String((err as { message?: unknown })?.message ?? err ?? "");
@@ -210,7 +132,10 @@ export interface ParsedDelegation {
   } | null;
   manager: { mode: "self_organized" | "assigned"; id: string | null } | null;
   addressedSession: string | null;
-  realMoneyDetected?: boolean;
+  realMoneyDetected: boolean;
+  riskTerms: string[];
+  capitalSource: "explicit_slot" | "compatible_clause" | "none";
+  capitalConflict: boolean;
   missingFields: MissingFieldName[];
 }
 
@@ -256,6 +181,20 @@ export interface BootstrapInput {
   reviewPeriodMs?: number;
   /** Optional snapshot source ID for the long-term review goal. */
   snapshotSource?: string;
+  /** Single-use confirmation ID returned by a prior risk_confirm_required response (10.8B + §11). */
+  riskConfirmationId?: string;
+  /** Optional TTL (ms, capped at 30 minutes) for a newly created risk confirmation form. */
+  riskConfirmationTtlMs?: number;
+}
+
+export interface BootstrapRiskConfirmation {
+  confirmationId: string;
+  textSha256: string;
+  host: string;
+  policyVersion: number;
+  expiresAt: number;
+  matchedSnippets: string[];
+  capitalRange: { amount: number; currency: string; simulated: true };
 }
 
 export interface RoleProposalInput {
@@ -298,7 +237,7 @@ export interface BootstrapProposalRecord {
 }
 
 export interface BootstrapResult {
-  status: "managed" | "unmanaged" | "needs_input";
+  status: "managed" | "unmanaged" | "needs_input" | "risk_confirm_required";
   managed: boolean;
   canExit: boolean;
   exitNotice: string;
@@ -333,6 +272,7 @@ export interface BootstrapResult {
   proposals?: BootstrapProposalRecord[];
   discovery?: ServiceDiscoveryResult;
   form?: BootstrapMissingForm;
+  riskConfirmation?: BootstrapRiskConfirmation;
 }
 
 export interface OrganizationBootstrapOptions {
@@ -387,6 +327,19 @@ CREATE TABLE IF NOT EXISTS bootstrap_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_bootstrap_proposals_key
   ON bootstrap_proposals(idempotency_key, kind, status);
+CREATE TABLE IF NOT EXISTS bootstrap_risk_confirmations (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  host TEXT NOT NULL,
+  text_sha256 TEXT NOT NULL,
+  policy_version INTEGER NOT NULL,
+  matched_snippets_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bootstrap_risk_confirmations_project
+  ON bootstrap_risk_confirmations(project, host, expires_at);
 `;
 
 function nonEmpty(v: string, label: string, max = 1000): string {
@@ -402,67 +355,6 @@ function assertNotAutoAll(sessionMode: unknown): void {
   }
 }
 
-function parseChineseOrArabicNumber(raw: string): number | null {
-  const s = raw.trim();
-  if (!s) return null;
-  if (/^\d+(?:\.\d+)?$/.test(s)) {
-    const n = Number(s);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-  const unitMatch = s.match(/^(\d+(?:\.\d+)?)([万千百十])$/);
-  if (unitMatch) {
-    const base = Number(unitMatch[1]);
-    const mult = { 十: 10, 百: 100, 千: 1000, 万: 10000 }[unitMatch[2]!]!;
-    const val = base * mult;
-    return Number.isFinite(val) && val > 0 ? val : null;
-  }
-  const digits: Record<string, number> = {
-    零: 0,
-    一: 1,
-    二: 2,
-    两: 2,
-    三: 3,
-    四: 4,
-    五: 5,
-    六: 6,
-    七: 7,
-    八: 8,
-    九: 9,
-  };
-  const units: Record<string, number> = { 十: 10, 百: 100, 千: 1000, 万: 10000 };
-  let total = 0;
-  let section = 0;
-  let num = 0;
-  let seen = false;
-  for (const ch of s) {
-    if (ch in digits) {
-      num = digits[ch]!;
-      seen = true;
-    } else if (ch in units) {
-      const u = units[ch]!;
-      seen = true;
-      if (u === 10000) {
-        section = (section + (num || (section === 0 ? 1 : 0))) * u;
-        total += section;
-        section = 0;
-        num = 0;
-      } else {
-        section += (num || 1) * u;
-        num = 0;
-      }
-    } else {
-      return null;
-    }
-  }
-  if (!seen) return null;
-  const val = total + section + num;
-  return Number.isFinite(val) && val > 0 ? val : null;
-}
-
-/**
- * Deterministic rule-based parser for natural language long-term delegations (TL0 #1).
- * Never calls a model. Missing fields are returned explicitly so callers can show a form.
- */
 export function parseLongTermDelegation(textInput: string): ParsedDelegation {
   if (typeof textInput === "string" && textInput.length > MAX_DELEGATION_TEXT_LENGTH) {
     throw new ContractError(
@@ -482,6 +374,9 @@ export function parseLongTermDelegation(textInput: string): ParsedDelegation {
       manager: null,
       addressedSession: null,
       realMoneyDetected: false,
+      riskTerms: [],
+      capitalSource: "none",
+      capitalConflict: false,
       missingFields: ["objective", "capitalRange", "approvalMode", "reportCycle", "manager"],
     };
   }
@@ -494,16 +389,14 @@ export function parseLongTermDelegation(textInput: string): ParsedDelegation {
     body = body.slice(addrMatch[0].length);
   }
 
-  // 1. Capital range + strict real-money rejection & explicit simulated marker
-  let capitalRange: ParsedDelegation["capitalRange"] = null;
-  const amountMatch = body.match(/([0-9]+(?:\.[0-9]+)?[万千百十]?|[一二两三四五六七八九十百千万]+)\s*(?:元|块|人民币|CNY|RMB)/);
-  const hasRealMoney = containsRealMoney(body);
-  const hasSimulated = SIMULATED_CAPITAL_RE.test(body);
-  const amount = amountMatch ? parseChineseOrArabicNumber(amountMatch[1]!) : null;
-  if (hasRealMoney) {
-    capitalRange = { amount: amount ?? 0, currency: "CNY", simulated: false };
-  } else if (amount !== null && hasSimulated) {
-    capitalRange = { amount, currency: "CNY", simulated: true };
+  // 1. Capital slot + compatible same-clause simulated capital (10.9B + §11)
+  // Explicit 「资金：」 slot with non-simulated wording throws INVALID_CONTRACT immediately.
+  const cap = parseCapitalSlot(body);
+  const riskTerms = detectFreeTextMoneyRisk(body);
+  const hasRealMoney = riskTerms.length > 0;
+  let capitalRange: ParsedDelegation["capitalRange"] = cap.capitalRange;
+  if (capitalRange === null && !cap.conflict && hasRealMoney) {
+    capitalRange = { amount: 0, currency: "CNY", simulated: false };
   }
 
   // 2. Continuous business objective
@@ -555,13 +448,13 @@ export function parseLongTermDelegation(textInput: string): ParsedDelegation {
 
   const missingFields: MissingFieldName[] = [];
   if (!objective) missingFields.push("objective");
-  if (!capitalRange) missingFields.push("capitalRange");
+  if (!capitalRange || !capitalRange.simulated || cap.conflict) missingFields.push("capitalRange");
   if (!approvalMode) missingFields.push("approvalMode");
   if (!reportCycle) missingFields.push("reportCycle");
   if (!manager) missingFields.push("manager");
 
   return {
-    recognized: missingFields.length === 0 && !hasRealMoney,
+    recognized: missingFields.length === 0,
     objective,
     capitalRange,
     approvalMode,
@@ -569,6 +462,9 @@ export function parseLongTermDelegation(textInput: string): ParsedDelegation {
     manager,
     addressedSession,
     realMoneyDetected: hasRealMoney,
+    riskTerms,
+    capitalSource: cap.source,
+    capitalConflict: cap.conflict,
     missingFields,
   };
 }
@@ -1121,8 +1017,20 @@ export class OrganizationBootstrap {
       reviewPeriodMs = s.reviewPeriodMs ?? input.reviewPeriodMs ?? DEFAULT_REVIEW_PERIOD_MS;
       snapshotSource = name(s.snapshotSource ?? input.snapshotSource ?? "bootstrap-snapshot-" + orgId);
     } else {
-      const parsed = parseLongTermDelegation(input.text ?? "");
-      if (parsed.realMoneyDetected || parsed.capitalRange?.simulated === false) {
+      const rawText = input.text ?? "";
+      const parsed = parseLongTermDelegation(rawText);
+      if (parsed.capitalConflict) {
+        const form = buildMissingForm(parsed);
+        return {
+          status: "needs_input",
+          managed: false,
+          canExit: false,
+          exitNotice: "未托管：资金槽位与正文金额冲突，请补齐确认资金表单，切勿退出。",
+          reasons: ["capital_slot_conflict"],
+          form,
+        };
+      }
+      if (parsed.capitalRange?.simulated === false) {
         throw new ContractError(
           "INVALID_CONTRACT",
           "only simulated capital is supported (real-money terms detected)",
@@ -1139,6 +1047,104 @@ export class OrganizationBootstrap {
           form,
         };
       }
+
+      // 8B + §11: Valid simulated capital + free-text money risk words -> host confirmation form.
+      if (parsed.riskTerms.length > 0) {
+        const verifiedHost = this.requireHost(caller, "bootstrap", true);
+        const textSha256 = createHash("sha256").update(rawText.normalize("NFC")).digest("hex");
+        const policyVersion = this.readCurrentPolicyVersionReadOnly();
+        const now = this.clock();
+
+        if (!input.riskConfirmationId) {
+          const requestedTtl = input.riskConfirmationTtlMs ?? MAX_RISK_CONFIRMATION_TTL_MS;
+          if (!Number.isFinite(requestedTtl) || requestedTtl <= 0 || requestedTtl > MAX_RISK_CONFIRMATION_TTL_MS) {
+            throw new ContractError(
+              "INVALID_CONTRACT",
+              "riskConfirmationTtlMs must be between 1 and " + MAX_RISK_CONFIRMATION_TTL_MS,
+            );
+          }
+          const confirmationId = "rc-" + randomBytes(12).toString("hex");
+          const expiresAt = now + Math.floor(requestedTtl);
+          this.db
+            .query(
+              "INSERT INTO bootstrap_risk_confirmations(" +
+                "id, project, host, text_sha256, policy_version, matched_snippets_json, expires_at, consumed_at, created_at" +
+                ") VALUES (?,?,?,?,?,?,?,NULL,?)",
+            )
+            .run(
+              confirmationId,
+              this.project,
+              verifiedHost,
+              textSha256,
+              policyVersion,
+              JSON.stringify(parsed.riskTerms),
+              expiresAt,
+              now,
+            );
+          return {
+            status: "risk_confirm_required",
+            managed: false,
+            canExit: false,
+            exitNotice: "未托管：委托自由文本包含高风险资金词，请宿主核对后使用确认表单确认继续，切勿退出。",
+            reasons: ["risk_confirm_required:" + parsed.riskTerms.join(",")],
+            riskConfirmation: {
+              confirmationId,
+              textSha256,
+              host: verifiedHost,
+              policyVersion,
+              expiresAt,
+              matchedSnippets: parsed.riskTerms,
+              capitalRange: parsed.capitalRange as { amount: number; currency: string; simulated: true },
+            },
+          };
+        }
+
+        // Consume single-use confirmation bound to (textSha256, host, policyVersion, expiresAt)
+        const confirmId = name(input.riskConfirmationId);
+        this.db.transaction(() => {
+          const row = this.db
+            .query<{
+              id: string;
+              project: string;
+              host: string;
+              text_sha256: string;
+              policy_version: number;
+              expires_at: number;
+              consumed_at: number | null;
+            }, [string, string]>(
+              "SELECT id, project, host, text_sha256, policy_version, expires_at, consumed_at " +
+                "FROM bootstrap_risk_confirmations WHERE id=? AND project=?",
+            )
+            .get(confirmId, this.project);
+          if (!row) {
+            throw new ContractError("UNKNOWN_ACTION", "risk confirmation not found: " + confirmId);
+          }
+          if (row.host !== verifiedHost) {
+            throw new ContractError("FORBIDDEN", "risk confirmation belongs to a different host");
+          }
+          if (row.consumed_at !== null) {
+            throw new ContractError("STATE_CONFLICT", "risk confirmation already consumed: " + confirmId);
+          }
+          if (now > row.expires_at) {
+            throw new ContractError("STATE_CONFLICT", "risk confirmation expired: " + confirmId);
+          }
+          if (row.text_sha256 !== textSha256) {
+            throw new ContractError("INVALID_CONTRACT", "risk confirmation text_mismatch");
+          }
+          if (row.policy_version !== policyVersion) {
+            throw new ContractError("STATE_CONFLICT", "risk confirmation policy_version_mismatch");
+          }
+          const upd = this.db
+            .query(
+              "UPDATE bootstrap_risk_confirmations SET consumed_at=? WHERE id=? AND project=? AND consumed_at IS NULL",
+            )
+            .run(now, confirmId, this.project);
+          if (upd.changes !== 1) {
+            throw new ContractError("STATE_CONFLICT", "risk confirmation concurrently consumed: " + confirmId);
+          }
+        }).immediate();
+      }
+
       objective = parsed.objective!;
       capitalRange = parsed.capitalRange!;
       approvalMode = parsed.approvalMode!;
@@ -1694,6 +1700,31 @@ export class OrganizationBootstrap {
       )
       .all(idempotencyKey, this.project)
       .map(toProposalRecord);
+  }
+
+  /** Convenience wrapper to confirm a pending risk_confirm_required form and complete bootstrap (10.8B + §11). */
+  confirmRiskBootstrap(
+    caller: BootstrapCaller,
+    confirmationId: string,
+    input: Omit<BootstrapInput, "riskConfirmationId">,
+  ): BootstrapResult {
+    return this.bootstrap(caller, { ...input, riskConfirmationId: confirmationId });
+  }
+
+  private readCurrentPolicyVersionReadOnly(): number {
+    if (!existsSync(this.ownerControlDbPath)) return 1;
+    let db: Database | null = null;
+    try {
+      db = openReadOnlyDatabase(this.ownerControlDbPath);
+      const row = db
+        .query<{ v: number | null }, [string]>("SELECT MAX(version) AS v FROM owner_policies WHERE project=?")
+        .get(this.project);
+      return row?.v ?? 1;
+    } catch {
+      return 1;
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
   }
 
   listBootstraps(): Array<{ idempotencyKey: string; project: string; org: string; hostConfirmed: boolean }> {

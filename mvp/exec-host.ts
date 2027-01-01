@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { createBuiltinSimulatedRegistry } from "./src/action-journal";
 import { parseArgs } from "node:util";
 import {
   DEFAULT_MAX_CONCURRENCY,
@@ -72,6 +73,10 @@ async function main(argv: string[]) {
     mode,
     maxConcurrency,
     log: (entry) => console.log(JSON.stringify(entry)),
+    // §11.2 #3/#4: built-in simulated adapters; the registry opens simulated-external.sqlite lazily,
+    // and startup reconciliation only runs when actions.sqlite exists.
+    actionsDbPath: join(dirname(dbPath), "actions.sqlite"),
+    actionRegistry: createBuiltinSimulatedRegistry(dirname(dbPath)),
   });
 
   if (command === "quarantine-list") {

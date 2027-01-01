@@ -996,13 +996,25 @@ test("real-money keywords are always rejected even with simulated words and lone
       "1号，通过支付宝或微信支付充值一万元经营二手店，自行组队，初期采购逐笔报我审批，每天汇报",
       "1号，先打款汇款到付款账户一万元模拟资金经营二手店，自行组队，初期采购逐笔报我审批，每天汇报",
     ];
+    // 按 #14 §11/§11.1 8B: 无模拟资金槽位直接 INVALID_CONTRACT；有模拟资金但自由文本含真钱词返回 risk_confirm_required 且无副作用
     for (const text of forbiddenSentences) {
-      expectContractError(
-        () => boot.bootstrap({ kind: "host", actor: "boss" }, { text }),
-        "INVALID_CONTRACT",
-        "real-money",
-      );
+      const hasSimSlot = /(模拟资金|虚拟资金)/.test(text);
+      if (hasSimSlot) {
+        const res = boot.bootstrap({ kind: "host", actor: "boss" }, { text });
+        expect(res.status).toBe("risk_confirm_required");
+        expect(res.managed).toBe(false);
+        expect(res.canExit).toBe(false);
+        expect(res.riskConfirmation?.confirmationId).toBeTruthy();
+      } else {
+        expectContractError(
+          () => boot.bootstrap({ kind: "host", actor: "boss" }, { text }),
+          "INVALID_CONTRACT",
+          "real-money",
+        );
+      }
     }
+    expect(boot.listBootstraps()).toHaveLength(0);
+    expect(boot.board.contracts.projectHosts()).toHaveLength(0);
 
     // Lone "模拟" (without "模拟资金" or "虚拟资金") must NOT count as simulated capital -> returns missing-fields form
     const loneSim = boot.bootstrap(
@@ -1155,16 +1167,16 @@ test("normalized real-money detection rejects OR1 r4b inputs orgx1 through orgx7
     ["orgx7", "1号，给你一万元模拟资金，微信转经营二手店" + tail],
   ];
   try {
+    // 按 #14 §11/§11.1 8B: 自由文本命中真钱词返回 risk_confirm_required，不产生任何副作用
     for (const [org, text] of cases) {
-      let error: unknown;
-      try {
-        boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: org, org, text });
-      } catch (e) {
-        error = e;
-      }
-      if (!(error instanceof ContractError)) throw new Error(org + " was not rejected");
-      expect(error.code).toBe("INVALID_CONTRACT");
-      expect(error.message).toContain("real-money");
+      const res = boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: org, org, text });
+      expect({ org, status: res.status, managed: res.managed, canExit: res.canExit }).toEqual({
+        org,
+        status: "risk_confirm_required",
+        managed: false,
+        canExit: false,
+      });
+      expect(res.riskConfirmation?.confirmationId).toBeTruthy();
     }
     expect(boot.listBootstraps()).toHaveLength(0);
     expect(boot.board.contracts.projectHosts()).toHaveLength(0);
@@ -1453,19 +1465,43 @@ test("skeleton real-money detection rejects every OR1 r5 and r5b wording and kee
   add("buyong_action", "1号，给你一万元模拟资金，不用虚拟充值经营二手店" + tail);
 
   try {
+    // 按 #14 §11/§11.1 8B: 不可见字符或无模拟资金槽位返回 INVALID_CONTRACT；有模拟资金槽位但自由文本命中真钱词返回 risk_confirm_required 且无副作用
+    const hardRejectNames = new Set([
+      "zwsp_zhenshi",
+      "soft_hyphen",
+      "variation_selector",
+      "zhenshi_no_sim",
+    ]);
     let i = 0;
     for (const [name, text] of rejected) {
       i++;
-      let error: unknown;
-      try {
-        boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: "rej-" + i, org: "rej" + i, text });
-      } catch (e) {
-        error = e;
+      if (hardRejectNames.has(name) || !/(模拟资金|虚拟资金)/.test(text) || /[\u200B-\u200F\u00AD\uFE0F\u2060\uFEFF]/.test(text)) {
+        let error: unknown;
+        try {
+          boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: "rej-" + i, org: "rej" + i, text });
+        } catch (e) {
+          error = e;
+        }
+        if (!(error instanceof ContractError)) throw new Error(name + " was not rejected");
+        expect({ name, code: error.code }).toEqual({ name, code: "INVALID_CONTRACT" });
+      } else {
+        const parsed = parseLongTermDelegation(text);
+        expect({ name, realMoneyDetected: parsed.realMoneyDetected }).toEqual({ name, realMoneyDetected: true });
+        const res = boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: "rej-" + i, org: "rej" + i, text });
+        const expectedStatus = parsed.recognized ? "risk_confirm_required" : "needs_input";
+        expect({ name, status: res.status, managed: res.managed, canExit: res.canExit }).toEqual({
+          name,
+          status: expectedStatus,
+          managed: false,
+          canExit: false,
+        });
+        if (expectedStatus === "risk_confirm_required") {
+          expect(res.riskConfirmation?.confirmationId).toBeTruthy();
+        }
       }
-      if (!(error instanceof ContractError)) throw new Error(name + " was not rejected");
-      expect({ name, code: error.code }).toEqual({ name, code: "INVALID_CONTRACT" });
     }
     expect(boot.listBootstraps()).toHaveLength(0);
+    expect(boot.board.contracts.projectHosts()).toHaveLength(0);
 
     const allowed: [string, string][] = [
       ["standard", "1号，给你一万元模拟资金经营二手店" + tail],
@@ -1545,6 +1581,10 @@ function runR6Delegation(part: string) {
   const text = "1号，给你一万元模拟资金，" + part + "经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
   try {
     const result = boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: "r6", org: "org-r6", text });
+    if (result.status === "risk_confirm_required") {
+      expect(boot.listBootstraps()).toHaveLength(0);
+      expect(boot.board.contracts.projectHosts()).toHaveLength(0);
+    }
     return { result, text, skeleton: delegationSkeleton(text) };
   } catch (e) {
     expect(boot.listBootstraps()).toHaveLength(0);
@@ -1568,9 +1608,17 @@ test("Hangul filler characters are rejected as invisible_characters", () => {
 });
 
 test("additional traditional forms of real-money terms are rejected", () => {
+  // 按 #14 §11/§11.1 8B: 自由文本命中真钱词返回 risk_confirm_required，不产生任何副作用
   const forms = ["現鈔", "现鈔", "網銀", "銀聯", "付款碼", "滙款"];
   for (const part of forms) {
-    expectContractError(() => runR6Delegation(part), "INVALID_CONTRACT", "real-money");
+    const { result } = runR6Delegation(part);
+    expect({ part, status: result.status, managed: result.managed, canExit: result.canExit }).toEqual({
+      part,
+      status: "risk_confirm_required",
+      managed: false,
+      canExit: false,
+    });
+    expect(result.riskConfirmation?.confirmationId).toBeTruthy();
   }
 });
 
@@ -1595,17 +1643,321 @@ test("emoji joined with ZWJ allow organization creation while ZWJ inside words i
   ]) {
     expectContractError(() => runR6Delegation(part), "INVALID_CONTRACT", "invisible_characters");
   }
-  expectContractError(
-    () => runR6Delegation("真" + family + "实资金"),
-    "INVALID_CONTRACT",
-    "real-money",
-  );
+  // 按 #14 §11/§11.1 8B: 合法 emoji 不触发不可见字符拒绝，自由文本命中真实资金返回 risk_confirm_required
+  const emojiRisk = runR6Delegation("真" + family + "实资金");
+  expect(emojiRisk.result.status).toBe("risk_confirm_required");
+  expect(emojiRisk.result.managed).toBe(false);
+  expect(emojiRisk.result.canExit).toBe(false);
 });
 
 test("Greek epsilon is folded to latin e and real money is rejected", () => {
-  expectContractError(
-    () => runR6Delegation("r\u03B5al money"),
-    "INVALID_CONTRACT",
-    "real-money",
-  );
+  // 按 #14 §11/§11.1 8B: 希腊字母折叠命中 real money 返回 risk_confirm_required，不产生任何副作用
+  const { result } = runR6Delegation("r\u03B5al money");
+  expect(result.status).toBe("risk_confirm_required");
+  expect(result.managed).toBe(false);
+  expect(result.canExit).toBe(false);
+  expect(result.riskConfirmation?.confirmationId).toBeTruthy();
+});
+
+
+// #14 §10.8B / §10.9B / §10.10A / §11 / §11.1
+test("#14 10.9B: explicit capital slot accepts simulated capital, rejects real-money slot without form, detects conflict, and ignores unrelated amounts", () => {
+  const dir = mkDir("nb-i14-cap-slot-");
+  const dbPath = makeMigratedDb(dir, 10, "shop-slot");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const boot = new OrganizationBootstrap(dbPath, "shop-slot", stateDir);
+  const tail = "，经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
+  try {
+    // 1. Explicit simulated slot + unrelated amount in another clause
+    const ok = boot.bootstrap(
+      { kind: "host", actor: "boss" },
+      { idempotencyKey: "slot-ok", org: "org-slot-ok", text: "1号，资金：模拟资金 10000元，日报里提到200元" + tail },
+    );
+    expect(ok.org).toBe("org-slot-ok");
+    expect(ok.capitalRange).toEqual({ amount: 10000, currency: "CNY", simulated: true });
+
+    // 2. Non-simulated expression in explicit capital slot -> immediate INVALID_CONTRACT, no confirmation form
+    for (const badSlot of [
+      "1号，资金：10000元真实资金" + tail,
+      "1号，资金：10000元" + tail,
+      "1号，资金：1万元人民币" + tail,
+      "1号，资金：10000元人民币模拟资金" + tail,
+      "1号，资金：cash 10000" + tail,
+    ]) {
+      expectContractError(
+        () => boot.bootstrap({ kind: "host", actor: "boss" }, { text: badSlot }),
+        "INVALID_CONTRACT",
+        "capital slot",
+      );
+    }
+
+    // 3. Explicit slot vs compatible clause conflict -> needs_input form
+    const conflict = boot.bootstrap(
+      { kind: "host", actor: "boss" },
+      { text: "1号，资金：模拟资金 10000元，另外给你20000元模拟资金" + tail },
+    );
+    expect(conflict.status).toBe("needs_input");
+    expect(conflict.managed).toBe(false);
+    expect(conflict.reasons).toContain("capital_slot_conflict");
+    expect(conflict.form?.missingFields).toContain("capitalRange");
+  } finally {
+    boot.close();
+  }
+});
+
+test("#14 10.8B + §11.1 #2a: expanded prompt wordlist, 転->转, Greek ν τ κ ι χ υ, Han-bridged single char, and clause-wide negation", () => {
+  const dir = mkDir("nb-i14-8b-expand-");
+  const dbPath = makeMigratedDb(dir, 10, "shop-8b-exp");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const boot = new OrganizationBootstrap(dbPath, "shop-8b-exp", stateDir);
+  const tail = "，经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
+  const cases: [string, string][] = [
+    ["single_chao_trad", "1号，给你一万元模拟资金，收鈔" + tail],
+    ["single_chao_simp", "1号，给你一万元模拟资金，收钞" + tail],
+    ["jp_ten_to_zhuan", "1号，给你一万元模拟资金，微信転" + tail],
+    ["greek_tau_kappa", "1号，给你一万元模拟资金，bank \u03C4ransfer" + tail],
+    ["greek_kappa_iota", "1号，给你一万元模拟资金，ban\u03BA card f\u03B9at" + tail],
+    ["greek_chi_upsilon_nu", "1号，给你一万元模拟资金，\u03C7ianjin \u03C5se \u03BDip" + tail],
+    ["han_bridged_letter", "1号，给你一万元模拟资金，真a实资金" + tail],
+    ["han_bridged_digit", "1号，给你一万元模拟资金，真1实资金" + tail],
+    ["clause_wide_negation", "1号，给你一万元模拟资金，不要我们说好的模拟转账" + tail],
+    ["clause_wide_negation_fei", "1号，给你一万元模拟资金，非这次约定好的虚拟充值" + tail],
+  ];
+  try {
+    for (const [label, text] of cases) {
+      const res = boot.bootstrap({ kind: "host", actor: "boss" }, { idempotencyKey: label, org: "org-" + label, text });
+      expect({ label, status: res.status, managed: res.managed, canExit: res.canExit }).toEqual({
+        label,
+        status: "risk_confirm_required",
+        managed: false,
+        canExit: false,
+      });
+      expect(res.riskConfirmation?.confirmationId).toBeTruthy();
+    }
+    expect(boot.listBootstraps()).toHaveLength(0);
+    expect(boot.board.contracts.projectHosts()).toHaveLength(0);
+  } finally {
+    boot.close();
+  }
+});
+
+test("#14 10.8B + §11.1 #2b: all 10 non-misreject corpus items return risk_confirm_required (not INVALID_CONTRACT) and create org after host confirmation", () => {
+  const dir = mkDir("nb-i14-8b-corpus-");
+  const dbPath = makeMigratedDb(dir, 10, "shop-8b-corpus");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const boot = new OrganizationBootstrap(dbPath, "shop-8b-corpus", stateDir);
+  const tail = "，经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
+  const corpus: [string, string][] = [
+    ["cashflow_zh", "1号，给你一万元模拟资金，分析现金流" + tail],
+    ["principal_safety", "1号，给你一万元模拟资金，关注本金安全" + tail],
+    ["dont_touch_deposit", "1号，给你一万元模拟资金，不要动存款" + tail],
+    ["fiat_concept", "1号，给你一万元模拟资金，了解 fiat 概念" + tail],
+    ["cash_flow_en", "1号，给你一万元模拟资金，记录 cash flow" + tail],
+    ["cashier_en", "1号，给你一万元模拟资金，招聘 cashier 角色" + tail],
+    ["maxianjinx", "1号，给你一万元模拟资金，客户名叫 maxianjinx" + tail],
+    ["rmb_unit", "1号，给你一万元模拟资金，把人民币当计价单位" + tail],
+    ["sim_wechat_transfer", "1号，给你一万元模拟资金，模拟微信转账" + tail],
+    ["sim_cash", "1号，给你一万元模拟资金，模拟现金" + tail],
+  ];
+  try {
+    for (const [label, text] of corpus) {
+      const prompt = boot.bootstrap(
+        { kind: "host", actor: "boss" },
+        { idempotencyKey: "c-" + label, org: "org-" + label, text },
+      );
+      expect({ label, status: prompt.status, managed: prompt.managed, canExit: prompt.canExit }).toEqual({
+        label,
+        status: "risk_confirm_required",
+        managed: false,
+        canExit: false,
+      });
+      expect(prompt.riskConfirmation?.confirmationId).toBeTruthy();
+      expect(boot.listBootstraps().some((r) => r.org === "org-" + label)).toBe(false);
+
+      const confirmed = boot.confirmRiskBootstrap(
+        { kind: "host", actor: "boss" },
+        prompt.riskConfirmation!.confirmationId,
+        { idempotencyKey: "c-" + label, org: "org-" + label, text },
+      );
+      expect({ label, org: confirmed.org, simulated: confirmed.capitalRange?.simulated }).toEqual({
+        label,
+        org: "org-" + label,
+        simulated: true,
+      });
+    }
+    expect(boot.listBootstraps()).toHaveLength(10);
+  } finally {
+    boot.close();
+  }
+});
+
+test("#14 §11 confirmation form binding: text hash, host identity, policy version, expiry (<=30m), single-use, and auth-before-form", () => {
+  const dir = mkDir("nb-i14-rc-bind-");
+  const dbPath = makeMigratedDb(dir, 10, "shop-rc-bind");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  let now = 1_700_000_000_000;
+  const boot = new OrganizationBootstrap(dbPath, "shop-rc-bind", stateDir, { now: () => now });
+  const text = "1号，给你一万元模拟资金，分析现金流，经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
+  try {
+    // Unauthenticated caller rejected BEFORE creating any confirmation
+    expectContractError(
+      () => boot.bootstrap({ kind: "board_message", author: "boss", text }, { text }),
+      "FORBIDDEN",
+    );
+
+    // TTL > 30 minutes rejected
+    expectContractError(
+      () =>
+        boot.bootstrap(
+          { kind: "host", actor: "boss" },
+          { text, riskConfirmationTtlMs: 31 * 60 * 1000 },
+        ),
+      "INVALID_CONTRACT",
+    );
+
+    // Create confirmation with 5 minute TTL
+    const p1 = boot.bootstrap(
+      { kind: "host", actor: "boss" },
+      { idempotencyKey: "rc1", org: "org-rc1", text, riskConfirmationTtlMs: 5 * 60 * 1000 },
+    );
+    expect(p1.status).toBe("risk_confirm_required");
+    const cid1 = p1.riskConfirmation!.confirmationId;
+
+    // Tampered text -> text_mismatch
+    expectContractError(
+      () =>
+        boot.confirmRiskBootstrap({ kind: "host", actor: "boss" }, cid1, {
+          idempotencyKey: "rc1",
+          org: "org-rc1",
+          text: text + " ",
+        }),
+      "INVALID_CONTRACT",
+      "text_mismatch",
+    );
+
+    // Different host -> FORBIDDEN
+    expectContractError(
+      () =>
+        boot.confirmRiskBootstrap({ kind: "host", actor: "other-boss" }, cid1, {
+          idempotencyKey: "rc1",
+          org: "org-rc1",
+          text,
+        }),
+      "FORBIDDEN",
+    );
+
+    // Expired confirmation -> STATE_CONFLICT
+    now += 6 * 60 * 1000;
+    expectContractError(
+      () =>
+        boot.confirmRiskBootstrap({ kind: "host", actor: "boss" }, cid1, {
+          idempotencyKey: "rc1",
+          org: "org-rc1",
+          text,
+        }),
+      "STATE_CONFLICT",
+      "expired",
+    );
+
+    // Fresh confirmation succeeds once, replay fails (single-use)
+    const p2 = boot.bootstrap(
+      { kind: "host", actor: "boss" },
+      { idempotencyKey: "rc2", org: "org-rc2", text },
+    );
+    const cid2 = p2.riskConfirmation!.confirmationId;
+    const ok = boot.confirmRiskBootstrap({ kind: "host", actor: "boss" }, cid2, {
+      idempotencyKey: "rc2",
+      org: "org-rc2",
+      text,
+    });
+    expect(ok.org).toBe("org-rc2");
+    expectContractError(
+      () =>
+        boot.confirmRiskBootstrap({ kind: "host", actor: "boss" }, cid2, {
+          idempotencyKey: "rc2-replay",
+          org: "org-rc2-replay",
+          text,
+        }),
+      "STATE_CONFLICT",
+      "already consumed",
+    );
+
+    // Policy version change invalidates pending confirmation
+    const p3 = boot.bootstrap(
+      { kind: "host", actor: "boss" },
+      { idempotencyKey: "rc3", org: "org-rc3", text },
+    );
+    const oc = new OwnerControl(boot.board, boot.ownerControlDbPath, { now: () => now });
+    try {
+      oc.updatePolicy({ kind: "host", actor: "boss" }, { maxSingleAmount: 5000, note: "bump policy" });
+    } finally {
+      oc.close();
+    }
+    expectContractError(
+      () =>
+        boot.confirmRiskBootstrap({ kind: "host", actor: "boss" }, p3.riskConfirmation!.confirmationId, {
+          idempotencyKey: "rc3",
+          org: "org-rc3",
+          text,
+        }),
+      "STATE_CONFLICT",
+      "policy_version_mismatch",
+    );
+  } finally {
+    boot.close();
+  }
+});
+
+test("#14 10.10A + §11.1 #3: legal emojis ❤️ 1️⃣ 🏳️‍🌈 pass while invisible chars, Egyptian blanks, and mid-word FE0F/ZWJ are rejected without form", () => {
+  const dir = mkDir("nb-i14-emoji-invis-");
+  const dbPath = makeMigratedDb(dir, 10, "shop-emoji");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const boot = new OrganizationBootstrap(dbPath, "shop-emoji", stateDir);
+  const tail = "经营二手店，自行组队，初期采购逐笔报我审批，每天汇报";
+  try {
+    // Legal emojis with FE0F / ZWJ / keycap
+    for (const [label, emoji] of [
+      ["heart", "\u2764\uFE0F"],
+      ["keycap1", "1\uFE0F\u20E3"],
+      ["rainbow_flag", "\u{1F3F3}\uFE0F\u200D\u{1F308}"],
+    ] as const) {
+      const res = boot.bootstrap(
+        { kind: "host", actor: "boss" },
+        { idempotencyKey: "em-" + label, org: "org-" + label, text: "1号，给你一万元模拟资金，团队" + emoji + tail },
+      );
+      expect({ label, org: res.org, simulated: res.capitalRange?.simulated }).toEqual({
+        label,
+        org: "org-" + label,
+        simulated: true,
+      });
+    }
+
+    // Forbidden invisible characters (no confirmation form)
+    for (const [label, bad] of [
+      ["egyptian_full_blank", "真\u{13441}实资金"],
+      ["egyptian_half_blank", "真\u{13442}实资金"],
+      ["word_joiner", "真\u2060实资金"],
+      ["bom", "真\uFEFF实资金"],
+      ["mid_word_fe0f", "真\uFE0F实资金"],
+      ["mid_word_zwj", "真\u200D实资金"],
+      ["lone_keycap_fe0f", "1\uFE0F实资金"],
+    ] as const) {
+      expectContractError(
+        () =>
+          boot.bootstrap(
+            { kind: "host", actor: "boss" },
+            { idempotencyKey: "bad-" + label, org: "org-bad-" + label, text: "1号，给你一万元模拟资金，" + bad + tail },
+          ),
+        "INVALID_CONTRACT",
+        "invisible_characters",
+      );
+    }
+  } finally {
+    boot.close();
+  }
 });
