@@ -8,7 +8,7 @@ import { CostLedger, costLedgerPath } from "./cost";
 import { Goals } from "./goals";
 import { OwnerControl } from "./owner-control";
 import { ProactiveReview } from "./proactive-review";
-import { zonedParts } from "./schedule";
+import { localToUtc, zonedParts } from "./schedule";
 import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { BOARD_RECRUITMENT_SCHEMA_VERSION, migrationCommand } from "./storage";
 
@@ -144,6 +144,10 @@ export interface DailyReviewOptions {
   reviewsDbPath?: string;
   costDbPath?: string;
   hostEventTopic?: string;
+  /** Join-wait timeout mirrored from supervision.alerts(waitMs); default 300_000. */
+  joinWaitMs?: number;
+  /** Timezone for business-day boundaries (next-day actions). Default Asia/Shanghai. */
+  reportTimezone?: string;
 }
 
 export interface TickOptions {
@@ -294,6 +298,26 @@ function toOpenItem(row: Record<string, unknown>): OpenItemRecord {
   };
 }
 
+
+/** Per-tick wall-clock budget shared across items/reports inside one project. */
+export class TickBudget {
+  constructor(
+    readonly startedAt: number,
+    readonly budgetMs: number,
+    private readonly wallNow: () => number = () => performance.now(),
+  ) {}
+  remaining(): number {
+    return this.budgetMs - (this.wallNow() - this.startedAt);
+  }
+  exhausted(): boolean {
+    return this.remaining() <= 0;
+  }
+  /** Call before processing one item/report unit. */
+  consume(): boolean {
+    return !this.exhausted();
+  }
+}
+
 export class DailyReview {
   private db: Database;
   private readonly clock: () => number;
@@ -303,6 +327,8 @@ export class DailyReview {
   private readonly reviewsDbPath: string;
   private readonly costDbPath: string | null;
   private readonly hostEventTopic: string;
+  private readonly joinWaitMs: number;
+  private readonly reportTimezone: string;
 
   constructor(
     private readonly board: Board,
@@ -344,6 +370,8 @@ export class DailyReview {
           ? null
           : costLedgerPath(boardPath);
     this.hostEventTopic = options.hostEventTopic ?? "alerts";
+    this.joinWaitMs = options.joinWaitMs ?? 300_000;
+    this.reportTimezone = options.reportTimezone ?? "Asia/Shanghai";
   }
 
   close(): void {
@@ -443,8 +471,11 @@ export class DailyReview {
     if (managers.length === 0) {
       return { absent: true, reason: "no_active_manager" };
     }
-    const windowStart = Math.min(item.createdAt, item.deadline);
-    const windowEnd = Math.max(item.deadline, this.clock());
+    // Activity window ends at the item deadline; activity after the deadline does not count.
+    // If the deadline is still in the future, the window ends at now.
+    const now = this.clock();
+    const windowEnd = Math.min(item.deadline, now);
+    const windowStart = Math.min(item.createdAt, windowEnd);
     const active = managers.some((m) => this.agentHadActivity(m.agent, windowStart, windowEnd));
     if (!active) return { absent: true, reason: "manager_inactive_in_window" };
     return { absent: false, reason: "" };
@@ -602,37 +633,159 @@ export class DailyReview {
   }
 
   /** Pull open items from board/goals/owner-control/reviews sources (read-only). */
-  syncOpenItemsFromSources(): OpenItemRecord[] {
+  syncOpenItemsFromSources(budget?: TickBudget): OpenItemRecord[] {
     const created: OpenItemRecord[] = [];
     const now = this.clock();
     const { boss } = this.resolveBoss();
     const managers = this.listActiveManagers();
     const managerAgent = managers[0]?.agent ?? null;
     const managerRole = managers[0]?.role ?? "manager";
+    const store = this.board.storeHandle();
+
+    const push = (item: OpenItemRecord | null) => {
+      if (item) created.push(item);
+    };
+    const withinBudget = () => !budget || !budget.exhausted();
 
     // Dead jobs
-    const store = this.board.storeHandle();
-    for (const job of store.all<{ id: string; agent: string; reason: string }>(
-      "SELECT id,agent,reason FROM jobs WHERE project=? AND state='dead'",
-      this.board.project,
-    )) {
-      created.push(
-        this.upsertOpenItem({
-          kind: "dead_job",
-          subject: "死信任务 " + job.id + " " + job.agent + " " + job.reason,
-          sourceRef: "dead:" + job.id,
-          responsibleRole: managerRole,
-          responsibleAgent: managerAgent,
-          deadline: now,
-          nextCheckAt: now,
-          escalateTo: boss ?? "unresolved",
-          evidence: [{ store: "board", table: "jobs", id: job.id }],
-        }),
+    if (withinBudget()) {
+      for (const job of store.all<{ id: string; agent: string; reason: string }>(
+        "SELECT id,agent,reason FROM jobs WHERE project=? AND state='dead'",
+        this.board.project,
+      )) {
+        if (!withinBudget()) break;
+        budget?.consume();
+        push(
+          this.upsertOpenItem({
+            kind: "dead_job",
+            subject: "死信任务 " + job.id + " " + job.agent + " " + job.reason,
+            sourceRef: "dead:" + job.id,
+            responsibleRole: managerRole,
+            responsibleAgent: managerAgent,
+            deadline: now,
+            nextCheckAt: now,
+            escalateTo: boss ?? "unresolved",
+            evidence: [{ store: "board", table: "jobs", id: job.id }],
+          }),
+        );
+      }
+    }
+
+    // Join-wait timeouts: read-only reuse of supervision.alerts() SELECT (no notices write).
+    if (withinBudget()) {
+      const waitMs = this.joinWaitMs;
+      const rows = store.all<{
+        id: number;
+        workflow: string;
+        agent: string;
+        name: string;
+        n: number;
+        total: number;
+      }>(
+        `
+   SELECT r.id,r.name,r.agent,a.workflow,count(*) n,json_array_length(r.spec,'$.all') total
+   FROM arrivals a JOIN rules r ON r.id=a.rule JOIN events e ON e.id=a.event
+   WHERE r.project=? AND r.through_seq IS NULL GROUP BY r.id,a.workflow
+   HAVING count(*) < json_array_length(r.spec,'$.all') AND max(json_extract(e.fact,'$.createdAt'))<=?`,
+        this.board.project,
+        now - waitMs,
       );
+      for (const j of rows) {
+        if (!withinBudget()) break;
+        budget?.consume();
+        const sourceRef = "join:" + j.id + ":" + j.workflow;
+        push(
+          this.upsertOpenItem({
+            kind: "join_wait",
+            subject:
+              "依赖等待超时 " + j.agent + " " + j.name + " " + j.workflow + " " + j.n + "/" + j.total,
+            sourceRef,
+            responsibleRole: managerRole,
+            responsibleAgent: managerAgent ?? j.agent,
+            deadline: now - waitMs,
+            nextCheckAt: now,
+            escalateTo: boss ?? "unresolved",
+            evidence: [
+              { store: "board", table: "arrivals", id: String(j.id), note: j.workflow },
+            ],
+          }),
+        );
+      }
+    }
+
+    // Commitments: unfinished ContractsV2 actions whose latest attempt lease is overdue.
+    // Persisted in board contract_actions / contract_attempts (schema v5+).
+    if (withinBudget() && this.board.schemaVersion >= 5) {
+      try {
+        const actions = store.all<{
+          org: string;
+          action: string;
+          task: string;
+          state: string;
+          created_at: number;
+          title: string | null;
+          role: string | null;
+          lease_until: number | null;
+          agent: string | null;
+          attempt_role: string | null;
+        }>(
+          `SELECT a.org,a.action,a.task,a.state,a.created_at,
+                  t.title AS title, t.role AS role,
+                  att.lease_until AS lease_until, att.agent AS agent, att.role AS attempt_role
+             FROM contract_actions a
+             LEFT JOIN contract_tasks t
+               ON t.project=a.project AND t.org=a.org AND t.task=a.task
+             LEFT JOIN contract_attempts att
+               ON att.project=a.project AND att.org=a.org AND att.action=a.action
+              AND att.attempt=a.attempts
+            WHERE a.project=? AND a.state IN ('dispatched','submitted')
+            ORDER BY a.created_at ASC, a.action ASC`,
+          this.board.project,
+        );
+        for (const row of actions) {
+          if (!withinBudget()) break;
+          const deadline = row.lease_until ?? row.created_at;
+          if (deadline > now) continue;
+          budget?.consume();
+          push(
+            this.upsertOpenItem({
+              kind: "commitment",
+              subject:
+                "未完成履约承诺 " +
+                (row.title ?? row.task) +
+                " action=" +
+                row.action +
+                " state=" +
+                row.state,
+              sourceRef: "commitment:" + row.org + ":" + row.action,
+              responsibleRole: row.attempt_role ?? row.role ?? managerRole,
+              responsibleAgent: row.agent ?? managerAgent,
+              deadline,
+              nextCheckAt: deadline,
+              escalateTo: boss ?? "unresolved",
+              evidence: [
+                { store: "board", table: "contract_actions", id: row.action, note: row.org },
+                ...(row.lease_until
+                  ? [
+                      {
+                        store: "board",
+                        table: "contract_attempts",
+                        id: row.action,
+                        note: "lease_until=" + row.lease_until,
+                      },
+                    ]
+                  : []),
+              ],
+            }),
+          );
+        }
+      } catch {
+        // contract tables unavailable
+      }
     }
 
     // Short goals overdue
-    if (existsSync(this.goalsDbPath)) {
+    if (withinBudget() && existsSync(this.goalsDbPath)) {
       try {
         const goals = new Goals(this.goalsDbPath, {
           now: this.clock,
@@ -641,6 +794,7 @@ export class DailyReview {
         try {
           const rows = JSON.parse(goals.status()) as { id: string; state: string }[];
           for (const row of rows) {
+            if (!withinBudget()) break;
             if (row.state !== "ACTIVE" && row.state !== "BLOCKED") continue;
             const detail = JSON.parse(goals.status(row.id)) as {
               id: string;
@@ -650,7 +804,8 @@ export class DailyReview {
               state: string;
             };
             if (detail.deadline > now) continue;
-            created.push(
+            budget?.consume();
+            push(
               this.upsertOpenItem({
                 kind: "short_goal",
                 subject: "超期短目标 " + detail.id + " " + detail.objective,
@@ -673,24 +828,30 @@ export class DailyReview {
     }
 
     // Pending purchase approvals
-    for (const auth of OwnerControl.readPending(this.ownerControlDbPath, this.board.project)) {
-      created.push(
-        this.upsertOpenItem({
-          kind: "pending_approval",
-          subject: "待批采购 " + auth.item + " amount=" + auth.amount,
-          sourceRef: "approval:" + auth.id,
-          responsibleRole: "host",
-          responsibleAgent: boss,
-          deadline: auth.expiresAt,
-          nextCheckAt: Math.min(auth.expiresAt, now),
-          escalateTo: boss ?? "unresolved",
-          evidence: [{ store: "owner-control.sqlite", table: "purchase_authorizations", id: auth.id }],
-        }),
-      );
+    if (withinBudget()) {
+      for (const auth of OwnerControl.readPending(this.ownerControlDbPath, this.board.project)) {
+        if (!withinBudget()) break;
+        budget?.consume();
+        push(
+          this.upsertOpenItem({
+            kind: "pending_approval",
+            subject: "待批采购 " + auth.item + " amount=" + auth.amount,
+            sourceRef: "approval:" + auth.id,
+            responsibleRole: "host",
+            responsibleAgent: boss,
+            deadline: auth.expiresAt,
+            nextCheckAt: Math.min(auth.expiresAt, now),
+            escalateTo: boss ?? "unresolved",
+            evidence: [
+              { store: "owner-control.sqlite", table: "purchase_authorizations", id: auth.id },
+            ],
+          }),
+        );
+      }
     }
 
     // Inspection risks
-    if (existsSync(this.reviewsDbPath)) {
+    if (withinBudget() && existsSync(this.reviewsDbPath)) {
       try {
         const db = openReadOnlyDatabase(this.reviewsDbPath, { strict: true });
         try {
@@ -700,13 +861,18 @@ export class DailyReview {
             .get();
           if (has) {
             const rows = db
-              .query<{ issue_key: string; metric: string; subject: string; long_goal_id: string }, [string]>(
+              .query<
+                { issue_key: string; metric: string; subject: string; long_goal_id: string },
+                [string]
+              >(
                 `SELECT issue_key,metric,subject,long_goal_id FROM issue_trackers
                  WHERE project=? AND state='open'`,
               )
               .all(this.board.project);
             for (const row of rows) {
-              created.push(
+              if (!withinBudget()) break;
+              budget?.consume();
+              push(
                 this.upsertOpenItem({
                   kind: "inspection_risk",
                   subject: "巡检风险 " + row.metric + " " + row.subject,
@@ -740,7 +906,7 @@ export class DailyReview {
   }
 
   /** Escalate overdue open/acknowledged items. Same (item, level) only once. */
-  escalateDueItems(): EscalationRecord[] {
+  escalateDueItems(budget?: TickBudget): EscalationRecord[] {
     const now = this.clock();
     const { boss } = this.resolveBoss();
     const out: EscalationRecord[] = [];
@@ -748,13 +914,23 @@ export class DailyReview {
       (item) => item.state !== "resolved" && item.deadline <= now && item.nextCheckAt <= now,
     );
     for (const item of due) {
+      if (budget?.exhausted()) break;
+      budget?.consume();
       const absence = this.managerAbsentForItem(item);
       const managers = this.listActiveManagers();
       const target = absence.absent ? boss ?? "unresolved" : managers[0]?.agent ?? boss ?? "unresolved";
       const level = absence.absent ? 2 : 1;
       const acknowledgedPending = item.state === "acknowledged";
+      const prior = this.listEscalations(item.id);
+      const promoted =
+        level === 2 && prior.some((e) => e.level === 1)
+          ? ";promoted_from_manager_level_1"
+          : level === 2
+            ? ";manager_absent_escalate_to_boss"
+            : "";
       const reason =
         (absence.absent ? "manager_absent:" + absence.reason : "manager_present") +
+        promoted +
         (acknowledgedPending ? ";acknowledged_unresolved" : "");
       const id = "esc-" + crypto.randomUUID();
       try {
@@ -784,11 +960,12 @@ export class DailyReview {
         level,
         reason,
         acknowledgedPending,
+        promotedFromManager: promoted.includes("promoted_from_manager"),
       });
       this.publishHostAlert(
         "supervision.escalation",
         item.id,
-        `升级事项 ${item.subject} -> ${target} level=${level}`,
+        `升级事项 ${item.subject} -> ${target} level=${level}${promoted ? " (from manager)" : ""}`,
       );
       out.push({
         id,
@@ -842,47 +1019,137 @@ export class DailyReview {
     return row?.timezone ?? "Asia/Shanghai";
   }
 
+  /** Next calendar day after the business day of `now` in reportTimezone, as [startMs, endMs). */
+  nextBusinessDayWindow(now = this.clock()): { date: string; startMs: number; endMs: number } {
+    const tz = this.reportTimezone;
+    const parts = zonedParts(now, tz);
+    const tomorrow = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+    const y = tomorrow.getUTCFullYear();
+    const m = tomorrow.getUTCMonth() + 1;
+    const d = tomorrow.getUTCDate();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const date = pad(y) + "-" + pad(m) + "-" + pad(d);
+    const startMs = localToUtc(y, m, d, 0, 0, 0, tz);
+    const dayAfter = new Date(Date.UTC(y, m - 1, d + 1));
+    const endMs = localToUtc(
+      dayAfter.getUTCFullYear(),
+      dayAfter.getUTCMonth() + 1,
+      dayAfter.getUTCDate(),
+      0,
+      0,
+      0,
+      tz,
+    );
+    return { date, startMs, endMs };
+  }
+
+  private selectNextDayActions(now = this.clock()): OpenItemRecord[] {
+    const win = this.nextBusinessDayWindow(now);
+    return this.listOpenItems().filter((i) => {
+      if (i.state === "resolved") return false;
+      if (i.deadline <= now) return true; // overdue unresolved
+      return i.nextCheckAt >= win.startMs && i.nextCheckAt < win.endMs;
+    });
+  }
+
+  private listContractOutcomes(): {
+    rows: {
+      org: string;
+      action: string;
+      task: string;
+      revenue: number;
+      cost: number;
+      profit: number;
+      currency: string;
+      at: number;
+    }[];
+    evidence: EvidenceRef[];
+  } {
+    const evidence: EvidenceRef[] = [];
+    if (this.board.schemaVersion < 5) return { rows: [], evidence };
+    try {
+      const store = this.board.storeHandle();
+      const rows = store.all<{
+        org: string;
+        action: string;
+        task: string;
+        revenue: number;
+        cost: number;
+        profit: number;
+        currency: string;
+        at: number;
+      }>(
+        `SELECT org,action,task,revenue,cost,profit,currency,at
+           FROM contract_outcomes WHERE project=? ORDER BY at ASC, action ASC`,
+        this.board.project,
+      );
+      for (const r of rows) {
+        evidence.push({ store: "board", table: "contract_outcomes", id: r.action, note: r.org });
+      }
+      return { rows, evidence };
+    } catch {
+      return { rows: [], evidence };
+    }
+  }
+
   private buildReportContent(businessDate: string): DailyReportContent {
-    const nextDayActions = this.listOpenItems().filter((i) => i.state !== "resolved");
+    const nextDayActions = this.selectNextDayActions();
     return {
       fundsInventory: this.sectionFunds(),
       pnl: this.sectionPnl(),
       modelCost: this.sectionModelCost(),
       risks: this.sectionRisks(),
       pendingApprovals: this.sectionPending(),
-      nextDayActions: okSection(
-        nextDayActions.map((i) => ({
-          id: i.id,
-          subject: i.subject,
-          deadline: i.deadline,
-          state: i.state,
-          nextCheckAt: i.nextCheckAt,
-        })),
-        nextDayActions.map((i) => ({
-          store: SUPERVISION_DB_FILENAME,
-          table: "open_items",
-          id: i.id,
-        })),
-      ),
+      nextDayActions: nextDayActions.length
+        ? okSection(
+            nextDayActions.map((i) => ({
+              id: i.id,
+              subject: i.subject,
+              deadline: i.deadline,
+              state: i.state,
+              nextCheckAt: i.nextCheckAt,
+            })),
+            nextDayActions.map((i) => ({
+              store: SUPERVISION_DB_FILENAME,
+              table: "open_items",
+              id: i.id,
+            })),
+          )
+        : okSection([], [{ store: SUPERVISION_DB_FILENAME, table: "open_items", note: "none" }]),
     };
   }
 
   private sectionFunds(): ReportSection {
-    // Shop truth ledger lives in tests; production shop state is optional and not modified here.
-    // Prefer ContractsV2 outcomes aggregate when available; otherwise mark unverified.
     try {
-      const hosts = this.board.contracts.projectHosts();
-      if (!hosts.length) return unverified("no_organization");
-      const orders: unknown[] = [];
-      const evidence: EvidenceRef[] = [];
-      for (const { org } of hosts) {
-        // No dedicated inventory table in board; mark unverified unless contracts outcomes exist.
-        evidence.push({ store: "board", table: "contract_outcomes", note: org });
-      }
-      if (!orders.length) {
+      const { rows, evidence } = this.listContractOutcomes();
+      if (!rows.length) {
         return unverified("funds_inventory_source_unavailable", evidence);
       }
-      return okSection({ orders }, evidence);
+      const currency = rows[0]!.currency;
+      const totalRevenue = rows.reduce((s, r) => s + r.revenue, 0);
+      const totalCost = rows.reduce((s, r) => s + r.cost, 0);
+      const totalProfit = rows.reduce((s, r) => s + r.profit, 0);
+      // Inventory has no first-class board table; only funds from outcomes are verified here.
+      return okSection(
+        {
+          currency,
+          totalRevenue,
+          totalCost,
+          totalProfit,
+          actionCount: rows.length,
+          actions: rows.map((r) => ({
+            org: r.org,
+            action: r.action,
+            task: r.task,
+            revenue: r.revenue,
+            cost: r.cost,
+            profit: r.profit,
+            at: r.at,
+          })),
+          inventory: { status: "unverified", reason: "inventory_ledger_not_available" },
+        },
+        evidence,
+      );
     } catch (error) {
       return unverified("funds_inventory_unreadable:" + messageOf(error));
     }
@@ -890,35 +1157,50 @@ export class DailyReview {
 
   private sectionPnl(): ReportSection {
     try {
-      const hosts = this.board.contracts.projectHosts();
-      if (!hosts.length) return unverified("no_organization");
-      const rows: unknown[] = [];
-      const evidence: EvidenceRef[] = [];
-      for (const { org } of hosts) {
-        // Scan recent loss reviews as P&L evidence when present.
-        if (!existsSync(this.reviewsDbPath)) continue;
+      const { rows, evidence } = this.listContractOutcomes();
+      const lossReviews: unknown[] = [];
+      const lossEvidence: EvidenceRef[] = [...evidence];
+      if (existsSync(this.reviewsDbPath)) {
         const db = openReadOnlyDatabase(this.reviewsDbPath, { strict: true });
         try {
           db.exec("PRAGMA busy_timeout=" + this.busyTimeoutMs);
           const has = db
             .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_records'")
             .get();
-          if (!has) continue;
-          const found = db
-            .query<{ id: string; pnl_ref: string | null }, [string, string]>(
-              `SELECT id,pnl_ref FROM review_records WHERE project=? AND org=? AND kind='loss_review'`,
-            )
-            .all(this.board.project, org);
-          for (const row of found) {
-            rows.push({ id: row.id, pnlRef: row.pnl_ref ? JSON.parse(row.pnl_ref) : null });
-            evidence.push({ store: "reviews.sqlite", table: "review_records", id: row.id });
+          if (has) {
+            const found = db
+              .query<{ id: string; pnl_ref: string | null; org: string }, [string]>(
+                `SELECT id,pnl_ref,org FROM review_records WHERE project=? AND kind='loss_review'`,
+              )
+              .all(this.board.project);
+            for (const row of found) {
+              lossReviews.push({
+                id: row.id,
+                org: row.org,
+                pnlRef: row.pnl_ref ? JSON.parse(row.pnl_ref) : null,
+              });
+              lossEvidence.push({ store: "reviews.sqlite", table: "review_records", id: row.id });
+            }
           }
         } finally {
           db.close();
         }
       }
-      if (!rows.length) return unverified("pnl_source_unavailable", evidence);
-      return okSection({ losses: rows }, evidence);
+      if (!rows.length && !lossReviews.length) {
+        return unverified("pnl_source_unavailable", lossEvidence);
+      }
+      const currency = rows[0]?.currency ?? "CNY";
+      return okSection(
+        {
+          currency,
+          totalRevenue: rows.reduce((s, r) => s + r.revenue, 0),
+          totalCost: rows.reduce((s, r) => s + r.cost, 0),
+          totalProfit: rows.reduce((s, r) => s + r.profit, 0),
+          outcomes: rows,
+          lossReviews,
+        },
+        lossEvidence,
+      );
     } catch (error) {
       return unverified("pnl_unreadable:" + messageOf(error));
     }
@@ -1078,12 +1360,13 @@ export class DailyReview {
   }
 
   /** Process schedule_fires for daily report schedules: generate catch-up/on_time reports and record skips. */
-  processDueReportFires(): DailyReportRecord[] {
+  processDueReportFires(budget?: TickBudget): DailyReportRecord[] {
     const out: DailyReportRecord[] = [];
     const fires = this.board.scheduleFires();
     const { boss } = this.resolveBoss();
     const generatedBy = boss ?? "schedule-host";
     for (const fire of fires) {
+      if (budget?.exhausted()) break;
       if (!this.isDailyReportSchedule(fire.schedule)) continue;
       const tz = this.scheduleTimezone(fire.schedule);
       const businessDate = fire.slot || businessDateOf(fire.scheduledAt, tz);
@@ -1111,6 +1394,8 @@ export class DailyReview {
         )
         .get(this.board.project, fire.schedule, fire.slot);
       if (processed) continue;
+      if (budget?.exhausted()) break;
+      budget?.consume();
       const mode: ReportMode = fire.mode === "catch_up" ? "catch_up" : "on_time";
       const report = this.insertReport({
         businessDate,
@@ -1382,16 +1667,17 @@ export class DailyReview {
     return trail;
   }
 
-  /** One project tick: sync, escalate, process report fires. */
-  runTick(): {
+  /** One project tick: sync, escalate, process report fires. Honors an optional wall-clock budget. */
+  runTick(budget?: TickBudget): {
     synced: number;
     escalations: number;
     reports: number;
+    budgetExhausted: boolean;
   } {
-    const synced = this.syncOpenItemsFromSources().length;
-    const escalations = this.escalateDueItems().length;
-    const reports = this.processDueReportFires().length;
-    return { synced, escalations, reports };
+    const synced = this.syncOpenItemsFromSources(budget).length;
+    const escalations = budget?.exhausted() ? 0 : this.escalateDueItems(budget).length;
+    const reports = budget?.exhausted() ? 0 : this.processDueReportFires(budget).length;
+    return { synced, escalations, reports, budgetExhausted: !!budget?.exhausted() };
   }
 }
 
@@ -1449,10 +1735,17 @@ export function runDailySupervision(
       reviewsDbPath: options.reviewsDbPath,
       costDbPath: options.costDbPath,
       hostEventTopic: options.hostEventTopic,
+      joinWaitMs: options.joinWaitMs,
+      reportTimezone: options.reportTimezone,
     });
-    review.runTick();
+    const projectBudget = new TickBudget(
+      tick.startedAt,
+      tick.budgetMs,
+      options.wallNow ?? (() => performance.now()),
+    );
+    review.runTick(projectBudget);
     tick.projects += 1;
-    return { ran: true };
+    return { ran: true, skippedReason: projectBudget.exhausted() ? "budget" : undefined };
   } catch (error) {
     if (isBusyError(error)) return { ran: false, skippedReason: "busy" };
     throw error;
