@@ -83,6 +83,7 @@ async function serve(version?: string | "dir") {
   const web = join(root, "board", "blackboard-web");
   mkdirSync(web, { recursive: true });
   cpSync(join(import.meta.dir, "server.ts"), join(web, "server.ts"));
+  cpSync(join(import.meta.dir, "posts-api.ts"), join(web, "posts-api.ts"));
   cpSync(join(import.meta.dir, "../mvp/src"), join(root, "board", "mvp", "src"), {
     recursive: true,
   });
