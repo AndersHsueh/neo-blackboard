@@ -2,6 +2,12 @@ import { checkRule, name, principal } from "./contracts";
 import * as notify from "./notify";
 import type { Fact, Subscription } from "./types";
 import type { Store } from "./storage";
+import {
+  agentCanReadRoom,
+  trustedWebPost,
+  webPostDelivery,
+  webPostTier,
+} from "./web-post";
 
 export function cursor(s: Store) {
   return s.one<{ n: number }>("SELECT coalesce(max(seq),0) n FROM events")!.n;
@@ -46,6 +52,44 @@ export function unsubscribe(s: Store, agent: string, rule: string) {
 }
 
 function route(s: Store, seq: number, event: Fact) {
+  const web = event.provenance ? trustedWebPost(s, event) : null;
+  if (web) {
+    if (web.kind === "discussion" && web.targetSource === "none") {
+      const rules = s.all<{ spec: string }>(
+        `SELECT r.spec FROM rules r JOIN agents a ON r.project=a.project AND r.agent=a.agent
+         WHERE r.project=? AND r.after_seq<? AND (r.through_seq IS NULL OR r.through_seq>=?)
+           AND a.mode!='stopped' AND a.discard_through<?`,
+        s.project,
+        seq,
+        seq,
+        seq,
+      );
+      const subscribers = new Set<string>();
+      for (const { spec } of rules) {
+        const sub = JSON.parse(spec) as Subscription;
+        // Web posts never participate in multi-condition join subscriptions.
+        if (sub.all.length !== 1) continue;
+        const f = sub.all[0];
+        if (
+          f.topic === event.topic &&
+          f.type === event.type &&
+          (!f.from || f.from === event.author) &&
+          !web.humans.includes(sub.agent) &&
+          agentCanReadRoom(s, s.project, sub.agent)
+        )
+          subscribers.add(sub.agent);
+      }
+      if (subscribers.size)
+        notify.routeEvent(s, event, [...subscribers], "discussion");
+      return;
+    }
+    const delivery = webPostDelivery(s, seq, web);
+    for (const skipped of delivery.skipped)
+      s.record("web_post_skipped", skipped.id, event.id, skipped.reason);
+    if (delivery.agents.length)
+      notify.routeEvent(s, event, delivery.agents, webPostTier(web));
+    return;
+  }
   const rules = s.all<{ id: number; spec: string }>(
     `
     SELECT r.id,r.spec FROM rules r JOIN agents a ON r.project=a.project AND r.agent=a.agent

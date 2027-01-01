@@ -2,6 +2,7 @@ import { closeSync, lstatSync, openSync, readSync } from "node:fs";
 import type { Database, Statement, SQLQueryBindings as Value } from "bun:sqlite";
 import type { Fact, Subscription } from "./types";
 import type { Store } from "./storage";
+import { trustedWebPost, webPostDelivery, webPostTier, type WebPostAudit } from "./web-post";
 
 export type Tier = "critical" | "work" | "discussion";
 
@@ -424,7 +425,15 @@ function rebuild(s: Store, from: number) {
     "SELECT agent, after_seq after, through_seq through, spec FROM rules WHERE project=? ORDER BY id",
     s.project,
   );
-  if (!rules.length) return;
+  if (
+    !rules.length &&
+    !qOne(s,
+      "SELECT 1 FROM events WHERE project=? AND routed=1 AND seq>? AND substr(request,1,8)='webpost:' LIMIT 1",
+      s.project,
+      from,
+    )
+  )
+    return;
   const modes = new Map(
     qAll<{ agent: string; mode: string; discard: number }>(s,
         "SELECT agent, mode, discard_through discard FROM agents WHERE project=?",
@@ -449,10 +458,13 @@ function rebuild(s: Store, from: number) {
   );
   for (const { seq, fact } of events) {
     const event = JSON.parse(fact) as Fact;
-    const tier = tierOf(policy, event);
+    const web: WebPostAudit | null = event.provenance ? trustedWebPost(s, event) : null;
+    const tier = web ? webPostTier(web) : tierOf(policy, event);
     if (tier === "discussion") continue;
     const agents = new Set<string>();
-    for (const rule of rules) {
+    if (web) {
+      for (const agent of webPostDelivery(s, seq, web).agents) agents.add(agent);
+    } else for (const rule of rules) {
       if (!(rule.after < seq) || (rule.through !== null && rule.through < seq)) continue;
       const state = modes.get(rule.agent);
       // Stopped members had their ready/running jobs cancelled; never resurrect them.
@@ -749,12 +761,12 @@ export function observe(s: Store) {
  * discussion is deduplicated and folded into per-member digests. Every non-immediate
  * wake leaves an auditable suppress/backoff reason, and the event stays queryable.
  */
-export function routeEvent(s: Store, event: Fact, agents: string[]) {
+export function routeEvent(s: Store, event: Fact, agents: string[], fixedTier?: Tier) {
   if (!agents.length) return;
   const policy = policyOf(s);
   const now = (policy.now ?? Date.now)();
   cleanupSeen(s, policy, now);
-  const tier = tierOf(policy, event);
+  const tier = fixedTier ?? tierOf(policy, event);
   if (tier === "critical") {
     for (const agent of agents)
       enqueue(s, agent, event.workflow, "critical:" + event.id, [event.id]);

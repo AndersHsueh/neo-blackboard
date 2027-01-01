@@ -22,6 +22,7 @@ export interface Result {
   artifacts?: { uri: string; version: string }[];
 }
 export interface Fact extends Result {
+  provenance?: { source: "web-human"; contentMode: "plain-text"; neutralized: boolean };
   /** Older v1 databases and external fixtures may omit this (initial revision). */
   version?: number;
   previousId?: string;

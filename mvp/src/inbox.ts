@@ -1,6 +1,7 @@
 import type { Fact, Filter, Job, Result } from "./types";
 import type { Store } from "./storage";
 import { append, principal } from "./contracts";
+import { isReservedWebPostType } from "./web-post";
 
 interface Row {
   id: string;
@@ -210,7 +211,9 @@ export function finish(s: Store, j: Job, output?: Result | void, pending?: Pendi
       reject(s, row, count >= s.policy.maxEvents ? "event budget" : "depth budget", true);
       return false;
     }
-    id = append(s, row.agent, output, "job:" + row.id, inputs).id;
+    const replyOutput =
+      output && isReservedWebPostType(output.type) ? { ...output, type: "discussion" } : output;
+    id = append(s, row.agent, replyOutput, "job:" + row.id, inputs).id;
   }
   if (pending?.checkpoint) {
     s.run(

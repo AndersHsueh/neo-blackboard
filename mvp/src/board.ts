@@ -18,6 +18,9 @@ import * as inbox from "./inbox";
 import * as notify from "./notify";
 import * as schedule from "./schedule";
 import * as external from "./external";
+import { isValidWebPostProof } from "./identity";
+import { writeWebPost } from "./web-post-store";
+import type { WebPostWrite } from "./web-post";
 import {
   isValidNewProjectProof,
   isNewProjectPayload,
@@ -275,6 +278,14 @@ export class Board {
     });
     this.wake();
     return event;
+  }
+  /** Dedicated human web-post entry (#32). Uses a proof distinct from project creation. */
+  publishWebPostAsHuman(humanMemberId: string, write: WebPostWrite, proof: symbol) {
+    if (!isValidWebPostProof(proof))
+      throw Error("FORBIDDEN: 只有已认证的人类成员可以发布网页帖子");
+    const result = writeWebPost(this.s, humanMemberId, write, proof);
+    if (result.created) this.wake();
+    return result;
   }
   reply(agent: string, parent: string, result: Result, key: string) {
     if (!key.trim()) throw Error("invalid key");

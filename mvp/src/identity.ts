@@ -13,6 +13,13 @@ import {
   validateHumanDisplayName,
 } from "./member-labels";
 import type { Board } from "./board";
+import {
+  fail,
+  postCandidates,
+  type WebPostMemoryLimits,
+  type PostInput,
+} from "./web-post";
+import { readWebPostDb } from "./web-post-db";
 
 export const IDENTITY_MIN_BOARD_SCHEMA_VERSION = BOARD_EXTERNAL_AGENT_SCHEMA_VERSION;
 export const IDENTITY_SCHEMA_VERSION = 1;
@@ -232,7 +239,7 @@ const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
 };
 
-function decodeHtmlEntitiesOnce(text: string): string {
+export function decodeHtmlEntitiesOnce(text: string): string {
   return text.replace(
     /&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});?/g,
     (m, body: string) => {
@@ -466,6 +473,13 @@ const NEW_PROJECT_PROOF = Symbol("neo.blackboard.newProjectProof");
 
 export function isValidNewProjectProof(proof: unknown): boolean {
   return proof === NEW_PROJECT_PROOF;
+}
+
+// Separate capability for human web posts. Cannot be used to create projects.
+const WEB_POST_PROOF = Symbol("neo.blackboard.webPostProof");
+
+export function isValidWebPostProof(proof: unknown): boolean {
+  return proof === WEB_POST_PROOF;
 }
 
 function hashToken(raw: string): string {
@@ -1056,6 +1070,73 @@ export class IdentityStore {
       .get(avatarId) as { mime_type: AvatarMimeType; data: Uint8Array } | null;
     if (!row) return null;
     return { mimeType: row.mime_type, data: new Uint8Array(row.data) };
+  }
+
+  // --- #32 human web posts ---
+
+  listAllHumanMemberIds(): Set<string> {
+    const rows = this.db.query("SELECT member_id FROM human_members").all() as {
+      member_id: string;
+    }[];
+    return new Set(rows.map((r) => r.member_id));
+  }
+
+  authorizeWebPost(memberId: string, entry: { id: string; project: string }): HumanMember {
+    const stored = this.getMemberById(memberId);
+    if (!stored) return fail(403, "MEMBER_DISABLED", "账号已停用");
+    if (stored.status !== "active") return fail(403, "MEMBER_DISABLED", "账号已停用");
+    if (stored.role !== "admin") {
+      const grants = this.listGrantedProjectIds(memberId);
+      if (!grants.includes(entry.id) && !grants.includes(entry.project))
+        return fail(403, "FORBIDDEN", "无权访问该项目");
+    }
+    return stored;
+  }
+
+  webPostContext(memberId: string, entry: { id: string; file: string; project: string }) {
+    const author = this.authorizeWebPost(memberId, entry);
+    const humans = this.listHumanMembersForProject(entry.id, entry.project);
+    const allHumanIds = this.listAllHumanMemberIds();
+    return readWebPostDb(entry.file, (q) =>
+      postCandidates(q, entry.file, entry.project, author.memberId, humans, allHumanIds),
+    );
+  }
+
+  publishWebPost(
+    memberId: string,
+    board: Board,
+    entry: { id: string; file: string; project: string },
+    args: {
+      key: string;
+      input: PostInput;
+      content: string;
+      now: () => number;
+      memory: WebPostMemoryLimits;
+      beforeAudit?: (action: string) => void;
+      onRateLimited?: (recipients: string[]) => void;
+    },
+  ) {
+    // Re-read identity, role and project authorization immediately before writing.
+    const author = this.authorizeWebPost(memberId, entry);
+    if (board.project !== entry.project) return fail(403, "FORBIDDEN", "无权访问该项目");
+    const humans = this.listHumanMembersForProject(entry.id, entry.project);
+    const humanIds = this.listAllHumanMemberIds();
+    const s = board.storeHandle();
+    const candidates = postCandidates(
+      s,
+      entry.file,
+      entry.project,
+      author.memberId,
+      humans,
+      humanIds,
+    );
+    const result = board.publishWebPostAsHuman(
+      author.memberId,
+      { ...args, projectId: entry.id, ...candidates, humanIds },
+      WEB_POST_PROOF,
+    );
+    if (result.created) args.memory.commit(author.memberId, args.input.kind, result.fact.createdAt);
+    return result;
   }
 
   // --- #新项目# ---
