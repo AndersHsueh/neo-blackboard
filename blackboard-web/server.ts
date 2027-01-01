@@ -437,6 +437,44 @@ async function readBodyLimited(req: Request, limit: number): Promise<Uint8Array 
   return out;
 }
 
+/** 413 for avatar uploads: ask the client to close so an oversized body is not kept streaming. */
+function avatarTooLarge(message = "头像大小不能超过 256 KB"): Response {
+  // Stream the JSON and end the response shortly afterwards. If the connection is closed
+  // while the client is still sending the oversized body, the close becomes a TCP reset
+  // and the 413 is lost. Ending the response after a short grace period lets the 413
+  // reach the client first; Connection: close then closes the connection.
+  const payload = new TextEncoder().encode(JSON.stringify({ error: { code: "AVATAR_TOO_LARGE", message } }));
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(payload);
+      setTimeout(() => {
+        try {
+          controller.close();
+        } catch {
+          // client already gone
+        }
+      }, 250);
+    },
+  });
+  return new Response(stream, {
+    status: 413,
+    headers: {
+      "Content-Type": "application/json;charset=utf-8",
+      "Cache-Control": "no-store",
+      Connection: "close",
+    },
+  });
+}
+
+/** Stop consuming the request body (used when the declared size is already over the limit). */
+async function stopReadingBody(req: Request): Promise<void> {
+  try {
+    await req.body?.cancel();
+  } catch {
+    // already closed or cancelled
+  }
+}
+
 function jsonError(
   status: number,
   code: string,
@@ -921,11 +959,12 @@ export function createAppServer(options: CreateServerOptions = {}) {
           }
           const declared = req.headers.get("content-length");
           if (declared !== null && Number(declared) > MAX_AVATAR_BYTES) {
-            return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
+            await stopReadingBody(req);
+            return avatarTooLarge();
           }
           const bytes = await readBodyLimited(req, MAX_AVATAR_BYTES);
           if (bytes === null) {
-            return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
+            return avatarTooLarge();
           }
           const { member: updated } = identityStore.uploadCustomAvatar(member.memberId, bytes);
           return Response.json(buildMePayload(updated, session.csrfToken), {
@@ -933,11 +972,7 @@ export function createAppServer(options: CreateServerOptions = {}) {
           });
         } catch (err) {
           if (err instanceof IdentityError && err.code === "AVATAR_TOO_LARGE") {
-            return jsonError(
-              413,
-              "AVATAR_TOO_LARGE",
-              err.message.replace(/^AVATAR_TOO_LARGE:\s*/, ""),
-            );
+            return avatarTooLarge(err.message.replace(/^AVATAR_TOO_LARGE:\s*/, ""));
           }
           if (err instanceof IdentityError && err.code === "INVALID_AVATAR") {
             return jsonError(

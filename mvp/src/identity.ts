@@ -222,22 +222,96 @@ export interface ValidatedNewProjectInput {
 
 const NEW_PROJECT_FILLERS = new Set([0x115f, 0x1160, 0x3164, 0xffa0]);
 
+/** Named HTML entities that can spell # or : (plus amp, so double encoding is decoded too). */
+const NAMED_ENTITIES: Record<string, string> = {
+  num: "#",
+  colon: ":",
+  Tab: "\t",
+  NewLine: "\n",
+  nbsp: "\u00a0",
+  amp: "&",
+};
+
+function decodeHtmlEntitiesOnce(text: string): string {
+  return text.replace(
+    /&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});?/g,
+    (m, body: string) => {
+      if (body[0] === "#") {
+        const hex = body[1] === "x" || body[1] === "X";
+        const cp = parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return m;
+        return String.fromCodePoint(cp);
+      }
+      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, body) ? NAMED_ENTITIES[body] : m;
+    },
+  );
+}
+
+/** Decode numeric and named entities; repeat so double-encoded forms (&amp;#35;) are decoded too. */
+function decodeHtmlEntities(text: string): string {
+  let cur = text;
+  for (let i = 0; i < 3; i++) {
+    const next = decodeHtmlEntitiesOnce(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function mapLookalikes(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (HASH_LOOKALIKES.has(cp)) out += "#";
+    else if (COLON_LOOKALIKES.has(cp)) out += ":";
+    else out += ch;
+  }
+  return out;
+}
+
+const HASH_LOOKALIKES = new Set([0x266f, 0x22d5, 0xfe5f]);
+const COLON_LOOKALIKES = new Set([0x2236, 0xa789, 0xfe30, 0x02d0, 0xfe55]);
+/** Traditional -> simplified, only the characters used by the #新项目# markers. */
+const TRAD_TO_SIMP: Record<string, string> = {
+  項: "项",
+  編: "编",
+  號: "号",
+  採: "采",
+  購: "购",
+  專: "专",
+  數: "数",
+};
+const IGNORABLE_RE = /[\p{Default_Ignorable_Code_Point}\p{M}\p{Cf}]/u;
+/** Whitespace removed between two '#': \s plus blank-looking characters. */
+const INNER_SPACE_RE = /[\s\u2800\u{1d159}\u{13441}\u{13442}\u115f\u1160\u3164\uffa0]/u;
+
 /**
  * Shared normalization for #新项目# detection and validation (topic, type, summary, projectNumber):
- * NFKC (full-width ＃ ： become ASCII) -> drop \p{Cf} and Hangul fillers ->
- * drop whitespace inside each #...# span -> drop whitespace between adjacent #...# spans.
+ * 1. decode HTML entities (numeric and named), then drop Markdown backslash escapes (\X -> X);
+ * 2. NFKC (full-width ＃ ： become ASCII);
+ * 3. drop \p{Default_Ignorable_Code_Point}, \p{M}, \p{Cf} and Hangul fillers;
+ * 4. map look-alike # and : characters;
+ * 5. drop whitespace inside each #...# span and between adjacent #...# spans;
+ * 6. traditional -> simplified for 項編號採購專數.
  */
 export function normalizeNewProjectText(text: string): string {
-  const nfkc = text.normalize("NFKC");
-  let stripped = "";
-  for (const ch of nfkc) {
+  let s = decodeHtmlEntities(text);
+  s = s.replace(/\\([\p{P}\p{S}])/gu, "$1");
+  // Look-alikes are mapped before NFKC as well: NFKC turns U+FE30 into "..", which would lose the colon.
+  s = mapLookalikes(s).normalize("NFKC");
+  let mapped = "";
+  for (const ch of mapLookalikes(s)) {
     const cp = ch.codePointAt(0)!;
-    if (/\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(cp)) continue;
-    stripped += ch;
+    if (IGNORABLE_RE.test(ch) || NEW_PROJECT_FILLERS.has(cp)) continue;
+    mapped += ch;
   }
-  return stripped
-    .replace(/#([^#]*)#/gu, (_m, inner: string) => "#" + inner.replace(/\s+/gu, "") + "#")
+  const dropInner = (inner: string) => [...inner].filter((c) => !INNER_SPACE_RE.test(c)).join("");
+  mapped = mapped
+    .replace(/#([^#]*)#/gu, (_m, inner: string) => "#" + dropInner(inner) + "#")
     .replace(/#\s+(?=#)/gu, "#");
+  let out = "";
+  for (const ch of mapped) out += TRAD_TO_SIMP[ch] ?? ch;
+  return out;
 }
 
 /** Normalized and case-folded form, used for topic and type. */
@@ -245,19 +319,31 @@ export function normalizeNewProjectField(text: string): string {
   return normalizeNewProjectText(text).toLowerCase();
 }
 
-/** Canonical project number: NFKC, trimmed, upper case. */
-export function canonicalProjectNumber(text: string): string {
-  return normalizeNewProjectText(text).trim().toUpperCase();
+/**
+ * Raw project number may only be P/p/Ｐ/ｐ followed by ASCII or full-width digits.
+ * Returns the canonical form: upper-case P, leading zeros stripped, padded to 4 digits.
+ * Returns null when the raw input is not allowed.
+ */
+export function canonicalProjectNumber(text: string): string | null {
+  if (typeof text !== "string") return null;
+  const raw = text.trim();
+  const m = /^[PpＰｐ]([0-9０-９]+)$/u.exec(raw);
+  if (!m) return null;
+  const digits = m[1].replace(/[０-９]/gu, (d) => String(d.charCodeAt(0) - 0xff10));
+  if (digits.length < 4) return null;
+  const stripped = digits.replace(/^0+/, "");
+  return "P" + stripped.padStart(4, "0");
 }
 
 function hasForbiddenTopicChar(text: string): boolean {
-  for (const ch of text.normalize("NFKC")) {
-    const cp = ch.codePointAt(0)!;
-    if (ch === "#" || ch === ":" || /\p{Cc}/u.test(ch) || /\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(cp))
-      return true;
-  }
-  for (const ch of text) {
-    if (/\p{Cc}/u.test(ch) || /\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(ch.codePointAt(0)!)) return true;
+  const decoded = decodeHtmlEntities(text).replace(/\\([\p{P}\p{S}])/gu, "$1");
+  for (const source of [text, decoded, decoded.normalize("NFKC"), normalizeNewProjectText(text)]) {
+    for (const ch of source) {
+      const cp = ch.codePointAt(0)!;
+      if (ch === "#" || ch === ":" || /\p{Cc}/u.test(ch) || IGNORABLE_RE.test(ch) || NEW_PROJECT_FILLERS.has(cp))
+        return true;
+      if (HASH_LOOKALIKES.has(cp) || COLON_LOOKALIKES.has(cp)) return true;
+    }
   }
   return false;
 }
@@ -269,7 +355,7 @@ export function validateNewProjectInput(input: {
   const missingTopic =
     typeof input.topic !== "string" || normalizeNewProjectText(input.topic).trim().length === 0;
   const missingNumber =
-    typeof input.projectNumber !== "string" || canonicalProjectNumber(input.projectNumber).length === 0;
+    typeof input.projectNumber !== "string" || input.projectNumber.trim().length === 0;
 
   if (missingTopic && missingNumber) {
     throw new IdentityError("INVALID_PROJECT", "缺少项目主题和项目编号");
@@ -292,22 +378,25 @@ export function validateNewProjectInput(input: {
   }
 
   const projectNumber = canonicalProjectNumber(input.projectNumber as string);
-  if (!PROJECT_NUMBER_RE.test(projectNumber)) {
-    throw new IdentityError("INVALID_PROJECT", "项目编号格式须为 P 加至少 4 位数字（例如 P0001）");
+  if (projectNumber === null || !PROJECT_NUMBER_RE.test(projectNumber)) {
+    throw new IdentityError(
+      "INVALID_PROJECT",
+      "项目编号格式须为 P 加至少 4 位数字（仅 ASCII 或全角数字，例如 P0001）",
+    );
   }
 
   return { topic, projectNumber };
 }
 
 export function formatNewProjectSummary(topic: string, projectNumber: string): string {
-  return `${NEW_PROJECT_TAG} #${topic}# #项目编号:${projectNumber}#`;
+  return NEW_PROJECT_TAG + " #" + topic + "# #项目编号:" + projectNumber + "#";
 }
 
 /**
  * Agent-side guard. After normalization, any occurrence of the #新项目# marker or the
  * #项目编号: marker in topic, type or summary is treated as a new-project declaration,
  * whether or not it parses completely. topic/type naming a new project (case-insensitive) also match.
- * Plain text 「新项目」 without # is not a declaration.
+ * Plain text 「新项目」 without # and 【新项目】 are not declarations.
  */
 export function isNewProjectPayload(
   topic: string | undefined,
@@ -331,6 +420,29 @@ export function isNewProjectPayload(
   return false;
 }
 
+/**
+ * Same pipeline as normalizeNewProjectText but WITHOUT NFKC, so compatibility digits
+ * (superscripts, circled numbers, ...) stay as written and the raw-number rule can reject them.
+ * Full-width ＃ and ： are mapped explicitly because only NFKC would fold them.
+ */
+function normalizeNewProjectTextNoNfkc(text: string): string {
+  let s = decodeHtmlEntities(text).replace(/\\([\p{P}\p{S}])/gu, "$1");
+  s = s.replace(/＃/g, "#").replace(/：/g, ":");
+  let mapped = "";
+  for (const ch of mapLookalikes(s)) {
+    const cp = ch.codePointAt(0)!;
+    if (IGNORABLE_RE.test(ch) || NEW_PROJECT_FILLERS.has(cp)) continue;
+    mapped += ch;
+  }
+  const dropInner = (inner: string) => [...inner].filter((c) => !INNER_SPACE_RE.test(c)).join("");
+  mapped = mapped
+    .replace(/#([^#]*)#/gu, (_m, inner: string) => "#" + dropInner(inner) + "#")
+    .replace(/#\s+(?=#)/gu, "#");
+  let out = "";
+  for (const ch of mapped) out += TRAD_TO_SIMP[ch] ?? ch;
+  return out;
+}
+
 export function parseNewProjectText(text: string): ValidatedNewProjectInput {
   if (typeof text !== "string") {
     throw new IdentityError("INVALID_PROJECT", "缺少 #新项目# 标记");
@@ -340,7 +452,9 @@ export function parseNewProjectText(text: string): ValidatedNewProjectInput {
     throw new IdentityError("INVALID_PROJECT", "缺少 #新项目# 标记");
   }
   const numMatch = /#项目编号:([^#]*)#/u.exec(normalized);
-  const projectNumber = numMatch?.[1];
+  // Validate the number as written (before NFKC) so superscript digits are rejected.
+  const rawNumMatch = /#项目编号:([^#]*)#/u.exec(normalizeNewProjectTextNoNfkc(text));
+  const projectNumber = rawNumMatch ? rawNumMatch[1] : numMatch?.[1];
   const rest = normalized.replace(NEW_PROJECT_TAG, "").replace(/#项目编号:[^#]*#/u, "");
   const topicMatch = /#([^#]+)#/u.exec(rest);
   const topic = topicMatch?.[1];
@@ -991,9 +1105,21 @@ export class IdentityStore {
     board?: Board,
   ): { project: NewProjectRecord; created: boolean } {
     const { topic, projectNumber } = validateNewProjectInput(input);
-    const existing = this.db
-      .query("SELECT * FROM new_projects WHERE project_number=?")
-      .get(projectNumber) as {
+    // Compare canonical forms so rows stored before leading-zero folding (e.g. P00001) still match P0001.
+    const rows = this.db.query("SELECT * FROM new_projects").all() as {
+      project_number: string;
+      id: string;
+      topic: string;
+      created_by: string;
+      created_at: number;
+      fact_id: string | null;
+      delivery_key: string;
+    }[];
+    const existing = (rows.find(
+      (r) =>
+        r.project_number === projectNumber ||
+        canonicalProjectNumber(r.project_number) === projectNumber,
+    ) ?? null) as {
       project_number: string;
       id: string;
       topic: string;
