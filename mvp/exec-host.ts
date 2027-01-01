@@ -8,6 +8,7 @@ import {
   type HostMode,
 } from "./src/exec-host";
 import { loadRuntimeConfig } from "./src/runtime-config";
+import { createBoardDeliverableReviewsProvider } from "./src/deliverable";
 
 const usage = `Neo Blackboard · 托管执行服务 CLI (#7)
 
@@ -83,6 +84,7 @@ async function main(argv: string[]) {
     mode,
     maxConcurrency: effectiveMaxConcurrency,
     runtimeConfig,
+    getDeliverableReviews: createBoardDeliverableReviewsProvider(),
     log: (entry) => console.log(JSON.stringify(entry)),
     // §11.2 #3/#4: built-in simulated adapters; the registry opens simulated-external.sqlite lazily,
     // and startup reconciliation only runs when actions.sqlite exists.

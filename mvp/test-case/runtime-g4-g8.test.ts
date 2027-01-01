@@ -1507,3 +1507,201 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
     });
   });
 });
+
+describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
+  test("20. real exec-host CLI blocks deployment without Reviewer pass and deploys with a board Reviewer pass", async () => {
+    const parent = resolve(import.meta.dir, "../.data");
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(parent, "nb-g4-cli-"));
+    chmodSync(dir, 0o700);
+    const project = "proj-cli";
+    const dbPath = join(dir, "board.sqlite");
+    const siteDir = join(dir, "sites", "hello-world");
+    const standin = startModelStandin();
+    let board: Board | undefined;
+    let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    let output = "";
+    let readers: Promise<void>[] = [];
+
+    const collect = async (stream: ReadableStream<Uint8Array>) => {
+      const decoder = new TextDecoder();
+      for await (const chunk of stream) output += decoder.decode(chunk, { stream: true });
+    };
+    const stopCli = async () => {
+      if (!child) return;
+      const p = child;
+      child = undefined;
+      if (p.exitCode === null) p.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        if (p.exitCode === null) p.kill("SIGKILL");
+      }, 3000);
+      await p.exited;
+      clearTimeout(timer);
+      await Promise.all(readers);
+      readers = [];
+    };
+
+    try {
+      new Board(dbPath, project).close();
+      Board.migrate(dbPath, { to: 11 });
+      board = new Board(dbPath, project);
+      const b = board;
+      b.register({ agent: "host", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+      b.register({ agent: "maker", read: ["room", "reports"], publish: ["room", "reports"] });
+      b.register({ agent: "reviewer", read: ["reports", "review"], publish: ["review"] });
+      b.contracts.createOrganization({
+        v: 2, project, org: "org1", by: "host",
+        roles: { maker: ["submit"], reviewer: ["accept"] },
+      });
+      b.contracts.appoint({ v: 2, project, org: "org1", role: "maker", agent: "maker", by: "host" });
+      b.contracts.appoint({ v: 2, project, org: "org1", role: "reviewer", agent: "reviewer", by: "host" });
+
+      const settingsDir = join(dir, "settings");
+      writeStandinSettings(settingsDir, standin);
+      const policyFile = join(dir, "policy.json");
+      writeStandinPolicy(policyFile, standin);
+      const configFile = join(dir, "runtime.json");
+      writeFileSync(configFile, JSON.stringify({
+        org: "org1",
+        neoSource,
+        settingsDir,
+        policyFile,
+        workspaceRoot: join(dir, "workspaces"),
+        roles: {
+          maker: {
+            systemPrompt: "maker",
+            subscriptions: [{ topic: "room", type: "task" }],
+            toolTier: "workspace",
+            mode: "resident",
+          },
+        },
+        deploy: { dir: siteDir, allowedFiles: ["index.html"], maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+        limits: { scanIntervalMs: 100 },
+      }), { mode: 0o600 });
+
+      const recordFile = join(dir, "entry-records.jsonl");
+      const preload = join(dir, "preload.ts");
+      // The CLI currently does not wire onDeliverable. Attach only the deployment handler
+      // and a local test worker here; always preserve the review provider supplied by the CLI.
+      writeFileSync(preload, [
+        'import { mock } from "bun:test";',
+        'import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const hostPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/exec-host.ts")) + ';',
+        'const mod = await import(hostPath);',
+        'const deliverable = await import(' + JSON.stringify(resolve(import.meta.dir, "../src/deliverable.ts")) + ');',
+        'const record = (value: unknown) => appendFileSync(' + JSON.stringify(recordFile) + ', JSON.stringify(value) + String.fromCharCode(10));',
+        'const Original = mod.ExecHost;',
+        'class TestHost extends Original {',
+        '  constructor(options: any) {',
+        '    record({ event: "constructed", provider: typeof options.getDeliverableReviews, cliOnDeliverable: typeof options.onDeliverable });',
+        '    const provider = options.getDeliverableReviews;',
+        '    super({',
+        '      ...options,',
+        '      scanMs: 50,',
+        '      getDeliverableReviews: provider ? async (ctx: any) => {',
+        '        const reviews = await provider(ctx);',
+        '        record({ event: "reviews", reviews: reviews ?? null });',
+        '        return reviews;',
+        '      } : undefined,',
+        '      actorFactory: (ctx: any) => ({',
+        '        async send() {',
+        '          writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>");',
+        '          const permit = ' + JSON.stringify(join(dir, "permit")) + ';',
+        '          while (!existsSync(permit)) await Bun.sleep(20);',
+        '          rmSync(permit);',
+        '          return "done";',
+        '        },',
+        '        close() {},',
+        '      }),',
+        '      onDeliverable: options.onDeliverable ?? deliverable.createDeliverableHandler({ host: options.host }),',
+        '    });',
+        '  }',
+        '}',
+        'mock.module(hostPath, () => ({ ...mod, ExecHost: TestHost }));',
+      ].join(String.fromCharCode(10)));
+
+      const startCli = () => {
+        const p = Bun.spawn([
+          process.execPath,
+          "--preload", preload,
+          resolve(import.meta.dir, "../exec-host.ts"),
+          "serve",
+          "--db", dbPath,
+          "--project", project,
+          "--host", "host",
+          "--mode", "resident",
+          "--actor-root", join(dir, "actors"),
+          "--runtime-config", configFile,
+        ], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+        child = p;
+        readers = [collect(p.stdout), collect(p.stderr)];
+      };
+      const waitFor = async (condition: () => boolean) => {
+        const deadline = Date.now() + 12_000;
+        while (!condition()) {
+          if (!child || child.exitCode !== null || Date.now() > deadline) {
+            throw Error("CLI did not reach expected state. Output:\n" + output + "\nBoard:\n" + JSON.stringify(b.history()));
+          }
+          await Bun.sleep(50);
+        }
+      };
+      const records = (): any[] => existsSync(recordFile)
+        ? readFileSync(recordFile, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        : [];
+      const reports = (type: string) => b.history().filter((f) => f.topic === "reports" && f.type === type);
+      const publishTask = (key: string) =>
+        b.publish("host", { topic: "room", type: "task", summary: "make page " + key }, key);
+      const postReview = (task: Fact, verdict: string, key: string) =>
+        b.publish("reviewer", {
+          topic: DELIVERABLE_REVIEW_TOPIC,
+          type: DELIVERABLE_REVIEW_TYPE,
+          summary: JSON.stringify({ taskId: task.id, agent: "maker", verdict }),
+        }, key);
+      const completed = (n: number) => reports("result").length >= n;
+
+      startCli();
+      await waitFor(() => output.includes('"event":"started"'));
+
+      const deliverTask = (key: string, verdict?: string) => {
+        const task = publishTask(key);
+        if (verdict) postReview(task, verdict, "review-" + key);
+        writeFileSync(join(dir, "permit"), key);
+        return task;
+      };
+
+      // No review on the board.
+      deliverTask("task-none");
+      await waitFor(() => completed(1));
+      expect(records()[0]?.event).toBe("constructed");
+      expect(records()[0]?.provider).toBe("function");
+      expect(records().some((r) => r.event === "reviews" && r.reviews === null)).toBe(true);
+      expect(reports("blocked").some((f) => f.summary.includes("REVIEW_PENDING"))).toBe(true);
+      expect(existsSync(siteDir)).toBe(false);
+
+      // Reviewer rejects.
+      deliverTask("task-reject", "reject");
+      await waitFor(() => completed(2));
+      expect(reports("blocked").some((f) => f.summary.includes("REVIEW_REJECTED"))).toBe(true);
+      expect(existsSync(siteDir)).toBe(false);
+      expect(reports("deliverable")).toHaveLength(0);
+
+      // Reviewer passes.
+      const approvedTask = publishTask("task-pass");
+      const approval = postReview(approvedTask, "pass", "review-pass");
+      writeFileSync(join(dir, "permit"), "task-pass");
+      await waitFor(() => completed(3));
+      expect(reports("deliverable")).toHaveLength(1);
+      expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+      expect(records().some((r) =>
+        r.event === "reviews" &&
+        JSON.stringify(r.reviews) === JSON.stringify([{ verdict: "pass", reviewer: "reviewer", at: approval.createdAt }]),
+      )).toBe(true);
+    } finally {
+      await stopCli();
+      board?.close();
+      standin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
+});
