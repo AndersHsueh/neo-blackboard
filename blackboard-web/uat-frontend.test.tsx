@@ -88,7 +88,7 @@ test("admin badge: admin sees 管理员 in the header user area and user card, m
   const noop = () => {};
   const adminHeader = renderToStaticMarkup(createElement(HeaderUserArea, { me: me("admin"), onOpenNewProject: noop }));
   const memberHeader = renderToStaticMarkup(createElement(HeaderUserArea, { me: me("member"), onOpenNewProject: noop }));
-  expect(adminHeader).toContain('<span class="admin-badge">管理员</span>');
+  expect(adminHeader).toContain('<span class="admin-badge-text">管理员</span>');
   expect(memberHeader).not.toContain("admin-badge");
   const card = (role: "admin" | "member") =>
     renderToStaticMarkup(
@@ -131,4 +131,55 @@ test("new project dialog: 409 conflict shows the existing project number and top
   const dialog = await Bun.file(new URL("./src/NewProjectDialog.tsx", import.meta.url)).text();
   expect(dialog).toContain('feedback.kind === "conflict"');
   expect(dialog).toContain('tr("已有项目：{0} · {1}", feedback.existing.projectNumber, feedback.existing.topic)');
+});
+
+test("header: at 390px, zh-CN, en-US and ja-JP show a compact accessible admin badge, a single-line title and the new-project button", async () => {
+  const { HeaderUserArea } = await import("./src/main");
+  const i18n = await import("./src/i18n");
+  const previous = i18n.locale;
+  try {
+    const cases = [
+      ["zh-CN", "管理员", "新项目"],
+      ["en-US", "Administrator", "New project"],
+      ["ja-JP", "管理者", "新規プロジェクト"],
+    ] as const;
+    for (const [language, adminLabel, newProject] of cases) {
+      i18n.changeLanguage(language);
+      const html = renderToStaticMarkup(
+        createElement(HeaderUserArea, { me: me("admin"), onOpenNewProject: () => {} }),
+      );
+      expect(html).toContain(
+        '<span class="admin-badge header-admin-badge" title="' + adminLabel + '" aria-label="' + adminLabel + '" role="img">',
+      );
+      expect(html).toContain('<span class="admin-badge-text">' + adminLabel + "</span>");
+      expect(html).toMatch(/<svg[^>]*class="[^"]*admin-badge-icon[^"]*"[^>]*aria-hidden="true"|<svg[^>]*aria-hidden="true"[^>]*class="[^"]*admin-badge-icon/);
+      expect(html).toContain('<span>' + newProject + "</span>");
+      const member = renderToStaticMarkup(
+        createElement(HeaderUserArea, { me: me("member"), onOpenNewProject: () => {} }),
+      );
+      expect(member).not.toContain("header-admin-badge");
+      expect(member).toContain("header-new-project-btn");
+    }
+  } finally {
+    i18n.changeLanguage(previous);
+  }
+
+  const css = await Bun.file(new URL("./src/style.css", import.meta.url)).text();
+  const mobile = css.slice(css.indexOf("/* #34:"));
+  expect(mobile).toContain("@media (max-width: 730px)");
+  const rule = (selector: string) => {
+    const idx = mobile.indexOf("  " + selector + " {");
+    expect(idx).toBeGreaterThan(-1);
+    return mobile.slice(idx, mobile.indexOf("}", idx) + 1);
+  };
+  expect(rule(".wrap > header:has(.header-new-project-btn)")).toContain("flex-wrap: wrap");
+  expect(rule(".wrap > header:has(.header-new-project-btn) > .tools")).toContain("flex: 1 0 100%");
+  const title = rule(".wrap > header > h1");
+  expect(title).toContain("white-space: nowrap");
+  expect(title).toContain("text-overflow: ellipsis");
+  expect(mobile).toMatch(/@media[\s\S]*\.header-admin-badge \.admin-badge-text \{\s*display: none;/);
+  expect(mobile).toMatch(/@media[\s\S]*\.header-admin-badge \.admin-badge-icon \{\s*display: block;/);
+  // Desktop keeps the full text and hides the icon.
+  expect(mobile.slice(0, mobile.indexOf("@media"))).toMatch(/\.header-admin-badge \.admin-badge-icon \{\s*display: none;/);
+  expect(mobile).not.toMatch(/\.header-new-project-btn[^{]*\{[^}]*(display:\s*none|visibility:\s*hidden)/);
 });

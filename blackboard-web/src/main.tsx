@@ -27,6 +27,7 @@ import {
   Radio,
   CornerDownRight,
   Plus,
+  ShieldCheck,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
@@ -406,7 +407,12 @@ export function HeaderUserArea({
       <span className="header-user" title={me.displayName}>
         <img className="header-user-avatar" src={me.avatarUrl} alt="" />
         <span className="header-user-name">{me.displayName}</span>
-        {me.role === "admin" && <span className="admin-badge">{tr("管理员")}</span>}
+        {me.role === "admin" && (
+          <span className="admin-badge header-admin-badge" title={tr("管理员")} aria-label={tr("管理员")} role="img">
+            <span className="admin-badge-text">{tr("管理员")}</span>
+            <ShieldCheck className="admin-badge-icon" size={15} aria-hidden />
+          </span>
+        )}
       </span>
     </>
   );

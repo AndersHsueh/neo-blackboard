@@ -1418,3 +1418,60 @@ img.avatar-img {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
   max-width: calc(100vw - 32px);
 }
+
+/* #34: narrow screens use two header rows so the title and all controls remain readable. */
+.header-admin-badge .admin-badge-icon {
+  display: none;
+}
+@media (max-width: 730px) {
+  .wrap > header:has(.header-new-project-btn) {
+    flex-wrap: wrap;
+    gap: 10px 6px;
+  }
+  .wrap > header > .mobile {
+    flex-shrink: 0;
+  }
+  .wrap > header > h1 {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .wrap > header:has(.header-new-project-btn) > .tools {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .tools .status {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .tools .icon {
+    flex-shrink: 0;
+  }
+  .header-user {
+    flex-shrink: 0;
+    gap: 4px;
+  }
+  .header-admin-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 26px;
+    height: 26px;
+    box-sizing: border-box;
+    margin-left: 0;
+    padding: 0;
+  }
+  .header-admin-badge .admin-badge-text {
+    display: none;
+  }
+  .header-admin-badge .admin-badge-icon {
+    display: block;
+  }
+}
