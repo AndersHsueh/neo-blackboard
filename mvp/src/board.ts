@@ -385,8 +385,10 @@ export class Board {
     const s = this.s;
     notify.attachIfPresent(s);
     return s.write(() => {
-      // Preserve the existing room behavior. On other topics only unclaimed discussion digests
-      // are cancelled; work and critical jobs remain available.
+      // Room and other topics differ on purpose: a goal's room exists only for that goal, so every
+      // queued non-host job in it loses meaning and is cancelled. On other topics work jobs come
+      // from real results or deliverables and may outlive the discussion, so only unclaimed
+      // discussion digests are cancelled; work and critical jobs remain available.
       const jobs = s.all<{ id: string; agent: string; dedup: string }>(
         `SELECT jobs.id,jobs.agent,jobs.dedup FROM jobs
          WHERE jobs.project=? AND jobs.state='ready' AND EXISTS (
