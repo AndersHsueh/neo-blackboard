@@ -16,6 +16,10 @@ trap 'rm -f "$results"' EXIT
 failed=0
 suites=0
 for file in ./*.test.ts; do
+  # Opt-in live test: never run real model calls as part of the default full suite.
+  if [[ "$file" == "./runtime-real-model.test.ts" ]]; then
+    continue
+  fi
   entry="${file%.test.ts}"
   printf '\n== %s ==\n' "${entry#./}"
   if [[ ! -x "$entry" ]] || ! "$entry" 2>&1 | tee -a "$results"; then
