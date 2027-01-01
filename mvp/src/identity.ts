@@ -211,12 +211,55 @@ export function pickDefaultAvatarForMember(
 
 // --- #新项目# unified validation (Web, CLI, API) ---
 
-const PROJECT_NUMBER_RE = /^P\d{4}$/;
+const PROJECT_NUMBER_RE = /^P\d{4,}$/;
 export const NEW_PROJECT_TAG = "#新项目#";
+const PROJECT_NUMBER_TAG = "#项目编号:";
 
 export interface ValidatedNewProjectInput {
   topic: string;
   projectNumber: string;
+}
+
+const NEW_PROJECT_FILLERS = new Set([0x115f, 0x1160, 0x3164, 0xffa0]);
+
+/**
+ * Shared normalization for #新项目# detection and validation (topic, type, summary, projectNumber):
+ * NFKC (full-width ＃ ： become ASCII) -> drop \p{Cf} and Hangul fillers ->
+ * drop whitespace inside each #...# span -> drop whitespace between adjacent #...# spans.
+ */
+export function normalizeNewProjectText(text: string): string {
+  const nfkc = text.normalize("NFKC");
+  let stripped = "";
+  for (const ch of nfkc) {
+    const cp = ch.codePointAt(0)!;
+    if (/\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(cp)) continue;
+    stripped += ch;
+  }
+  return stripped
+    .replace(/#([^#]*)#/gu, (_m, inner: string) => "#" + inner.replace(/\s+/gu, "") + "#")
+    .replace(/#\s+(?=#)/gu, "#");
+}
+
+/** Normalized and case-folded form, used for topic and type. */
+export function normalizeNewProjectField(text: string): string {
+  return normalizeNewProjectText(text).toLowerCase();
+}
+
+/** Canonical project number: NFKC, trimmed, upper case. */
+export function canonicalProjectNumber(text: string): string {
+  return normalizeNewProjectText(text).trim().toUpperCase();
+}
+
+function hasForbiddenTopicChar(text: string): boolean {
+  for (const ch of text.normalize("NFKC")) {
+    const cp = ch.codePointAt(0)!;
+    if (ch === "#" || ch === ":" || /\p{Cc}/u.test(ch) || /\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(cp))
+      return true;
+  }
+  for (const ch of text) {
+    if (/\p{Cc}/u.test(ch) || /\p{Cf}/u.test(ch) || NEW_PROJECT_FILLERS.has(ch.codePointAt(0)!)) return true;
+  }
+  return false;
 }
 
 export function validateNewProjectInput(input: {
@@ -224,9 +267,9 @@ export function validateNewProjectInput(input: {
   projectNumber?: unknown;
 }): ValidatedNewProjectInput {
   const missingTopic =
-    typeof input.topic !== "string" || input.topic.trim().length === 0;
+    typeof input.topic !== "string" || normalizeNewProjectText(input.topic).trim().length === 0;
   const missingNumber =
-    typeof input.projectNumber !== "string" || input.projectNumber.trim().length === 0;
+    typeof input.projectNumber !== "string" || canonicalProjectNumber(input.projectNumber).length === 0;
 
   if (missingTopic && missingNumber) {
     throw new IdentityError("INVALID_PROJECT", "缺少项目主题和项目编号");
@@ -239,23 +282,18 @@ export function validateNewProjectInput(input: {
   }
 
   const rawTopic = input.topic as string;
-  for (const ch of rawTopic) {
-    if (/\p{Cc}/u.test(ch)) {
-      throw new IdentityError("INVALID_PROJECT", "项目主题不能包含控制字符");
-    }
+  if (hasForbiddenTopicChar(rawTopic)) {
+    throw new IdentityError("INVALID_PROJECT", "项目主题不能包含 #、:、控制字符或格式字符");
   }
-  const topic = rawTopic.trim();
+  const topic = rawTopic.normalize("NFKC").trim();
   const topicLen = [...topic].length;
   if (topicLen < 1 || topicLen > 40) {
     throw new IdentityError("INVALID_PROJECT", "项目主题长度须为 1–40 个字符");
   }
-  if (topic.includes("#")) {
-    throw new IdentityError("INVALID_PROJECT", "项目主题不能包含 #");
-  }
 
-  const projectNumber = (input.projectNumber as string).trim();
+  const projectNumber = canonicalProjectNumber(input.projectNumber as string);
   if (!PROJECT_NUMBER_RE.test(projectNumber)) {
-    throw new IdentityError("INVALID_PROJECT", "项目编号格式须为 P 加 4 位数字（例如 P0001）");
+    throw new IdentityError("INVALID_PROJECT", "项目编号格式须为 P 加至少 4 位数字（例如 P0001）");
   }
 
   return { topic, projectNumber };
@@ -265,33 +303,46 @@ export function formatNewProjectSummary(topic: string, projectNumber: string): s
   return `${NEW_PROJECT_TAG} #${topic}# #项目编号:${projectNumber}#`;
 }
 
+/**
+ * Agent-side guard. After normalization, any occurrence of the #新项目# marker or the
+ * #项目编号: marker in topic, type or summary is treated as a new-project declaration,
+ * whether or not it parses completely. topic/type naming a new project (case-insensitive) also match.
+ * Plain text 「新项目」 without # is not a declaration.
+ */
 export function isNewProjectPayload(
   topic: string | undefined,
   type: string | undefined,
   summary: string | undefined,
 ): boolean {
-  if (topic === NEW_PROJECT_TAG || topic === "new-project" || type === "project.new") return true;
-  if (typeof summary === "string" && summary.includes(NEW_PROJECT_TAG)) {
-    try {
-      parseNewProjectText(summary);
+  if (typeof topic === "string") {
+    const t = normalizeNewProjectField(topic);
+    if (t === "new-project" || t === "project.new" || t.includes(NEW_PROJECT_TAG) || t.includes(PROJECT_NUMBER_TAG))
       return true;
-    } catch {
-      return false;
-    }
+  }
+  if (typeof type === "string") {
+    const t = normalizeNewProjectField(type);
+    if (t === "new-project" || t === "project.new" || t.includes(NEW_PROJECT_TAG) || t.includes(PROJECT_NUMBER_TAG))
+      return true;
+  }
+  if (typeof summary === "string") {
+    const t = normalizeNewProjectText(summary);
+    if (t.includes(NEW_PROJECT_TAG) || t.includes(PROJECT_NUMBER_TAG)) return true;
   }
   return false;
 }
 
 export function parseNewProjectText(text: string): ValidatedNewProjectInput {
-  if (typeof text !== "string" || !text.includes(NEW_PROJECT_TAG)) {
+  if (typeof text !== "string") {
     throw new IdentityError("INVALID_PROJECT", "缺少 #新项目# 标记");
   }
-  const numMatch = /#项目编号:([^#]+)#/.exec(text);
+  const normalized = normalizeNewProjectText(text);
+  if (!normalized.includes(NEW_PROJECT_TAG)) {
+    throw new IdentityError("INVALID_PROJECT", "缺少 #新项目# 标记");
+  }
+  const numMatch = /#项目编号:([^#]*)#/u.exec(normalized);
   const projectNumber = numMatch?.[1];
-  const rest = text
-    .replace(NEW_PROJECT_TAG, "")
-    .replace(/#项目编号:[^#]*#/, "");
-  const topicMatch = /#([^#]+)#/.exec(rest);
+  const rest = normalized.replace(NEW_PROJECT_TAG, "").replace(/#项目编号:[^#]*#/u, "");
+  const topicMatch = /#([^#]+)#/u.exec(rest);
   const topic = topicMatch?.[1];
   return validateNewProjectInput({ topic, projectNumber });
 }
@@ -900,10 +951,11 @@ export class IdentityStore {
     input: { topic?: unknown; projectNumber?: unknown },
     board?: Board,
   ): { project: NewProjectRecord; created: boolean } {
-    if (member.status !== "active") {
-      throw new IdentityError("MEMBER_DISABLED", "账号已停用");
+    const stored = member && typeof member.memberId === "string" ? this.getMemberById(member.memberId) : null;
+    if (!stored || stored.status !== "active") {
+      throw new IdentityError("FORBIDDEN", "只有已登记且处于启用状态的人类成员可以发布 #新项目#");
     }
-    return this.persistNewProject(member.memberId, "web", input, board);
+    return this.persistNewProject(stored.memberId, "web", input, board);
   }
 
   /**

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board } from "../src/board";
 import { ClientRegistry } from "../src/client-auth";
+import { ClientGateway } from "../src/client-gateway";
 import { ClientProtocol } from "../src/client-protocol";
 import { Membership } from "../src/neo/membership";
 import {
@@ -18,6 +19,7 @@ import {
   sniffAvatarMimeType,
   validateAvatarBytes,
   validateNewProjectInput,
+  isNewProjectPayload,
 } from "../src/identity";
 import { formatMemberDisplayName, validateHumanDisplayName } from "../src/member-labels";
 
@@ -310,40 +312,74 @@ test("#新项目# unified validation, idempotency, conflict, GM offline queue, a
   }
   expect(board.history().length).toBe(eventsBeforeForge);
 
-  // B: Narrowed #新项目# detection — mentioning #新项目# without a complete declaration is allowed;
-  // complete declaration by agent is rejected and NOT written to DB.
-  const mentionFact = board.publish(
+  // B: Strict #新项目# detection — any normalized occurrence of #新项目# or #项目编号: is rejected.
+  const plainFact = board.publish(
     "agent-1",
-    { topic: "room", type: "news", summary: "我们来讨论一下 #新项目# 的审批流程" },
-    "k-mention-1",
+    { topic: "room", type: "news", summary: "我们来讨论一下 新项目 的审批流程" },
+    "k-plain-1",
   );
-  expect(mentionFact.summary).toContain("#新项目#");
-  expect(board.history().some((f) => f.id === mentionFact.id)).toBe(true);
+  expect(plainFact.summary).toContain("新项目");
+  expect(board.history().some((f) => f.id === plainFact.id)).toBe(true);
 
-  const mentionReply = board.reply(
+  const plainReply = board.reply(
     "agent-1",
-    mentionFact.id,
-    { topic: "room", type: "news", summary: "同意，#新项目# 只走人类入口" },
-    "k-mention-reply",
+    plainFact.id,
+    { topic: "room", type: "news", summary: "同意，新项目 只走人类入口" },
+    "k-plain-reply",
   );
-  expect(board.history().some((f) => f.id === mentionReply.id)).toBe(true);
+  expect(board.history().some((f) => f.id === plainReply.id)).toBe(true);
 
-  const mentionApi = proto.dispatchAuthenticated(
+  const plainApi = proto.dispatchAuthenticated(
     auth,
     redeemed.token,
     "publish",
     {
       v: 1,
-      id: "req-mention",
+      id: "req-plain",
       op: "publish",
       topic: "room",
       type: "news",
-      summary: "提醒：#新项目# 需要编号和主题",
-      key: "k-ext-mention",
+      summary: "提醒：新项目 需要编号和主题",
+      key: "k-ext-plain",
     },
     "network",
   );
-  expect(mentionApi.kind).toBe("data");
+  expect(plainApi.kind).toBe("data");
+
+  const countBeforeMention = board.history().length;
+  expect(() =>
+    board.publish(
+      "agent-1",
+      { topic: "room", type: "news", summary: "我们来讨论一下 #新项目# 的审批流程" },
+      "k-mention-1",
+    ),
+  ).toThrow(/FORBIDDEN/);
+  expect(() =>
+    board.reply(
+      "agent-1",
+      plainFact.id,
+      { topic: "room", type: "news", summary: "同意，#新项目# 只走人类入口" },
+      "k-mention-reply",
+    ),
+  ).toThrow(/FORBIDDEN/);
+  expect(() =>
+    proto.dispatchAuthenticated(
+      auth,
+      redeemed.token,
+      "publish",
+      {
+        v: 1,
+        id: "req-mention",
+        op: "publish",
+        topic: "room",
+        type: "news",
+        summary: "提醒：#新项目# 需要编号和主题",
+        key: "k-ext-mention",
+      },
+      "network",
+    ),
+  ).toThrow(/FORBIDDEN/);
+  expect(board.history().length).toBe(countBeforeMention);
 
   const countBeforeReject = board.history().length;
   expect(() =>
@@ -356,7 +392,7 @@ test("#新项目# unified validation, idempotency, conflict, GM offline queue, a
   expect(() =>
     board.reply(
       "agent-1",
-      mentionFact.id,
+      plainFact.id,
       { topic: "room", type: "news", summary: "#新项目# #回复完整声明# #项目编号:P0004#" },
       "k-reply-decl",
     ),
@@ -460,4 +496,212 @@ test("operator CLI subprocess: host can run client-host.ts project-create, non-h
   );
   expect(badProc.exitCode).not.toBe(0);
   expect(badProc.stderr.toString("utf8")).toContain("FORBIDDEN");
+});
+
+test("OR1 bypass variants are rejected on publish, reply, API and ClientGateway, and nothing is written", async () => {
+  const dir = tempDir("nb25-bypass-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  board.contracts.createOrganization({
+    v: 2,
+    project: board.project,
+    org: "studio",
+    by: "bridge",
+    roles: { lead: ["dispatch", "submit"] },
+  });
+  board.register({ agent: "agent-1", read: ["room"], publish: ["room"] });
+  const parent = board.publish("agent-1", { topic: "room", type: "news", summary: "普通讨论" }, "parent-1");
+
+  const membership = new Membership(board, "studio", "bridge");
+  const registry = new ClientRegistry(board, membership);
+  await registry.registerExternalMember("bridge", {
+    employee: "ext1",
+    labels: ["决策"],
+    read: ["room", "new-project", "NEW-PROJECT"],
+    publish: ["room", "new-project", "NEW-PROJECT"],
+  });
+  const inv = registry.createInvite("bridge", {
+    employee: "ext1",
+    role: "lead",
+    name: "Ext",
+    read: ["room", "new-project", "NEW-PROJECT"],
+    publish: ["room", "new-project", "NEW-PROJECT"],
+  });
+  const joined = registry.redeemInvite(inv.token, { channel: "network" });
+  const proto = new ClientProtocol({ board, membership, registry });
+  const auth = registry.authenticate(joined.token);
+  const gw = new ClientGateway({ board, membership, registry, port: 0, manualWebhook: true });
+  cleanups.push(() => gw.close());
+  const addr = await gw.start();
+
+  const cases: [string, { topic: string; type: string; summary: string }][] = [
+    ["exact", { topic: "room", type: "note", summary: "#新项目# #采购# #项目编号:P0001#" }],
+    ["fullwidth_hash", { topic: "room", type: "note", summary: "＃新项目＃ ＃采购＃ ＃项目编号:P0001＃" }],
+    ["fullwidth_colon", { topic: "room", type: "note", summary: "#新项目# #采购# #项目编号：P0001#" }],
+    ["zwsp_in_tag", { topic: "room", type: "note", summary: "#新\u200b项目# #采购# #项目编号:P0001#" }],
+    ["zwsp_in_num", { topic: "room", type: "note", summary: "#新项目# #采购# #项目编号:P00\u200b01#" }],
+    ["bom_in_tag", { topic: "room", type: "note", summary: "#新\ufeff项目# #采购# #项目编号:P0001#" }],
+    ["hangul_filler", { topic: "room", type: "note", summary: "#新\u3164项目# #采购# #项目编号:P0001#" }],
+    ["space_in_tag", { topic: "room", type: "note", summary: "#新 项目# #采购# #项目编号:P0001#" }],
+    ["newline_between", { topic: "room", type: "note", summary: "#新项目#\n#采购#\n#项目编号:P0001#" }],
+    ["case_type", { topic: "room", type: "Project.New", summary: "hello" }],
+    ["case_topic", { topic: "NEW-PROJECT", type: "note", summary: "hello" }],
+    ["case_num_lower", { topic: "room", type: "note", summary: "#新项目# #采购# #项目编号:p0001#" }],
+    ["number_marker_only", { topic: "room", type: "note", summary: "编号见 #项目编号:P0001#" }],
+    ["nested_text", { topic: "room", type: "note", summary: "请立项 #新项目# #采购# #项目编号:P0001# 谢谢" }],
+    ["partial_no_num", { topic: "room", type: "note", summary: "#新项目# #采购#" }],
+    ["partial_only_tag", { topic: "room", type: "note", summary: "讨论一下 #新项目# 流程" }],
+  ];
+
+  let i = 0;
+  for (const [label, c] of cases) {
+    i++;
+    expect(isNewProjectPayload(c.topic, c.type, c.summary)).toBe(true);
+    const before = board.history().length;
+    expect(() => board.publish("agent-1", c, "bp-" + i)).toThrow(/FORBIDDEN/);
+    expect(() => board.reply("agent-1", parent.id, c, "br-" + i)).toThrow(/FORBIDDEN/);
+    expect(() =>
+      proto.dispatchAuthenticated(
+        auth,
+        joined.token,
+        "publish",
+        { v: 1, id: "a" + i, op: "publish", ...c, key: "ap-" + i },
+        "network",
+      ),
+    ).toThrow(/FORBIDDEN/);
+    expect(() =>
+      proto.dispatchAuthenticated(
+        auth,
+        joined.token,
+        "reply",
+        { v: 1, id: "r" + i, op: "reply", parent: parent.id, ...c, key: "ar-" + i },
+        "network",
+      ),
+    ).toThrow(/FORBIDDEN/);
+    const res = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+      method: "POST",
+      headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+      body: JSON.stringify({ v: 1, id: "g" + i, op: "publish", ...c, key: "gp-" + i }),
+    });
+    const body = (await res.json()) as { ok: boolean; error?: { code: string } };
+    expect(body.ok).toBe(false);
+    expect(body.error?.code).toBe("FORBIDDEN");
+    const rep = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+      method: "POST",
+      headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+      body: JSON.stringify({ v: 1, id: "gr" + i, op: "reply", parent: parent.id, ...c, key: "grp-" + i }),
+    });
+    const repBody = (await rep.json()) as { ok: boolean; error?: { code: string } };
+    expect(repBody.ok).toBe(false);
+    expect(repBody.error?.code).toBe("FORBIDDEN");
+    expect(board.history().length).toBe(before);
+    expect(label.length).toBeGreaterThan(0);
+  }
+
+  // Plain text 「新项目」 without # is allowed on every entry.
+  const beforePlain = board.history().length;
+  board.publish("agent-1", { topic: "room", type: "news", summary: "新项目 讨论" }, "plain-p");
+  board.reply("agent-1", parent.id, { topic: "room", type: "news", summary: "新项目 回复" }, "plain-r");
+  const gwPlain = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+    method: "POST",
+    headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+    body: JSON.stringify({ v: 1, id: "gp", op: "publish", topic: "room", type: "news", summary: "新项目 网关", key: "plain-g" }),
+  });
+  expect(((await gwPlain.json()) as { ok: boolean }).ok).toBe(true);
+  expect(board.history().length).toBe(beforePlain + 3);
+  expect(existsSync(dbPath)).toBe(true);
+});
+
+test("project number canonical form: lowercase and full-width p conflict with existing P0001; topic rejects # : Cf", () => {
+  const dir = tempDir("nb25-canon-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  const store = IdentityStore.open(identityStorePath(dbPath), { boardPath: dbPath, adminSubs: ["sub-anders"] });
+  cleanups.push(() => store.close());
+  const anders = store.upsertFromOidc({ sub: "sub-anders", email: "a@example.com", name: "Anders" });
+
+  const first = store.createOrGetNewProject(anders, { topic: "闲鱼倒卖", projectNumber: "P0001" }, board);
+  expect(first.created).toBe(true);
+  expect(first.project.projectNumber).toBe("P0001");
+
+  const same = store.createOrGetNewProject(anders, { topic: "闲鱼倒卖", projectNumber: "p0001" }, board);
+  expect(same.created).toBe(false);
+  expect(same.project.projectNumber).toBe("P0001");
+
+  for (const num of ["p0001", "Ｐ０００１"]) {
+    try {
+      store.createOrGetNewProject(anders, { topic: "另一个主题", projectNumber: num }, board);
+      throw Error("expected conflict for " + num);
+    } catch (err) {
+      expect(err).toBeInstanceOf(IdentityError);
+      expect((err as IdentityError).code).toBe("PROJECT_NUMBER_CONFLICT");
+    }
+  }
+
+  // Operator CLI uses the same canonical number.
+  board.contracts.createOrganization({ v: 2, project: board.project, org: "studio", by: "bridge", roles: { worker: ["submit"] } });
+  try {
+    store.createOrGetNewProjectAsOperator(board, "studio", "bridge", { topic: "另一个主题", projectNumber: "p0001" });
+    throw Error("expected operator conflict");
+  } catch (err) {
+    expect((err as IdentityError).code).toBe("PROJECT_NUMBER_CONFLICT");
+  }
+  const opSame = store.createOrGetNewProjectAsOperator(board, "studio", "bridge", { topic: "闲鱼倒卖", projectNumber: "p0001" });
+  expect(opSame.created).toBe(false);
+
+  // 4 or more digits accepted, stored canonical.
+  const long = store.createOrGetNewProject(anders, { topic: "长编号", projectNumber: "p00001" }, board);
+  expect(long.project.projectNumber).toBe("P00001");
+
+  for (const topic of ["采购＃测试", "采购:测试", "采购：测试", "采购\u200b测试", "采购\ufeff测试", "采购\u3164测试", "采购\n测试"]) {
+    expect(() => validateNewProjectInput({ topic, projectNumber: "P0020" })).toThrow(/INVALID_PROJECT/);
+  }
+  expect(validateNewProjectInput({ topic: "  采购  ", projectNumber: " p0021 " })).toEqual({
+    topic: "采购",
+    projectNumber: "P0021",
+  });
+});
+
+test("createOrGetNewProject rejects caller-built or inactive members with FORBIDDEN", () => {
+  const dir = tempDir("nb25-fake-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  const store = IdentityStore.open(identityStorePath(dbPath), { boardPath: dbPath, adminSubs: ["sub-anders"] });
+  cleanups.push(() => store.close());
+  const anders = store.upsertFromOidc({ sub: "sub-anders", email: "a@example.com", name: "Anders" });
+  const fake = { ...anders, memberId: "m-fake-not-in-db", logtoSub: "fake-sub" };
+  const before = store.listNewProjects().length;
+  try {
+    store.createOrGetNewProject(fake, { topic: "伪造对象", projectNumber: "P0003" }, board);
+    throw Error("expected FORBIDDEN");
+  } catch (err) {
+    expect((err as IdentityError).code).toBe("FORBIDDEN");
+  }
+  const bob = store.upsertFromOidc({ sub: "sub-bob", email: "b@example.com", name: "Bob" });
+  store.disableMember(anders.memberId, bob.memberId);
+  try {
+    store.createOrGetNewProject({ ...bob, status: "active" }, { topic: "停用成员", projectNumber: "P0004" }, board);
+    throw Error("expected FORBIDDEN");
+  } catch (err) {
+    expect((err as IdentityError).code).toBe("FORBIDDEN");
+  }
+  expect(store.listNewProjects().length).toBe(before);
+});
+
+test("sanitizeReturnTo rejects open-redirect forms and keeps same-origin paths", async () => {
+  const { sanitizeReturnTo } = await import("../src/oidc");
+  const origin = "https://board.example.com";
+  for (const bad of [
+    "/\\evil.example",
+    "/%5Cevil",
+    "/%5cevil.example",
+    "//evil",
+    "https://evil",
+    "/\t/evil",
+    "/\\t/evil",
+    "/ok\r\nX: 1",
+  ]) {
+    const out = sanitizeReturnTo(bad, origin);
+    expect(out).toBe("/");
+    expect(new URL(out, origin).origin).toBe(origin);
+  }
+  expect(sanitizeReturnTo("/settings", origin)).toBe("/settings");
+  expect(sanitizeReturnTo("/settings?tab=avatar", origin)).toBe("/settings?tab=avatar");
 });
