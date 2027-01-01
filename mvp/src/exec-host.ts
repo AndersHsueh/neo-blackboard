@@ -36,6 +36,7 @@ import {
   loadRuntimeConfig,
   validateRuntimeSettingsDir,
   type DeliverableHandler,
+  type DeliverableReviewsProvider,
   type RuntimeActorFactory,
   type RuntimeConfig,
 } from "./runtime-config";
@@ -282,6 +283,8 @@ export interface ExecHostOptions {
   actorFactory?: RuntimeActorFactory;
   /** Optional deliverable handler hook invoked after each dynamic worker turn (OB4 G4). */
   onDeliverable?: DeliverableHandler;
+  /** Optional host-injected reviews forwarded to the deliverable handler. */
+  getDeliverableReviews?: DeliverableReviewsProvider;
 }
 
 /** @internal Test-only knobs; never exposed on the public CLI. */
@@ -325,6 +328,7 @@ export class ExecHost {
   private readonly runtimeConfig?: RuntimeConfig;
   private readonly actorFactory?: RuntimeActorFactory;
   private readonly onDeliverable?: DeliverableHandler;
+  private readonly getDeliverableReviews?: DeliverableReviewsProvider;
   private readonly agentScanMs: number;
   private readonly staticAgents = new Set<string>();
   private readonly dynamicAgents = new Map<
@@ -361,6 +365,7 @@ export class ExecHost {
       (options.runtimeConfigPath ? loadRuntimeConfig(options.runtimeConfigPath) : undefined);
     this.actorFactory = options.actorFactory;
     this.onDeliverable = options.onDeliverable;
+    this.getDeliverableReviews = options.getDeliverableReviews;
     const conc =
       options.maxConcurrency ??
       this.runtimeConfig?.limits?.maxConcurrency ??
@@ -1254,6 +1259,7 @@ export class ExecHost {
           runtimeConfig: rc,
           actor,
           onDeliverable: this.onDeliverable,
+          getDeliverableReviews: this.getDeliverableReviews,
           onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
         });
         const cfg: ExecAgentConfig = {

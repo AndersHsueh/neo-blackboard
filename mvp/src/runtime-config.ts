@@ -31,10 +31,15 @@ export interface RuntimeRoleConfig {
   mode?: "managed" | "resident";
 }
 
+export const DEFAULT_DEPLOY_MAX_TOTAL_BYTES = 1_048_576;
+export const MAX_DEPLOY_MAX_TOTAL_BYTES = 16_777_216;
+
 export interface RuntimeDeployConfig {
   dir: string;
   allowedFiles: string[];
   maxBytes: number;
+  /** Maximum total deployment size in bytes. Defaults to 1 MiB; at most 16 MiB. */
+  maxTotalBytes?: number;
   checkUrl?: string;
   expectedText?: string;
 }
@@ -89,6 +94,14 @@ export interface RuntimeActorContext {
 /** Extension point for OB4 (G4 bwrap sandbox & workspace tools) and tests. */
 export type RuntimeActorFactory = (ctx: RuntimeActorContext) => RuntimeActorLike;
 
+/** Review conclusion for one deliverable. Injected by the host or OB4. */
+export interface DeliverableReview {
+  verdict: "pass" | "reject";
+  reviewer: string;
+  /** Review time in milliseconds since the Unix epoch. */
+  at: number;
+}
+
 /** Context passed to DeliverableHandler after a worker produces a turn answer. */
 export interface DeliverableContext {
   board: Board;
@@ -101,7 +114,13 @@ export interface DeliverableContext {
   input: Input;
   answer: string;
   deploy?: RuntimeDeployConfig;
+  reviews?: DeliverableReview[];
 }
+
+/** Optional host-injected review provider for the current deliverable. */
+export type DeliverableReviewsProvider = (
+  context: Readonly<Omit<DeliverableContext, "reviews">>,
+) => DeliverableReview[] | undefined | Promise<DeliverableReview[] | undefined>;
 
 /** Extension point for OB4 (G4 deliverable validation & host deployment). */
 export type DeliverableHandler = (ctx: DeliverableContext) => Promise<void> | void;
@@ -128,7 +147,7 @@ const ALLOWED_ROLE_KEYS = new Set([
 
 const ALLOWED_SUB_KEYS = new Set(["name", "topic", "type", "from"]);
 
-const ALLOWED_DEPLOY_KEYS = new Set(["dir", "allowedFiles", "maxBytes", "checkUrl", "expectedText"]);
+const ALLOWED_DEPLOY_KEYS = new Set(["dir", "allowedFiles", "maxBytes", "maxTotalBytes", "checkUrl", "expectedText"]);
 
 const ALLOWED_LIMIT_KEYS = new Set(["maxConcurrency", "workerIdleMs", "scanIntervalMs"]);
 
@@ -429,7 +448,19 @@ function normalizeDeploy(raw: unknown, baseDir: string): RuntimeDeployConfig {
     return fn;
   });
   const maxBytes = positiveInt(obj.maxBytes, "deploy.maxBytes");
-  const deploy: RuntimeDeployConfig = { dir, allowedFiles, maxBytes };
+  const maxTotalBytes = obj.maxTotalBytes === undefined ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES : obj.maxTotalBytes;
+  if (
+    typeof maxTotalBytes !== "number" ||
+    !Number.isSafeInteger(maxTotalBytes) ||
+    maxTotalBytes < 1 ||
+    maxTotalBytes > MAX_DEPLOY_MAX_TOTAL_BYTES
+  ) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "deploy.maxTotalBytes must be a positive integer no greater than 16777216",
+    );
+  }
+  const deploy: RuntimeDeployConfig = { dir, allowedFiles, maxBytes, maxTotalBytes };
   if (obj.checkUrl !== undefined) {
     const u = nonEmptyString(obj.checkUrl, "deploy.checkUrl");
     let parsed: URL;

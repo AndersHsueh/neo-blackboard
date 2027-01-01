@@ -30,6 +30,8 @@ import {
   normalizeRuntimeConfig,
   validateRuntimeSettingsDir,
   type DeliverableContext,
+  type DeliverableReview,
+  type DeliverableReviewsProvider,
   type RuntimeActorLike,
   type RuntimeConfig,
 } from "../src/runtime-config";
@@ -1291,3 +1293,107 @@ test("#33 runtime config rejects setuid, setgid, sticky bits, and hard links", (
   rmSync(hard);
   expect(loadRuntimeConfig(file).org).toBe("acme");
 });
+
+test("#33 deploy config defaults maxTotalBytes to 1 MiB and accepts positive integers up to 16 MiB", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const file = writeConfigFile(dir, "runtime.json", cfg);
+  expect(loadRuntimeConfig(file).deploy?.maxTotalBytes).toBe(1048576);
+  expect(normalizeRuntimeConfig(cfg).deploy?.maxTotalBytes).toBe(1048576);
+  for (const maxTotalBytes of [1, 1048576, 16777216]) {
+    const next = writeConfigFile(dir, "runtime.json", { ...cfg, deploy: { ...cfg.deploy, maxTotalBytes } });
+    expect(loadRuntimeConfig(next).deploy?.maxTotalBytes).toBe(maxTotalBytes);
+  }
+});
+
+test("#33 deploy config rejects invalid maxTotalBytes with a fixed error", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const invalid: unknown[] = [
+    0, -1, 1.5, 16777217, "1048576", "UNRELATED_FRAGMENT_7331", null, true, [], {}, NaN, Infinity,
+  ];
+  for (const maxTotalBytes of invalid) {
+    const input = { ...cfg, deploy: { ...cfg.deploy, maxTotalBytes } };
+    const message = errorText(() => normalizeRuntimeConfig(input));
+    expect(message).toBe(
+      "INVALID_CONTRACT: deploy.maxTotalBytes must be a positive integer no greater than 16777216",
+    );
+    expect(message).not.toContain("UNRELATED_FRAGMENT_7331");
+    const file = writeConfigFile(dir, "runtime.json", input);
+    expect(errorText(() => loadRuntimeConfig(file))).toBe(message);
+  }
+});
+
+async function collectExtensionDeliverable(
+  provider?: DeliverableReviewsProvider,
+  programmaticDefaults = false,
+): Promise<DeliverableContext> {
+  const { dir, cfg } = securityConfigFixture();
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker" });
+  board.register({ agent: "boss", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker", "maker1");
+  board.close();
+
+  const runtimeConfig = normalizeRuntimeConfig(cfg);
+  if (programmaticDefaults && runtimeConfig.deploy) {
+    delete runtimeConfig.deploy.maxTotalBytes;
+  }
+  const received: DeliverableContext[] = [];
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 50,
+    runtimeConfig,
+    actorFactory: (): RuntimeActorLike => ({
+      async send() {
+        return "delivered";
+      },
+      close() {},
+    }),
+    onDeliverable: (ctx) => {
+      received.push(ctx);
+    },
+    ...(provider ? { getDeliverableReviews: provider } : {}),
+  });
+  host.start();
+  try {
+    const b = host.boardHandle();
+    b.publish("boss", { topic: "room", type: "task", summary: "deliver" }, "deliver-1");
+    await waitFor(() => received.length === 1);
+    return received[0]!;
+  } finally {
+    await host.stop();
+  }
+}
+
+test("#33 DeliverableContext forwards host-injected reviews and leaves absent reviews undefined", async () => {
+  const reviews: DeliverableReview[] = [
+    { verdict: "reject", reviewer: "qa1", at: 1_800_000_000_000 },
+    { verdict: "pass", reviewer: "qa2", at: 1_800_000_001_000 },
+  ];
+  let requested = 0;
+  const forwarded = await collectExtensionDeliverable(async (ctx) => {
+    requested++;
+    expect(ctx.agent).toBe("maker1");
+    expect(ctx.answer).toBe("delivered");
+    return reviews;
+  });
+  expect(requested).toBe(1);
+  expect(forwarded.reviews).toEqual(reviews);
+  expect(forwarded.reviews).toBe(reviews);
+  expect(forwarded.deploy?.maxTotalBytes).toBe(1048576);
+
+  const absent = await collectExtensionDeliverable(undefined, true);
+  expect(absent.reviews).toBeUndefined();
+  expect(absent.deploy?.maxTotalBytes).toBe(1048576);
+
+  const undefinedResult = await collectExtensionDeliverable(() => undefined);
+  expect(undefinedResult.reviews).toBeUndefined();
+
+  const empty = await collectExtensionDeliverable(() => []);
+  expect(empty.reviews).toEqual([]);
+}, 30_000);

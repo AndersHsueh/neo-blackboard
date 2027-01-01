@@ -3,8 +3,11 @@ import { resolve, sep } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
+import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
 import type {
+  DeliverableContext,
   DeliverableHandler,
+  DeliverableReviewsProvider,
   RuntimeActorLike,
   RuntimeConfig,
   RuntimeRoleConfig,
@@ -121,6 +124,7 @@ export interface RuntimeHandlerOptions {
   runtimeConfig: RuntimeConfig;
   actor: RuntimeActorLike;
   onDeliverable?: DeliverableHandler;
+  getDeliverableReviews?: DeliverableReviewsProvider;
   onWorkerStartError?: (error: unknown) => void;
 }
 
@@ -170,7 +174,8 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
         : trimmed || "(empty response)";
 
     if (opts.onDeliverable) {
-      await opts.onDeliverable({
+      const configuredDeploy = opts.runtimeConfig.deploy;
+      const deliverable: DeliverableContext = {
         board: opts.board,
         project: opts.project,
         org: opts.org,
@@ -180,8 +185,19 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
         workspaceDir: opts.workspaceDir,
         input,
         answer: trimmed,
-        deploy: opts.runtimeConfig.deploy,
-      });
+        deploy:
+          configuredDeploy === undefined
+            ? undefined
+            : {
+                ...configuredDeploy,
+                maxTotalBytes: configuredDeploy.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
+              },
+      };
+      if (opts.getDeliverableReviews) {
+        const reviews = await opts.getDeliverableReviews(deliverable);
+        if (reviews !== undefined) deliverable.reviews = reviews;
+      }
+      await opts.onDeliverable(deliverable);
     }
 
     return {
