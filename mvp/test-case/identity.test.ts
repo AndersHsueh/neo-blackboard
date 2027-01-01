@@ -20,6 +20,7 @@ import {
   validateAvatarBytes,
   validateNewProjectInput,
   isNewProjectPayload,
+  parseNewProjectText,
 } from "../src/identity";
 import { formatMemberDisplayName, validateHumanDisplayName } from "../src/member-labels";
 
@@ -647,9 +648,13 @@ test("project number canonical form: lowercase and full-width p conflict with ex
   const opSame = store.createOrGetNewProjectAsOperator(board, "studio", "bridge", { topic: "闲鱼倒卖", projectNumber: "p0001" });
   expect(opSame.created).toBe(false);
 
-  // 4 or more digits accepted, stored canonical.
-  const long = store.createOrGetNewProject(anders, { topic: "长编号", projectNumber: "p00001" }, board);
-  expect(long.project.projectNumber).toBe("P00001");
+  // Leading zeros are folded: p00001 is the same number as P0001 and conflicts with a different topic.
+  try {
+    store.createOrGetNewProject(anders, { topic: "长编号", projectNumber: "p00001" }, board);
+    throw Error("expected conflict for p00001");
+  } catch (err) {
+    expect((err as IdentityError).code).toBe("PROJECT_NUMBER_CONFLICT");
+  }
 
   for (const topic of ["采购＃测试", "采购:测试", "采购：测试", "采购\u200b测试", "采购\ufeff测试", "采购\u3164测试", "采购\n测试"]) {
     expect(() => validateNewProjectInput({ topic, projectNumber: "P0020" })).toThrow(/INVALID_PROJECT/);
@@ -704,4 +709,235 @@ test("sanitizeReturnTo rejects open-redirect forms and keeps same-origin paths",
   }
   expect(sanitizeReturnTo("/settings", origin)).toBe("/settings");
   expect(sanitizeReturnTo("/settings?tab=avatar", origin)).toBe("/settings?tab=avatar");
+});
+
+test("OR1 r2 bypass variants are rejected on publish, reply, API, ClientGateway and ingestExternalEvent, and nothing is written", async () => {
+  const dir = tempDir("nb25-r3-bypass-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  board.contracts.createOrganization({
+    v: 2,
+    project: board.project,
+    org: "studio",
+    by: "bridge",
+    roles: { lead: ["dispatch", "submit"] },
+  });
+  board.register({ agent: "agent-1", read: ["room"], publish: ["room"] });
+  board.register({ agent: "gateway", read: ["external"], publish: ["external"] });
+  const parent = board.publish("agent-1", { topic: "room", type: "news", summary: "普通讨论" }, "parent-1");
+
+  const membership = new Membership(board, "studio", "bridge");
+  const registry = new ClientRegistry(board, membership);
+  const topics = ["room", "new-project", "NEW-PROJECT"];
+  await registry.registerExternalMember("bridge", { employee: "ext1", labels: ["决策"], read: topics, publish: topics });
+  const inv = registry.createInvite("bridge", { employee: "ext1", role: "lead", name: "Ext", read: topics, publish: topics });
+  const joined = registry.redeemInvite(inv.token, { channel: "network" });
+  const proto = new ClientProtocol({ board, membership, registry });
+  const auth = registry.authenticate(joined.token);
+  const gw = new ClientGateway({ board, membership, registry, port: 0, manualWebhook: true });
+  cleanups.push(() => gw.close());
+  const addr = await gw.start();
+
+  const secret = "s3cret-s3cret-s3cret";
+  process.env.NB25_R3_EXT_SECRET = secret;
+  board.registerExternalSource({
+    source: "market-api",
+    project: "shop",
+    secretRef: "env:NB25_R3_EXT_SECRET",
+    agent: "gateway",
+    topic: "external",
+    types: ["inquiry", "project.new"],
+  });
+  const { signExternalEvent } = await import("../src/external");
+  let extN = 0;
+  const ingest = (type: string, payload: string) => {
+    extN++;
+    const ev = { source: "market-api", project: "shop", id: "e-" + extN, type, payload, sentAt: Date.now() };
+    return board.ingestExternalEvent(signExternalEvent(secret, ev) as any, ev.sentAt);
+  };
+
+  const cases: [string, { topic: string; type: string; summary: string }][] = [
+    // traditional and mixed traditional/simplified
+    ["trad_full", { topic: "room", type: "note", summary: "#新項目# #採購# #項目編號:P0001#" }],
+    ["trad_xiang_only", { topic: "room", type: "note", summary: "#新項目#" }],
+    ["trad_bian_hao", { topic: "room", type: "note", summary: "#項目編號:P0001#" }],
+    ["mixed_bianhao", { topic: "room", type: "note", summary: "#项目编號:P0001#" }],
+    ["fullwidth_trad", { topic: "room", type: "note", summary: "＃新項目＃" }],
+    ["zwsp_trad", { topic: "room", type: "note", summary: "#新\u200b項目#" }],
+    ["braille_trad", { topic: "room", type: "note", summary: "#新\u2800項目#" }],
+    ["trad_reply_form", { topic: "room", type: "note", summary: "#新項目# #項目編號:P0001#" }],
+    // default ignorable
+    ["cgj_U034F", { topic: "room", type: "note", summary: "#新\u034f项目#" }],
+    ["vs16_UFE0F", { topic: "room", type: "note", summary: "#新\ufe0f项目#" }],
+    ["vs15_UFE0E", { topic: "room", type: "note", summary: "#新项目\ufe0e#" }],
+    ["vs_supplement_E0100", { topic: "room", type: "note", summary: "#新项目\u{e0100}#" }],
+    ["mongolian_fvs_U180B", { topic: "room", type: "note", summary: "#新\u180b项目#" }],
+    ["khmer_U17B4", { topic: "room", type: "note", summary: "#新\u17b4项目#" }],
+    ["khmer_U17B5", { topic: "room", type: "note", summary: "#新\u17b5项目#" }],
+    ["keycap_on_hash", { topic: "room", type: "note", summary: "#\ufe0f新项目#\ufe0f" }],
+    // combining marks
+    ["combining_on_hash", { topic: "room", type: "note", summary: "#\u0301新项目#\u0301" }],
+    ["combining_grave_hash", { topic: "room", type: "note", summary: "#\u0300新项目#" }],
+    // braille blank and other blank-looking characters
+    ["braille_U2800", { topic: "room", type: "note", summary: "#新\u2800项目#" }],
+    ["musical_U1D159", { topic: "room", type: "note", summary: "#新\u{1d159}项目#" }],
+    ["egypt_U13441", { topic: "room", type: "note", summary: "#新\u{13441}项目#" }],
+    ["egypt_U13442", { topic: "room", type: "note", summary: "#新\u{13442}项目#" }],
+    // look-alike # and :
+    ["hash_U266F", { topic: "room", type: "note", summary: "\u266f新项目\u266f \u266f采购\u266f \u266f项目编号:P0001\u266f" }],
+    ["hash_U22D5", { topic: "room", type: "note", summary: "\u22d5新项目\u22d5" }],
+    ["hash_UFE5F", { topic: "room", type: "note", summary: "\ufe5f新项目\ufe5f" }],
+    ["colon_U2236", { topic: "room", type: "note", summary: "#项目编号\u2236P0001#" }],
+    ["colon_UA789", { topic: "room", type: "note", summary: "#项目编号\ua789P0001#" }],
+    ["colon_UFE30", { topic: "room", type: "note", summary: "#项目编号\ufe30P0001#" }],
+    ["colon_U02D0", { topic: "room", type: "note", summary: "#项目编号\u02d0P0001#" }],
+    ["colon_UFE55", { topic: "room", type: "note", summary: "#项目编号\ufe55P0001#" }],
+    // HTML entities and Markdown escapes
+    ["html_decimal", { topic: "room", type: "note", summary: "&#35;新项目&#35; &#35;采购&#35; &#35;项目编号:P0001&#35;" }],
+    ["html_hex", { topic: "room", type: "note", summary: "&#x23;新项目&#x23;" }],
+    ["html_named", { topic: "room", type: "note", summary: "&num;新项目&num; &num;项目编号&colon;P0001&num;" }],
+    ["html_double", { topic: "room", type: "note", summary: "&amp;#35;新项目&amp;#35;" }],
+    ["md_escape", { topic: "room", type: "note", summary: "\\#新项目\\#" }],
+    ["md_escape_colon", { topic: "room", type: "note", summary: "#项目编号\\:P0001#" }],
+    // earlier round variants stay blocked
+    ["fullwidth_hash", { topic: "room", type: "note", summary: "＃新项目＃ ＃采购＃ ＃项目编号:P0001＃" }],
+    ["space_in_tag", { topic: "room", type: "note", summary: "#新 项目# #采购# #项目编号:P0001#" }],
+    ["partial_only_tag", { topic: "room", type: "note", summary: "讨论一下 #新项目# 流程" }],
+  ];
+
+  let i = 0;
+  for (const [label, c] of cases) {
+    i++;
+    expect(isNewProjectPayload(c.topic, c.type, c.summary), label).toBe(true);
+    const before = board.history().length;
+    expect(() => board.publish("agent-1", c, "bp-" + i), label).toThrow(/FORBIDDEN/);
+    expect(() => board.reply("agent-1", parent.id, c, "br-" + i), label).toThrow(/FORBIDDEN/);
+    expect(
+      () =>
+        proto.dispatchAuthenticated(auth, joined.token, "publish", { v: 1, id: "a" + i, op: "publish", ...c, key: "ap-" + i }, "network"),
+      label,
+    ).toThrow(/FORBIDDEN/);
+    expect(
+      () =>
+        proto.dispatchAuthenticated(
+          auth,
+          joined.token,
+          "reply",
+          { v: 1, id: "r" + i, op: "reply", parent: parent.id, ...c, key: "ar-" + i },
+          "network",
+        ),
+      label,
+    ).toThrow(/FORBIDDEN/);
+    for (const body of [
+      { v: 1, id: "g" + i, op: "publish", ...c, key: "gp-" + i },
+      { v: 1, id: "gr" + i, op: "reply", parent: parent.id, ...c, key: "grp-" + i },
+    ]) {
+      const res = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+        method: "POST",
+        headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const jb = (await res.json()) as { ok: boolean; error?: { code: string } };
+      expect(jb.ok, label).toBe(false);
+      expect(jb.error?.code, label).toBe("FORBIDDEN");
+    }
+    expect(() => ingest("inquiry", c.summary), label).toThrow(/FORBIDDEN/);
+    if (c.topic !== "room") expect(() => ingest("inquiry", c.topic), label).toThrow(/FORBIDDEN/);
+    expect(board.history().length, label).toBe(before);
+  }
+  // A topic that is itself the traditional marker: board publish/reply reject it with FORBIDDEN;
+  // the API/gateway reject "#新項目#" earlier as an invalid topic identifier. Either way nothing is written.
+  {
+    const c = { topic: "#新項目#", type: "note", summary: "hello" };
+    expect(isNewProjectPayload(c.topic, c.type, c.summary)).toBe(true);
+    const before = board.history().length;
+    expect(() => board.publish("agent-1", c, "bp-trad-topic")).toThrow(/FORBIDDEN/);
+    expect(() => board.reply("agent-1", parent.id, c, "br-trad-topic")).toThrow(/FORBIDDEN/);
+    for (const body of [
+      { v: 1, id: "gt", op: "publish", ...c, key: "gp-trad-topic" },
+      { v: 1, id: "gtr", op: "reply", parent: parent.id, ...c, key: "grp-trad-topic" },
+    ]) {
+      const res = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+        method: "POST",
+        headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const jb = (await res.json()) as { ok: boolean };
+      expect(jb.ok).toBe(false);
+    }
+    expect(() => ingest("inquiry", c.topic)).toThrow(/FORBIDDEN/);
+    expect(board.history().length).toBe(before);
+  }
+
+  // External event whose type names a new project.
+  const beforeType = board.history().length;
+  expect(() => ingest("project.new", "hello")).toThrow(/FORBIDDEN/);
+  expect(board.history().length).toBe(beforeType);
+
+  // Plain text 「新项目」, 「项目编号:」 without #, and 【新项目】 are allowed on every entry.
+  const allowed = ["新项目 讨论", "我们下周讨论新项目的排期", "项目编号:P0001 已确认", "【新项目】 【项目编号:P0001】", "#讨论# 新项目 #排期#"];
+  let k = 0;
+  for (const summary of allowed) {
+    k++;
+    expect(isNewProjectPayload("room", "news", summary), summary).toBe(false);
+    const before = board.history().length;
+    board.publish("agent-1", { topic: "room", type: "news", summary }, "ok-p-" + k);
+    board.reply("agent-1", parent.id, { topic: "room", type: "news", summary }, "ok-r-" + k);
+    proto.dispatchAuthenticated(
+      auth,
+      joined.token,
+      "publish",
+      { v: 1, id: "ok" + k, op: "publish", topic: "room", type: "news", summary, key: "ok-a-" + k },
+      "network",
+    );
+    const res = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+      method: "POST",
+      headers: { authorization: "Bearer " + joined.token, "content-type": "application/json" },
+      body: JSON.stringify({ v: 1, id: "okg" + k, op: "publish", topic: "room", type: "news", summary, key: "ok-g-" + k }),
+    });
+    expect(((await res.json()) as { ok: boolean }).ok, summary).toBe(true);
+    ingest("inquiry", summary);
+    expect(board.history().length, summary).toBe(before + 5);
+  }
+  expect(existsSync(dbPath)).toBe(true);
+});
+
+test("project numbers: leading zeros fold to the same number; superscript and non ASCII/full-width digits are rejected", () => {
+  const dir = tempDir("nb25-r3-num-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  const store = IdentityStore.open(identityStorePath(dbPath), { boardPath: dbPath, adminSubs: ["sub-anders"] });
+  cleanups.push(() => store.close());
+  const anders = store.upsertFromOidc({ sub: "sub-anders", email: "a@example.com", name: "Anders" });
+  board.contracts.createOrganization({ v: 2, project: board.project, org: "studio", by: "bridge", roles: { worker: ["submit"] } });
+
+  const first = store.createOrGetNewProject(anders, { topic: "闲鱼倒卖", projectNumber: "P0001" }, board);
+  expect(first.project.projectNumber).toBe("P0001");
+  for (const num of ["P00001", "p000001", "Ｐ００００１"]) {
+    const same = store.createOrGetNewProject(anders, { topic: "闲鱼倒卖", projectNumber: num }, board);
+    expect(same.created, num).toBe(false);
+    expect(same.project.projectNumber, num).toBe("P0001");
+    try {
+      store.createOrGetNewProject(anders, { topic: "另一个主题", projectNumber: num }, board);
+      throw Error("expected conflict for " + num);
+    } catch (err) {
+      expect((err as IdentityError).code, num).toBe("PROJECT_NUMBER_CONFLICT");
+    }
+  }
+  try {
+    store.createOrGetNewProjectAsOperator(board, "studio", "bridge", { topic: "另一个主题", projectNumber: "P00001" });
+    throw Error("expected operator conflict");
+  } catch (err) {
+    expect((err as IdentityError).code).toBe("PROJECT_NUMBER_CONFLICT");
+  }
+  const five = store.createOrGetNewProject(anders, { topic: "五位", projectNumber: "P10000" }, board);
+  expect(five.project.projectNumber).toBe("P10000");
+
+  for (const num of ["P00\u00b9\u00b2", "P\u00b9\u00b2\u00b3\u2074", "P\u2460\u2461\u2462\u2463", "P\u0660\u0661\u0662\u0663", "P00\u200b01", "P 0001", "P-0001", "X0001"]) {
+    expect(() => validateNewProjectInput({ topic: "采购", projectNumber: num }), num).toThrow(/INVALID_PROJECT/);
+    const before = store.listNewProjects().length;
+    expect(() => store.createOrGetNewProject(anders, { topic: "采购", projectNumber: num }, board), num).toThrow(/INVALID_PROJECT/);
+    expect(store.listNewProjects().length, num).toBe(before);
+  }
+  expect(validateNewProjectInput({ topic: "采购", projectNumber: "p\uff10\uff10\uff10\uff12" }).projectNumber).toBe("P0002");
+  expect(() => parseNewProjectText("#新项目# #采购# #项目编号:P00\u00b9\u00b2#")).toThrow(/INVALID_PROJECT/);
+  expect(parseNewProjectText("#新项目# #采购# #项目编号:P00001#").projectNumber).toBe("P0001");
 });

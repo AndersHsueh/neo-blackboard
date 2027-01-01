@@ -677,3 +677,64 @@ test("avatar upload streams the body: over 256 KB without or with a lying Conten
   const ok = await put({ ...baseHeaders, "transfer-encoding": "chunked" }, [exact.subarray(0, 1000), exact.subarray(1000)]);
   expect(ok.status).toBe(200);
 });
+
+test("avatar 413 responses carry Connection: close and the server closes the connection", async () => {
+  const { appBase, oidcDouble } = setupApp();
+  const cb = await loginAs(appBase, oidcDouble, { sub: "sub-anders", email: "anders@example.com", name: "Anders" });
+  const cookie = extractCookies(cb).find((c) => c.startsWith("nb_session="))!.split(";")[0];
+  const me = (await (await fetch(appBase + "/api/me", { headers: { Cookie: cookie } })).json()) as any;
+  const port = Number(new URL(appBase).port);
+  const net = await import("node:net");
+  const big = new Uint8Array(256 * 1024 + 1);
+  big.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+
+  function raw(headers: string[], body: Buffer, chunked: boolean) {
+    return new Promise<{ status: number; connection: string; closed: boolean }>((resolve) => {
+      const sock = net.connect(port, "127.0.0.1");
+      let resp = "";
+      let closed = false;
+      const finish = () => {
+        const status = Number(/^HTTP\/1\.[01] (\d+)/.exec(resp)?.[1] ?? 0);
+        const connection = (/\r\nconnection:\s*([^\r\n]+)/i.exec(resp)?.[1] ?? "").trim().toLowerCase();
+        resolve({ status, connection, closed });
+        sock.destroy();
+      };
+      sock.on("connect", () => {
+        const h = [
+          "PUT /api/me/avatar HTTP/1.1",
+          "Host: 127.0.0.1:" + port,
+          "Cookie: " + cookie,
+          "Origin: " + appBase,
+          "X-CSRF-Token: " + me.csrfToken,
+          "Content-Type: image/png",
+          ...headers,
+          "",
+          "",
+        ].join("\r\n");
+        sock.write(h);
+        sock.write(body);
+        if (chunked) sock.write("0\r\n\r\n");
+        setTimeout(finish, 1500);
+      });
+      sock.on("data", (d) => (resp += d.toString("latin1")));
+      sock.on("close", () => {
+        closed = true;
+      });
+      sock.on("error", () => {});
+    });
+  }
+  const chunkedBody = Buffer.concat([
+    Buffer.from(big.byteLength.toString(16) + "\r\n"),
+    Buffer.from(big),
+    Buffer.from("\r\n"),
+  ]);
+  const chunked = await raw(["Transfer-Encoding: chunked"], chunkedBody, true);
+  expect(chunked.status).toBe(413);
+  expect(chunked.connection).toBe("close");
+  expect(chunked.closed).toBe(true);
+
+  const declared = await raw(["Content-Length: " + (256 * 1024 + 1)], Buffer.from(big), false);
+  expect(declared.status).toBe(413);
+  expect(declared.connection).toBe("close");
+  expect(declared.closed).toBe(true);
+});

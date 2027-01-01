@@ -4,6 +4,7 @@ import { BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand, type Store } from "./s
 import { append, name, normalizeResult, principal } from "./contracts";
 import type { ContractsV2 } from "./contracts-v2";
 import type { Fact } from "./types";
+import { isNewProjectPayload } from "./identity";
 
 export interface ExternalContractBinding {
   org: string;
@@ -307,6 +308,18 @@ function digestOf(type: string, canonicalPayload: string) {
  * publishing through the normal board outbox (and optional ContractsV2 dispatch).
  * The event ID is idempotent per project and source.
  */
+/** Check every string inside the payload as written (JSON canonical form escapes backslashes). */
+function payloadDeclaresNewProject(value: unknown, depth = 0): boolean {
+  if (depth > 16) return false;
+  if (typeof value === "string") return isNewProjectPayload(undefined, undefined, value);
+  if (Array.isArray(value)) return value.some((v) => payloadDeclaresNewProject(v, depth + 1));
+  if (value && typeof value === "object")
+    return Object.entries(value as Record<string, unknown>).some(
+      ([k, v]) => isNewProjectPayload(undefined, undefined, k) || payloadDeclaresNewProject(v, depth + 1),
+    );
+  return false;
+}
+
 export function ingest(
   s: Store,
   signed: SignedExternalEvent,
@@ -347,6 +360,10 @@ export function ingest(
   if (provided.length !== wanted.length || !timingSafeEqual(provided, wanted))
     throw Error("invalid signature");
   if (!config.types.includes(type)) throw Error("event type denied");
+
+  // Signed external events are agent-side input: same #新项目# guard as publish/reply.
+  if (isNewProjectPayload(config.topic, type, payload) || payloadDeclaresNewProject(signed.payload))
+    throw Error("FORBIDDEN: 只有已认证的人类成员可以发布 #新项目#");
 
   const digest = digestOf(type, payload);
   const existing = s.one<{ digest: string; fact: string }>(
