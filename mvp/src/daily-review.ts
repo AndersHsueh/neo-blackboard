@@ -491,6 +491,8 @@ export class DailyReview {
     nextCheckAt?: number;
     escalateTo?: string;
     evidence?: EvidenceRef[];
+    /** Sync path: never move an unresolved item's next_check_at earlier. */
+    keepLaterNextCheck?: boolean;
   }): OpenItemRecord {
     const now = this.clock();
     const sourceRef = nonEmpty(input.sourceRef, "sourceRef", 512);
@@ -501,6 +503,10 @@ export class DailyReview {
       .get(this.board.project, input.kind, sourceRef);
     if (existing) {
       if ((existing.state as string) === "resolved") return toOpenItem(existing);
+      const incomingCheck = input.nextCheckAt ?? input.deadline;
+      const storedCheck = existing.next_check_at as number;
+      // Sync must not pull an unresolved item's next check earlier (escalation postpones it by 1h).
+      const nextCheckAt = input.keepLaterNextCheck ? Math.max(storedCheck, incomingCheck) : incomingCheck;
       this.db
         .query(
           `UPDATE open_items SET subject=?, responsible_role=?, responsible_agent=?,
@@ -512,7 +518,7 @@ export class DailyReview {
           nonEmpty(input.responsibleRole, "responsibleRole", 64),
           input.responsibleAgent ?? null,
           input.deadline,
-          input.nextCheckAt ?? input.deadline,
+          nextCheckAt,
           input.escalateTo ?? (existing.escalate_to as string),
           JSON.stringify((input.evidence ?? JSON.parse(existing.evidence as string)) as EvidenceRef[]),
           now,
@@ -632,6 +638,78 @@ export class DailyReview {
     }));
   }
 
+  /**
+   * Project timezone used by daily reports: the timezone of the project's daily-report
+   * schedule. If there is no such schedule, fall back to reportTimezone (option, default Asia/Shanghai).
+   */
+  projectTimezone(): string {
+    try {
+      const rows = this.board.schedules();
+      const report = rows.find((row) => this.isDailyReportSchedule(row.id, row.result?.type));
+      if (report?.timezone) return report.timezone;
+    } catch {
+      // schedules unavailable
+    }
+    return this.reportTimezone;
+  }
+
+  /** Read goals and their GOPEN creation time without writing the goals database. */
+  private readGoalsReadOnly(): {
+    id: string;
+    state: string;
+    deadline: number;
+    objective: string;
+    creator: string;
+    createdAt: number | null;
+  }[] {
+    const db = openReadOnlyDatabase(this.goalsDbPath, { strict: true });
+    try {
+      db.exec("PRAGMA busy_timeout=" + this.busyTimeoutMs);
+      const hasGoals = db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goals'")
+        .get();
+      if (!hasGoals) return [];
+      const created = new Map<string, number>();
+      const hasCommands = db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goal_commands'")
+        .get();
+      if (hasCommands) {
+        const cmds = db
+          .query<{ command: string; at: number }, []>("SELECT command,at FROM goal_commands")
+          .all();
+        for (const c of cmds) {
+          const parts = c.command.trim().split(/\s+/);
+          if (parts[0]?.toUpperCase() !== "GOPEN" || !parts[1]) continue;
+          const prev = created.get(parts[1]);
+          if (prev === undefined || c.at < prev) created.set(parts[1], c.at);
+        }
+      }
+      const rows = db
+        .query<{ id: string; data: string }, []>("SELECT id,data FROM goals ORDER BY id")
+        .all();
+      return rows.map((row) => {
+        const g = JSON.parse(row.data) as {
+          id: string;
+          state: string;
+          deadline: number;
+          objective: string;
+          creator: string;
+        };
+        const id = g.id ?? row.id;
+        return {
+          id,
+          state: g.state,
+          deadline: g.deadline,
+          objective: g.objective,
+          creator: g.creator,
+          createdAt: created.get(id) ?? null,
+        };
+      });
+    } finally {
+      db.close();
+    }
+  }
+
   /** Pull open items from board/goals/owner-control/reviews sources (read-only). */
   syncOpenItemsFromSources(budget?: TickBudget): OpenItemRecord[] {
     const created: OpenItemRecord[] = [];
@@ -666,6 +744,7 @@ export class DailyReview {
             nextCheckAt: now,
             escalateTo: boss ?? "unresolved",
             evidence: [{ store: "board", table: "jobs", id: job.id }],
+            keepLaterNextCheck: true,
           }),
         );
       }
@@ -708,119 +787,84 @@ export class DailyReview {
             evidence: [
               { store: "board", table: "arrivals", id: String(j.id), note: j.workflow },
             ],
+            keepLaterNextCheck: true,
           }),
         );
       }
     }
 
-    // Commitments: unfinished ContractsV2 actions whose latest attempt lease is overdue.
-    // Persisted in board contract_actions / contract_attempts (schema v5+).
-    if (withinBudget() && this.board.schemaVersion >= 5) {
-      try {
-        const actions = store.all<{
-          org: string;
-          action: string;
-          task: string;
-          state: string;
-          created_at: number;
-          title: string | null;
-          role: string | null;
-          lease_until: number | null;
-          agent: string | null;
-          attempt_role: string | null;
-        }>(
-          `SELECT a.org,a.action,a.task,a.state,a.created_at,
-                  t.title AS title, t.role AS role,
-                  att.lease_until AS lease_until, att.agent AS agent, att.role AS attempt_role
-             FROM contract_actions a
-             LEFT JOIN contract_tasks t
-               ON t.project=a.project AND t.org=a.org AND t.task=a.task
-             LEFT JOIN contract_attempts att
-               ON att.project=a.project AND att.org=a.org AND att.action=a.action
-              AND att.attempt=a.attempts
-            WHERE a.project=? AND a.state IN ('dispatched','submitted')
-            ORDER BY a.created_at ASC, a.action ASC`,
-          this.board.project,
-        );
-        for (const row of actions) {
-          if (!withinBudget()) break;
-          const deadline = row.lease_until ?? row.created_at;
-          if (deadline > now) continue;
-          budget?.consume();
-          push(
-            this.upsertOpenItem({
-              kind: "commitment",
-              subject:
-                "未完成履约承诺 " +
-                (row.title ?? row.task) +
-                " action=" +
-                row.action +
-                " state=" +
-                row.state,
-              sourceRef: "commitment:" + row.org + ":" + row.action,
-              responsibleRole: row.attempt_role ?? row.role ?? managerRole,
-              responsibleAgent: row.agent ?? managerAgent,
-              deadline,
-              nextCheckAt: deadline,
-              escalateTo: boss ?? "unresolved",
-              evidence: [
-                { store: "board", table: "contract_actions", id: row.action, note: row.org },
-                ...(row.lease_until
-                  ? [
-                      {
-                        store: "board",
-                        table: "contract_attempts",
-                        id: row.action,
-                        note: "lease_until=" + row.lease_until,
-                      },
-                    ]
-                  : []),
-              ],
-            }),
-          );
-        }
-      } catch {
-        // contract tables unavailable
-      }
-    }
-
-    // Short goals overdue
+    // Goals: overdue unfinished goals. A goal whose span from creation to deadline
+    // crosses a project-timezone natural-day boundary is a commitment; otherwise it is
+    // an overdue short goal. Each goal is registered once, under exactly one kind.
     if (withinBudget() && existsSync(this.goalsDbPath)) {
       try {
-        const goals = new Goals(this.goalsDbPath, {
-          now: this.clock,
-          busyTimeoutMs: this.busyTimeoutMs,
-        });
-        try {
-          const rows = JSON.parse(goals.status()) as { id: string; state: string }[];
-          for (const row of rows) {
-            if (!withinBudget()) break;
-            if (row.state !== "ACTIVE" && row.state !== "BLOCKED") continue;
-            const detail = JSON.parse(goals.status(row.id)) as {
-              id: string;
-              deadline: number;
-              objective: string;
-              creator: string;
-              state: string;
-            };
-            if (detail.deadline > now) continue;
-            budget?.consume();
+        const loaded = this.readGoalsReadOnly();
+        const tz = this.projectTimezone();
+        const registered = this.db
+          .query<{ kind: string; source_ref: string }, [string]>(
+            "SELECT kind,source_ref FROM open_items WHERE project=? AND kind IN ('short_goal','commitment')",
+          )
+          .all(this.board.project);
+        const shortRefs = new Set(
+          registered.filter((r) => r.kind === "short_goal").map((r) => r.source_ref),
+        );
+        const commitRefs = new Set(
+          registered.filter((r) => r.kind === "commitment").map((r) => r.source_ref),
+        );
+        for (const g of loaded) {
+          if (!withinBudget()) break;
+          if (g.state !== "ACTIVE" && g.state !== "BLOCKED") continue;
+          if (g.deadline > now) continue;
+          const sourceRef = "goal:" + g.id;
+          const crossDay =
+            g.createdAt !== null &&
+            businessDateOf(g.createdAt, tz) !== businessDateOf(g.deadline, tz);
+          const alreadyShort = shortRefs.has(sourceRef);
+          const alreadyCommit = commitRefs.has(sourceRef);
+          // Already registered as an overdue short goal: never also register as a commitment.
+          const asCommitment = !alreadyShort && (alreadyCommit || crossDay);
+          budget?.consume();
+          if (asCommitment) {
+            push(
+              this.upsertOpenItem({
+                kind: "commitment",
+                subject: "跨天承诺逾期 " + g.id + " " + g.objective,
+                sourceRef,
+                responsibleRole: managerRole,
+                responsibleAgent: managerAgent ?? g.creator,
+                deadline: g.deadline,
+                nextCheckAt: g.deadline,
+                escalateTo: boss ?? "unresolved",
+                evidence: [
+                  { store: "goals.sqlite", table: "goals", id: g.id },
+                  {
+                    store: "goals.sqlite",
+                    table: "goal_commands",
+                    id: g.id,
+                    note: "createdAt=" + g.createdAt + ";timezone=" + tz,
+                  },
+                ],
+            keepLaterNextCheck: true,
+          }),
+            );
+            commitRefs.add(sourceRef);
+          } else {
             push(
               this.upsertOpenItem({
                 kind: "short_goal",
-                subject: "超期短目标 " + detail.id + " " + detail.objective,
-                sourceRef: "goal:" + detail.id,
+                subject: "超期短目标 " + g.id + " " + g.objective,
+                sourceRef,
                 responsibleRole: managerRole,
-                responsibleAgent: managerAgent ?? detail.creator,
-                deadline: detail.deadline,
-                nextCheckAt: detail.deadline,
+                responsibleAgent: managerAgent ?? g.creator,
+                deadline: g.deadline,
+                nextCheckAt: g.deadline,
                 escalateTo: boss ?? "unresolved",
-                evidence: [{ store: "goals.sqlite", table: "goals", id: detail.id }],
-              }),
+                evidence: [{ store: "goals.sqlite", table: "goals", id: g.id }],
+            keepLaterNextCheck: true,
+          }),
             );
+            shortRefs.add(sourceRef);
           }
-        } finally {
-          goals.close();
         }
       } catch {
         // goals unreadable
@@ -845,6 +889,7 @@ export class DailyReview {
             evidence: [
               { store: "owner-control.sqlite", table: "purchase_authorizations", id: auth.id },
             ],
+            keepLaterNextCheck: true,
           }),
         );
       }
@@ -890,7 +935,8 @@ export class DailyReview {
                       note: row.long_goal_id,
                     },
                   ],
-                }),
+            keepLaterNextCheck: true,
+          }),
               );
             }
           }

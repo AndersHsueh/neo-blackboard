@@ -211,16 +211,23 @@ test("A1: activity after the deadline does not count; manager still absent", () 
   }
 });
 
-test("auto-register join_wait and commitment from sources without manual upsert", () => {
+function openGoal(dir: string, id: string, objective: string, createdAt: number, durationMs: number) {
+  const goals = new Goals(join(dir, "goals.sqlite"), { now: () => createdAt });
+  try {
+    goals.command("boss", "GOPEN " + id + " " + objective, "gopen:" + id, { durationMs });
+  } finally {
+    goals.close();
+  }
+}
+
+test("auto-register join_wait and cross-day commitment from sources without manual upsert", () => {
   const dir = mkDir("nb16-auto-");
-  // Short lease so commitment becomes overdue quickly
   const dbPath = makeMigratedDb(dir, 10, "shop");
   let now = Date.now();
   const board = new Board(dbPath, "shop", { contractLeaseMs: 50, now: () => now });
-  const review = openReview(board, dir, () => now, { joinWaitMs: 0 });
+  const review = openReview(board, dir, () => now, { joinWaitMs: 0, reportTimezone: "Asia/Shanghai" });
   try {
     const mgr = setupOrgOn(board);
-    // --- join_wait source ---
     board.subscribe({
       agent: "buyer1",
       name: "both",
@@ -231,31 +238,65 @@ test("auto-register join_wait and commitment from sources without manual upsert"
     });
     board.publish("mgr1", { topic: "x", type: "msg", summary: "only one leg" }, "j1");
     board.dispatch();
-    now = Date.now(); // clock must be >= event.createdAt (wall clock)
-    // waitMs=0 => immediately overdue once the partial arrival is recorded
+    now = Date.now();
     review.syncOpenItemsFromSources();
     const joins = review.listOpenItems().filter((i) => i.kind === "join_wait");
     expect(joins.length).toBeGreaterThanOrEqual(1);
     expect(joins[0].sourceRef.startsWith("join:")).toBe(true);
 
-    // --- commitment source: dispatched action with expired lease ---
+    // Cross-day commitment: created 2027-01-05 10:00 BJ, deadline 2027-01-06 10:00 BJ.
+    const created = bj(2027, 1, 5, 10, 0);
+    openGoal(dir, "commit-cross", "跨天补货承诺", created, 24 * 3_600_000);
+    now = bj(2027, 1, 6, 11, 0);
+    review.syncOpenItemsFromSources();
+    const commits = review.listOpenItems().filter((i) => i.kind === "commitment");
+    expect(commits.some((c) => c.sourceRef === "goal:commit-cross")).toBe(true);
+    expect(commits.find((c) => c.sourceRef === "goal:commit-cross")!.subject).toContain("跨天补货承诺");
+    expect(
+      review.listOpenItems().some((i) => i.kind === "short_goal" && i.sourceRef === "goal:commit-cross"),
+    ).toBe(false);
+
+    // Lease expiry of a dispatched action is not a commitment, and a goal before its deadline is not registered.
     board.contracts.dispatch({
       v: 2,
       project: "shop",
       org: "store",
       actor: { agent: "mgr1", role: "manager", generation: mgr.generation },
-      action: "act-commit-1",
-      task: "task-commit-1",
-      title: "跨天补货承诺",
+      action: "act-lease-1",
+      task: "task-lease-1",
+      title: "租约到期不是承诺",
       role: "manager",
     });
-    now = Date.now() + 200; // past 50ms lease (and >= event timestamps)
+    openGoal(dir, "future-goal", "尚未到期目标", bj(2027, 1, 6, 10, 30), 6 * 3_600_000);
+    now = bj(2027, 1, 6, 11, 0) + 200;
     review.syncOpenItemsFromSources();
-    const commits = review.listOpenItems().filter((i) => i.kind === "commitment");
-    expect(commits.some((c) => c.sourceRef === "commitment:store:act-commit-1")).toBe(true);
-    expect(commits.find((c) => c.sourceRef === "commitment:store:act-commit-1")!.subject).toContain(
-      "跨天补货承诺",
-    );
+    const afterLease = review.listOpenItems();
+    expect(afterLease.some((i) => i.sourceRef.includes("act-lease-1"))).toBe(false);
+    expect(afterLease.some((i) => i.sourceRef === "goal:future-goal")).toBe(false);
+    expect(afterLease.filter((i) => i.kind === "commitment").map((i) => i.sourceRef)).toEqual([
+      "goal:commit-cross",
+    ]);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("same-day overdue goal is a short goal and is not also registered as a commitment", () => {
+  const dir = mkDir("nb16-short-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const created = bj(2027, 1, 5, 10, 0);
+  const now = bj(2027, 1, 5, 12, 0);
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now, { reportTimezone: "Asia/Shanghai" });
+  try {
+    setupOrgOn(board);
+    openGoal(dir, "short-1", "当天短目标", created, 3_600_000);
+    review.syncOpenItemsFromSources();
+    review.syncOpenItemsFromSources();
+    const items = review.listOpenItems().filter((i) => i.sourceRef === "goal:short-1");
+    expect(items).toHaveLength(1);
+    expect(items[0].kind).toBe("short_goal");
   } finally {
     review.close();
     board.close();
@@ -636,40 +677,95 @@ test("business day uses project timezone natural day of planned_at", () => {
 test("tick budget stops mid-way and does not reprocess completed units next tick", () => {
   const dir = mkDir("nb16-budget-");
   const dbPath = makeMigratedDb(dir, 10, "shop");
-  let now = Date.now();
-  const board = new Board(dbPath, "shop", { contractLeaseMs: 10, now: () => now });
+  const created = bj(2027, 1, 5, 10, 0);
+  const now = bj(2027, 1, 6, 12, 0);
+  const board = new Board(dbPath, "shop");
   const review = openReview(board, dir, () => now, { joinWaitMs: 0 });
   try {
-    const mgr = setupOrgOn(board);
-    // Create several overdue commitments
+    setupOrgOn(board);
     for (let i = 0; i < 5; i++) {
-      board.contracts.dispatch({
-        v: 2,
-        project: "shop",
-        org: "store",
-        actor: { agent: "mgr1", role: "manager", generation: mgr.generation },
-        action: "act-b-" + i,
-        task: "task-b-" + i,
-        title: "承诺" + i,
-        role: "manager",
-      });
+      openGoal(dir, "b-" + i, "跨天承诺" + i, created, 24 * 3_600_000);
     }
-    now = Date.now() + 100;
     let wall = 0;
-    const budget = new TickBudget(0, 1, () => wall); // already exhausted after first consume check
-    // Force: remaining <= 0 immediately
+    const budget = new TickBudget(0, 1, () => wall);
     wall = 10;
     const first = review.runTick(budget);
     expect(first.budgetExhausted).toBe(true);
-    // Some items may be synced before exhaustion; record count
     const afterFirst = review.listOpenItems().filter((i) => i.kind === "commitment").length;
-    // Fresh budget should continue without duplicating source refs
     const full = new TickBudget(0, 10_000, () => 0);
     review.runTick(full);
     const commits = review.listOpenItems().filter((i) => i.kind === "commitment");
     expect(commits.length).toBe(5);
     expect(new Set(commits.map((c) => c.sourceRef)).size).toBe(5);
     expect(afterFirst).toBeLessThanOrEqual(5);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("tick budget exhausted after some items leaves the rest for the next tick without duplicates", () => {
+  const dir = mkDir("nb16-budget-mid-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const created = bj(2027, 1, 5, 10, 0);
+  const now = bj(2027, 1, 6, 12, 0);
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now, { joinWaitMs: 0 });
+  try {
+    setupOrgOn(board);
+    for (let i = 0; i < 5; i++) {
+      openGoal(dir, "m-" + i, "跨天承诺" + i, created, 24 * 3_600_000);
+    }
+    let calls = 0;
+    const wallNow = () => {
+      calls += 1;
+      return calls;
+    };
+    const budget = new TickBudget(0, 6, wallNow);
+    const first = review.runTick(budget);
+    expect(first.budgetExhausted).toBe(true);
+    const afterFirst = review.listOpenItems().filter((i) => i.kind === "commitment");
+    expect(afterFirst.length).toBeGreaterThan(0);
+    expect(afterFirst.length).toBeLessThan(5);
+    const firstRefs = new Set(afterFirst.map((c) => c.sourceRef));
+    const firstIds = new Map(afterFirst.map((c) => [c.sourceRef, c.id]));
+
+    const full = new TickBudget(0, 10_000, () => 0);
+    review.runTick(full);
+    const commits = review.listOpenItems().filter((i) => i.kind === "commitment");
+    expect(commits.length).toBe(5);
+    expect(new Set(commits.map((c) => c.sourceRef)).size).toBe(5);
+    for (const ref of firstRefs) {
+      const again = commits.find((c) => c.sourceRef === ref)!;
+      expect(again.id).toBe(firstIds.get(ref)!);
+    }
+    expect(commits.filter((c) => !firstRefs.has(c.sourceRef)).length).toBe(5 - afterFirst.length);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("sync after escalation keeps the postponed next_check_at", () => {
+  const dir = mkDir("nb16-nextcheck-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const created = bj(2027, 1, 5, 10, 0);
+  const now = bj(2027, 1, 5, 12, 0);
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "offline");
+    openGoal(dir, "short-esc", "当天短目标", created, 3_600_000);
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.sourceRef === "goal:short-esc")!;
+    expect(item.kind).toBe("short_goal");
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item.id);
+    expect(esc).toHaveLength(1);
+    const postponed = review.getOpenItem(item.id)!.nextCheckAt;
+    expect(postponed).toBe(now + 3_600_000);
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(item.id)!.nextCheckAt).toBe(postponed);
   } finally {
     review.close();
     board.close();
