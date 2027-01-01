@@ -1300,7 +1300,10 @@ test("#33 deploy config defaults maxTotalBytes to 1 MiB and accepts positive int
   expect(loadRuntimeConfig(file).deploy?.maxTotalBytes).toBe(1048576);
   expect(normalizeRuntimeConfig(cfg).deploy?.maxTotalBytes).toBe(1048576);
   for (const maxTotalBytes of [1, 1048576, 16777216]) {
-    const next = writeConfigFile(dir, "runtime.json", { ...cfg, deploy: { ...cfg.deploy, maxTotalBytes } });
+    const next = writeConfigFile(dir, "runtime.json", {
+      ...cfg,
+      deploy: { ...cfg.deploy, maxBytes: Math.min(cfg.deploy.maxBytes, maxTotalBytes), maxTotalBytes },
+    });
     expect(loadRuntimeConfig(next).deploy?.maxTotalBytes).toBe(maxTotalBytes);
   }
 });

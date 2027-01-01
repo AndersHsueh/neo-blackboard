@@ -23,6 +23,9 @@ import {
   MAX_DELIVERABLE_TOTAL_BYTES,
   DELIVERABLE_REVIEW_TOPIC,
   DELIVERABLE_REVIEW_TYPE,
+  computeDeliverableHash,
+  getDeliverableReviewFailure,
+  hashDeliverableFiles,
   createBoardDeliverableReviewsProvider,
   createDeliverableHandler,
   deployDeliverableSite,
@@ -51,7 +54,7 @@ import {
 } from "../src/neo/workspace-tools";
 import { normalizeModelPolicy } from "../src/policy";
 import type { Fact, Input, TurnContext } from "../src/types";
-import { loadRuntimeConfig, type RuntimeDeployConfig, type DeliverableContext, type DeliverableReview, type DeliverableReviewsProvider, type RuntimeConfig } from "../src/runtime-config";
+import { DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS, loadRuntimeConfig, normalizeRuntimeConfig, type RuntimeDeployConfig, type DeliverableContext, type DeliverableReview, type DeliverableReviewsProvider, type RuntimeConfig } from "../src/runtime-config";
 import { createRuntimeAgentHandler } from "../src/runtime-handler";
 
 const neoSource = resolve(
@@ -1117,7 +1120,12 @@ describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + sta
               {
                 topic: DELIVERABLE_REVIEW_TOPIC,
                 type: DELIVERABLE_REVIEW_TYPE,
-                summary: JSON.stringify({ taskId: input.inputs[0]!.id, agent: ctx.agent, verdict: "approved" }),
+                summary: JSON.stringify({
+                  taskId: input.inputs[0]!.id,
+                  agent: ctx.agent,
+                  verdict: "approved",
+                  deliverableHash: computeDeliverableHash(ctx.workspaceDir),
+                }),
               },
               "review-int-1",
             );
@@ -1207,6 +1215,9 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       run: (options?: {
         provider?: DeliverableReviewsProvider;
         deploy?: RuntimeDeployConfig;
+        raw?: boolean;
+        timeoutMs?: number;
+        customHandler?: (ctx: DeliverableContext) => void;
       }) => Promise<{ ctx: DeliverableContext; result: DeployDeliverableResult }>;
       loadDeploy: (maxTotalBytes?: number) => RuntimeDeployConfig;
       direct: (reviews?: DeliverableReview[]) => Promise<DeployDeliverableResult>;
@@ -1270,9 +1281,30 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
         }
       };
 
+      const currentHash = () => {
+        try {
+          return computeDeliverableHash(ws);
+        } catch {
+          return undefined;
+        }
+      };
+      // Existing adapter tests use fixture reviews for the current bundle unless raw mode is requested.
+      const bind = <T,>(reviews: T): T => {
+        if (!Array.isArray(reviews)) return reviews;
+        const hash = currentHash();
+        return reviews.map((review) =>
+          review && typeof review === "object" && hash && review.deliverableHash === undefined
+            ? { ...review, deliverableHash: hash }
+            : review,
+        ) as T;
+      };
+
       const run = async (options: {
         provider?: DeliverableReviewsProvider;
         deploy?: RuntimeDeployConfig;
+        raw?: boolean;
+        timeoutMs?: number;
+        customHandler?: (ctx: DeliverableContext) => void;
       } = {}) => {
         let captured: DeliverableContext | undefined;
         let result: DeployDeliverableResult | undefined;
@@ -1291,6 +1323,9 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
           policy: makePolicy(),
           workspaceRoot: join(dir, "workspaces"),
           roles: { maker: roleConfig },
+          ...(options.timeoutMs !== undefined
+            ? { limits: { deliverableReviewsTimeoutMs: options.timeoutMs } }
+            : {}),
           deploy: options.deploy ?? {
             dir: siteDir,
             allowedFiles: ["index.html"],
@@ -1302,12 +1337,21 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
           board, project: "proj-adapter", org: "org1", agent: "maker", role: "maker",
           roleConfig, workspaceDir: ws, runtimeConfig,
           actor: { async send() { return "done"; }, close() {} },
-          onDeliverable: handler,
-          ...(options.provider ? { getDeliverableReviews: options.provider } : {}),
+          onDeliverable: options.customHandler ?? handler,
+          ...(options.provider
+            ? {
+                getDeliverableReviews: options.raw
+                  ? options.provider
+                  : async (ctx: Parameters<DeliverableReviewsProvider>[0]) => bind(await options.provider!(ctx)),
+              }
+            : {}),
         });
         // Each delivery is a new worker turn for the same task fact.
         const turnInput: Input = { ...input, id: input.id + "-" + ++turn };
         await runtime(turnInput, new AbortController().signal, makeTurnContext());
+        if (options.customHandler) {
+          return { ctx: undefined as unknown as DeliverableContext, result: undefined as unknown as DeployDeliverableResult };
+        }
         if (!captured || !result) throw Error("deliverable handler did not return a result");
         return { ctx: captured, result };
       };
@@ -1320,7 +1364,13 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
             {
               topic: DELIVERABLE_REVIEW_TOPIC,
               type: DELIVERABLE_REVIEW_TYPE,
-              summary: JSON.stringify({ taskId: task.id, agent: "maker", verdict, ...overrides }),
+              summary: JSON.stringify({
+                taskId: task.id,
+                agent: "maker",
+                verdict,
+                deliverableHash: currentHash(),
+                ...overrides,
+              }),
             },
             "review-" + ++seq,
           ),
@@ -1332,7 +1382,7 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
             board, project: "proj-adapter", org: "org1", agent: "maker", role: "maker",
             roleConfig, workspaceDir: ws, input: { ...input, id: input.id + "-" + ++turn }, answer: "done",
             deploy: { dir: siteDir, allowedFiles: ["index.html"], maxBytes: MAX_DELIVERABLE_FILE_BYTES },
-            ...(reviews !== undefined ? { reviews } : {}),
+            ...(reviews !== undefined ? { reviews: bind(reviews) } : {}),
           });
           if (!result) throw Error("deliverable handler did not return a result");
           return result;
@@ -1384,7 +1434,11 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
   test("16. adapter deploys after rejection then pass, using chronological order", async () => {
     await withAdapter(async (f) => {
       const { ctx, result } = await f.run({ provider: () => [pass(2), reject(1)] });
-      expect(ctx.reviews).toEqual([pass(2), reject(1)]);
+      const deliverableHash = computeDeliverableHash(f.ws);
+      expect(ctx.reviews).toEqual([
+        { ...pass(2), deliverableHash },
+        { ...reject(1), deliverableHash },
+      ]);
       expect(result.ok).toBe(true);
       expect(result.reviewState).toBe("approved");
       expect(result.rejectionCount).toBe(1);
@@ -1469,7 +1523,7 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
 
       const first = f.post("rejected", { reason: "missing footer" });
       const blocked = await f.run({ provider });
-      expect(blocked.ctx.reviews).toEqual([{ verdict: "reject", reviewer: "reviewer", at: first.createdAt }]);
+      expect(blocked.ctx.reviews).toEqual([{ verdict: "reject", reviewer: "reviewer", at: first.createdAt, deliverableHash: computeDeliverableHash(f.ws) }]);
       expect(blocked.result.code).toBe("REVIEW_REJECTED");
       expect(existsSync(f.siteDir)).toBe(false);
 
@@ -1477,8 +1531,8 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       const second = f.post("approved", { taskId: f.input.id + "-4", reviewer: "forged", at: 1 });
       const deployed = await f.run({ provider });
       expect(deployed.ctx.reviews).toEqual([
-        { verdict: "reject", reviewer: "reviewer", at: first.createdAt },
-        { verdict: "pass", reviewer: "reviewer", at: second.createdAt },
+        { verdict: "reject", reviewer: "reviewer", at: first.createdAt, deliverableHash: computeDeliverableHash(f.ws) },
+        { verdict: "pass", reviewer: "reviewer", at: second.createdAt, deliverableHash: computeDeliverableHash(f.ws) },
       ]);
       expect(deployed.result.ok).toBe(true);
       expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
@@ -1506,6 +1560,316 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       expect(existsSync(f.siteDir)).toBe(false);
     });
   });
+
+  const assertVisibleBlock = (
+    f: { board: Board; siteDir: string },
+    code: string,
+  ) => {
+    expect(existsSync(f.siteDir)).toBe(false);
+    expect(
+      f.board.history().some(
+        (fact) => fact.topic === "reports" && fact.type === "blocked" && fact.summary.includes("[" + code + "]"),
+      ),
+    ).toBe(true);
+    expect(
+      f.board.audit().some(
+        (entry) =>
+          entry.action === "runtime.deliverable_review_blocked" &&
+          String(entry.detail).includes(code),
+      ),
+    ).toBe(true);
+  };
+
+  test("21. review callback structure validation rejects non-arrays and invalid entries", async () => {
+    const invalid: unknown[] = [
+      null,
+      "pass",
+      { verdict: "pass", reviewer: "reviewer", at: 1 },
+      [null],
+      ["pass"],
+      [{ verdict: "approved", reviewer: "reviewer", at: 1 }],
+      [{ verdict: "unknown", reviewer: "reviewer", at: 1 }],
+      [{ reviewer: "reviewer", at: 1 }],
+      [{ verdict: "pass", reviewer: "", at: 1 }],
+      [{ verdict: "pass", reviewer: "   ", at: 1 }],
+      [{ verdict: "pass", reviewer: 3, at: 1 }],
+      [{ verdict: "pass", at: 1 }],
+      [{ verdict: "pass", reviewer: "reviewer", at: Number.NaN }],
+      [{ verdict: "pass", reviewer: "reviewer", at: Number.POSITIVE_INFINITY }],
+      [{ verdict: "pass", reviewer: "reviewer", at: "1" }],
+      [{ verdict: "pass", reviewer: "reviewer" }],
+      new Array(1),
+    ];
+    await withAdapter(async (f) => {
+      for (const value of invalid) {
+        const previousAudits = f.board.audit().filter((e) => e.action === "runtime.deliverable_review_blocked").length;
+        const { result } = await f.run({
+          raw: true,
+          provider: () => value as DeliverableReview[],
+        });
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe("REVIEW_INVALID");
+        assertVisibleBlock(f, "REVIEW_INVALID");
+        expect(f.board.audit().filter((e) => e.action === "runtime.deliverable_review_blocked").length)
+          .toBe(previousAudits + 1);
+      }
+      const mixed = await f.run({
+        raw: true,
+        provider: () => [
+          { ...pass(1), deliverableHash: computeDeliverableHash(f.ws) },
+          { verdict: "invalid", reviewer: "reviewer", at: 2 } as unknown as DeliverableReview,
+        ],
+      });
+      expect(mixed.result.code).toBe("REVIEW_INVALID");
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
+
+  test("22. review callback sync and async errors are audited, blocked, and still reach the handler", async () => {
+    const providers: DeliverableReviewsProvider[] = [
+      () => {
+        throw Error("callback failed");
+      },
+      async () => {
+        throw Error("async callback failed");
+      },
+    ];
+    for (const provider of providers) {
+      await withAdapter(async (f) => {
+        let called = 0;
+        const wrapped: DeliverableReviewsProvider = (ctx) => {
+          called++;
+          return provider(ctx);
+        };
+        const { ctx, result } = await f.run({ raw: true, provider: wrapped });
+        expect(called).toBe(1);
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe("REVIEW_CALLBACK_ERROR");
+        expect(getDeliverableReviewFailure(ctx)?.code).toBe("REVIEW_CALLBACK_ERROR");
+        assertVisibleBlock(f, "REVIEW_CALLBACK_ERROR");
+
+        let customCalls = 0;
+        await f.run({
+          raw: true,
+          provider,
+          customHandler: (customCtx) => {
+            customCalls++;
+            expect(getDeliverableReviewFailure(customCtx)?.code).toBe("REVIEW_CALLBACK_ERROR");
+            expect(customCtx.reviews).toBeUndefined();
+          },
+        });
+        expect(customCalls).toBe(1);
+      });
+    }
+  });
+
+  test("23. review callback timeout is configurable and blocks late approval", async () => {
+    expect(DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS).toBe(5000);
+    await withAdapter(async (f) => {
+      let release: ((reviews: DeliverableReview[]) => void) | undefined;
+      const started = Date.now();
+      const timed = await f.run({
+        raw: true,
+        timeoutMs: 30,
+        provider: () => new Promise<DeliverableReview[]>((resolveReviews) => {
+          release = resolveReviews;
+        }),
+      });
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(timed.result.ok).toBe(false);
+      expect(timed.result.code).toBe("REVIEW_TIMEOUT");
+      expect(timed.result.reason).toContain("30 ms");
+      assertVisibleBlock(f, "REVIEW_TIMEOUT");
+
+      release!([{ ...pass(1), deliverableHash: computeDeliverableHash(f.ws) }]);
+      await Bun.sleep(20);
+      expect(existsSync(f.siteDir)).toBe(false);
+      expect(timed.ctx.reviews).toBeUndefined();
+
+      const quick = await f.run({
+        timeoutMs: 1000,
+        provider: async () => {
+          await Bun.sleep(40);
+          return [pass(1)];
+        },
+      });
+      expect(quick.result.ok).toBe(true);
+
+      // The timeout is accepted by the runtime config loader.
+      f.loadDeploy();
+      const configPath = join(f.dir, "runtime.json");
+      const raw = JSON.parse(readFileSync(configPath, "utf8"));
+      expect(normalizeRuntimeConfig({ ...raw, limits: { deliverableReviewsTimeoutMs: 250 } }, f.dir)
+        .limits?.deliverableReviewsTimeoutMs).toBe(250);
+      for (const bad of [0, -1, 1.5, "100", 2_147_483_648]) {
+        expect(() => normalizeRuntimeConfig({ ...raw, limits: { deliverableReviewsTimeoutMs: bad } }, f.dir))
+          .toThrow();
+      }
+
+      rmSync(f.siteDir, { recursive: true, force: true });
+      const invalidTimeout = await f.run({ timeoutMs: 0, provider: () => [pass(1)] });
+      expect(invalidTimeout.result.code).toBe("REVIEW_TIMEOUT");
+      expect(existsSync(f.siteDir)).toBe(false);
+    });
+  });
+
+  test("24. missing reviews are audited and posted as blocked, including when no provider is supplied", async () => {
+    for (const provider of [undefined, () => undefined, () => []] as (DeliverableReviewsProvider | undefined)[]) {
+      await withAdapter(async (f) => {
+        let handlerCalls = 0;
+        const options = {
+          raw: true,
+          ...(provider ? { provider } : {}),
+        };
+        const { result } = await f.run(options);
+        expect(result.code).toBe("REVIEW_PENDING");
+        assertVisibleBlock(f, "REVIEW_PENDING");
+        await f.run({ ...options, customHandler: () => { handlerCalls++; } });
+        expect(handlerCalls).toBe(1);
+      });
+    }
+  });
+
+  test("25. reviews are bound to the deliverable content hash; stale and unversioned board reviews do not deploy", async () => {
+    await withAdapter(async (f) => {
+      const provider = createBoardDeliverableReviewsProvider();
+      const oldHash = computeDeliverableHash(f.ws);
+
+      f.post("pass", { deliverableHash: undefined });
+      const unversioned = await f.run({ raw: true, provider });
+      expect(unversioned.result.code).toBe("REVIEW_STALE");
+      assertVisibleBlock(f, "REVIEW_STALE");
+
+      f.post("pass", { deliverableHash: oldHash });
+      writeFileSync(join(f.ws, "index.html"), "<h1>Hello, changed world</h1>");
+      const newHash = computeDeliverableHash(f.ws);
+      expect(newHash).not.toBe(oldHash);
+
+      const stale = await f.run({ raw: true, provider });
+      expect(stale.result.ok).toBe(false);
+      expect(stale.result.code).toBe("REVIEW_STALE");
+      expect(stale.result.preflight?.deliverableHash).toBe(newHash);
+      expect(stale.result.preflight?.deliverableHash).toBe(hashDeliverableFiles(stale.result.preflight!.files));
+      expect(
+        f.board.history().some(
+          (fact) => fact.type === "preflight" && fact.summary.includes(newHash),
+        ),
+      ).toBe(true);
+      assertVisibleBlock(f, "REVIEW_STALE");
+
+      const directStale = await f.run({
+        raw: true,
+        provider: () => [{ ...pass(1), deliverableHash: oldHash }],
+      });
+      expect(directStale.result.code).toBe("REVIEW_STALE");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      // Content changed after the callback returned is also rejected.
+      const changedDuringCallback = await f.run({
+        raw: true,
+        provider: () => {
+          writeFileSync(join(f.ws, "extra.css"), "body{}");
+          return [{ ...pass(1), deliverableHash: newHash }];
+        },
+      });
+      expect(changedDuringCallback.result.code).toBe("REVIEW_STALE");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      f.post("pass");
+      const current = await f.run({ raw: true, provider });
+      expect(current.result.ok).toBe(true);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, changed world</h1>");
+    });
+  });
+
+  test("26. deployment rejects invalid maxTotalBytes from programmatic configuration", async () => {
+    await withAdapter(async (f) => {
+      const invalid: unknown[] = [0, -1, 1.5, 16 * 1024 * 1024 + 1, Number.NaN, Number.POSITIVE_INFINITY, null, "1048576"];
+      for (const value of invalid) {
+        const deploy = {
+          dir: f.siteDir,
+          allowedFiles: ["index.html"],
+          maxBytes: 1024,
+          maxTotalBytes: value,
+        } as unknown as RuntimeDeployConfig;
+        const { result } = await f.run({ provider: () => [pass(1)], deploy });
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe("INVALID_MAX_TOTAL_BYTES");
+        expect(existsSync(f.siteDir)).toBe(false);
+        expect(
+          f.board.history().some(
+            (fact) => fact.type === "blocked" && fact.summary.includes("[INVALID_MAX_TOTAL_BYTES]"),
+          ),
+        ).toBe(true);
+      }
+
+      const max = await f.run({
+        provider: () => [pass(1)],
+        deploy: {
+          dir: f.siteDir,
+          allowedFiles: ["index.html"],
+          maxBytes: MAX_DELIVERABLE_FILE_BYTES,
+          maxTotalBytes: 16 * 1024 * 1024,
+        },
+      });
+      expect(max.result.ok).toBe(true);
+    });
+  });
+
+  test("27. configuration and deployment reject a per-file limit greater than the total limit", async () => {
+    await withAdapter(async (f) => {
+      f.loadDeploy();
+      const raw = JSON.parse(readFileSync(join(f.dir, "runtime.json"), "utf8"));
+      const invalid = {
+        ...raw,
+        deploy: { ...raw.deploy, maxBytes: 2048, maxTotalBytes: 1024 },
+      };
+      expect(() => normalizeRuntimeConfig(invalid, f.dir)).toThrow("deploy.maxBytes must not exceed deploy.maxTotalBytes");
+      const configPath = join(f.dir, "invalid-runtime.json");
+      writeFileSync(configPath, JSON.stringify(invalid), { mode: 0o600 });
+      expect(() => loadRuntimeConfig(configPath)).toThrow("deploy.maxBytes must not exceed deploy.maxTotalBytes");
+      expect(() =>
+        normalizeRuntimeConfig(
+          { ...raw, deploy: { dir: f.siteDir, allowedFiles: ["index.html"], maxBytes: 1024 * 1024 + 1 } },
+          f.dir,
+        ),
+      ).toThrow("deploy.maxBytes must not exceed deploy.maxTotalBytes");
+
+      const equal = normalizeRuntimeConfig(
+        { ...raw, deploy: { ...raw.deploy, maxBytes: 1024, maxTotalBytes: 1024 } },
+        f.dir,
+      );
+      expect(equal.deploy?.maxBytes).toBe(1024);
+
+      const deploy: RuntimeDeployConfig = {
+        dir: f.siteDir,
+        allowedFiles: ["index.html"],
+        maxBytes: 2048,
+        maxTotalBytes: 1024,
+      };
+      const { result } = await f.run({ provider: () => [pass(1)], deploy });
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("FILE_LIMIT_EXCEEDS_TOTAL");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      const makeHost = (value: RuntimeDeployConfig) =>
+        new ExecHost({
+          dbPath: join(f.dir, "board.sqlite"),
+          project: "proj-adapter",
+          host: "host",
+          actorRoot: join(f.dir, "actors"),
+          runtimeConfig: { ...equal, deploy: value },
+        });
+      expect(() => makeHost(deploy)).toThrow("deploy.maxBytes must not exceed deploy.maxTotalBytes");
+      expect(() => makeHost({ ...deploy, maxBytes: 100, maxTotalBytes: 0 }))
+        .toThrow("deploy.maxTotalBytes must be a positive integer");
+
+      const accepted = await f.run({ provider: () => [pass(1)], deploy: equal.deploy! });
+      expect(accepted.result.ok).toBe(true);
+    });
+  });
+
+
 });
 
 describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
@@ -1656,7 +2020,12 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
         b.publish("reviewer", {
           topic: DELIVERABLE_REVIEW_TOPIC,
           type: DELIVERABLE_REVIEW_TYPE,
-          summary: JSON.stringify({ taskId: task.id, agent: "maker", verdict }),
+          summary: JSON.stringify({
+            taskId: task.id,
+            agent: "maker",
+            verdict,
+            deliverableHash: computeDeliverableHash(join(dir, "workspaces", "maker")),
+          }),
         }, key);
       const completed = (n: number) => reports("result").length >= n;
 
@@ -1695,7 +2064,12 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
       expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
       expect(records().some((r) =>
         r.event === "reviews" &&
-        JSON.stringify(r.reviews) === JSON.stringify([{ verdict: "pass", reviewer: "reviewer", at: approval.createdAt }]),
+        JSON.stringify(r.reviews) === JSON.stringify([{
+                verdict: "pass",
+                reviewer: "reviewer",
+                at: approval.createdAt,
+                deliverableHash: computeDeliverableHash(join(dir, "workspaces", "maker")),
+              }]),
       )).toBe(true);
     } finally {
       await stopCli();

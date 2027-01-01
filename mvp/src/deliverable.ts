@@ -1,7 +1,12 @@
-import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
+import {
+  DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
+  DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS,
+  MAX_DEPLOY_MAX_TOTAL_BYTES,
+} from "./runtime-config";
 import type {
   DeliverableContext,
   DeliverableHandler,
+  RuntimeDeployConfig,
   DeliverableReview,
   DeliverableReviewsProvider,
 } from "./runtime-config";
@@ -76,15 +81,94 @@ export interface PreflightReport {
   workspaceDir: string;
   fileCount: number;
   totalBytes: number;
+  /** Content version that reviewers must include in review posts. */
+  deliverableHash: string;
   files: DeliverableFileMeta[];
+}
+
+/**
+ * Canonical bundle hash: SHA-256 of JSON [[name, size, fileSha256], ...],
+ * sorted by file name using code-unit order.
+ */
+export function hashDeliverableFiles(files: readonly DeliverableFileMeta[]): string {
+  const canonical = files
+    .map((f) => [f.name, f.size, f.sha256] as const)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return sha256Hex(Buffer.from(JSON.stringify(canonical), "utf8"));
+}
+
+/** Compute the current bundle version using safe file reads. Returns an error if the bundle is unsafe. */
+export function computeDeliverableHash(workspaceDir: string): string {
+  const result = validateDeliverableBundle({
+    workspaceDir,
+    maxFileBytes: MAX_DELIVERABLE_FILE_BYTES,
+    maxTotalBytes: MAX_DEPLOY_MAX_TOTAL_BYTES,
+  });
+  if (!result.ok) throw Error("cannot hash deliverable: " + result.code);
+  return hashDeliverableFiles(result.files);
+}
+
+/** Validate deployment size limits, including configurations supplied programmatically. */
+export function checkDeploySizeLimits(
+  maxFileBytes: unknown,
+  maxTotalBytes: unknown,
+): { code: string; reason: string } | undefined {
+  if (
+    typeof maxTotalBytes !== "number" ||
+    !Number.isSafeInteger(maxTotalBytes) ||
+    maxTotalBytes < 1 ||
+    maxTotalBytes > MAX_DEPLOY_MAX_TOTAL_BYTES
+  ) {
+    return {
+      code: "INVALID_MAX_TOTAL_BYTES",
+      reason: "deploy.maxTotalBytes must be a positive integer no greater than 16777216",
+    };
+  }
+  if (typeof maxFileBytes !== "number" || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
+    return {
+      code: "INVALID_MAX_FILE_BYTES",
+      reason: "deploy.maxBytes must be a positive integer",
+    };
+  }
+  if (maxFileBytes > maxTotalBytes) {
+    return {
+      code: "FILE_LIMIT_EXCEEDS_TOTAL",
+      reason: "deploy.maxBytes must not exceed deploy.maxTotalBytes",
+    };
+  }
+  return undefined;
+}
+
+/** Validate a runtime deploy configuration without relying on the config loader. */
+export function checkRuntimeDeployLimits(
+  deploy: RuntimeDeployConfig,
+): { code: string; reason: string } | undefined {
+  return checkDeploySizeLimits(
+    deploy.maxBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : deploy.maxBytes,
+    deploy.maxTotalBytes === undefined ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES : deploy.maxTotalBytes,
+  );
 }
 
 export interface ReviewGateResult {
   allowed: boolean;
   state: "pending" | "approved" | "rejected" | "terminated";
   rejectionCount: number;
-  code?: "REVIEW_PENDING" | "REVIEW_REJECTED" | "REVIEW_TERMINATED";
+  code?: ReviewFailureCode;
   reason?: string;
+}
+
+export type ReviewFailureCode =
+  | "REVIEW_PENDING"
+  | "REVIEW_REJECTED"
+  | "REVIEW_TERMINATED"
+  | "REVIEW_INVALID"
+  | "REVIEW_CALLBACK_ERROR"
+  | "REVIEW_TIMEOUT"
+  | "REVIEW_STALE";
+
+export interface ReviewFailure {
+  code: ReviewFailureCode;
+  reason: string;
 }
 
 function sha256Hex(data: Buffer): string {
@@ -113,9 +197,12 @@ function isAllowedDeliverableName(
 export function validateDeliverableBundle(
   options: DeliverableValidationOptions,
 ): DeliverableBundleValidationResult {
-  const maxFileBytes = options.maxFileBytes ?? MAX_DELIVERABLE_FILE_BYTES;
-  const maxTotalBytes = options.maxTotalBytes ?? MAX_DELIVERABLE_TOTAL_BYTES;
+  const maxFileBytes = options.maxFileBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : options.maxFileBytes;
+  const maxTotalBytes = options.maxTotalBytes === undefined ? MAX_DELIVERABLE_TOTAL_BYTES : options.maxTotalBytes;
   const allowedExtensions = options.allowedExtensions ?? ALLOWED_EXTRA_EXTENSIONS;
+
+  const limitError = checkDeploySizeLimits(maxFileBytes, maxTotalBytes);
+  if (limitError) return { ok: false, ...limitError };
 
   let wsRoot: string;
   try {
@@ -364,8 +451,20 @@ export function validateDeliverableBundle(
  * - First rejection blocks deployment (worker may revise for round 2).
  * - Second rejection terminates the workflow permanently (no further waiting or deployment).
  */
+export function isValidDeliverableReviews(value: unknown): value is DeliverableReview[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const r = value[i];
+    if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+    if (r.verdict !== "pass" && r.verdict !== "reject") return false;
+    if (typeof r.reviewer !== "string" || r.reviewer.trim().length === 0) return false;
+    if (typeof r.at !== "number" || !Number.isFinite(r.at)) return false;
+  }
+  return true;
+}
+
 export function evaluateReviewGate(reviews?: readonly DeliverableReview[]): ReviewGateResult {
-  if (!reviews || reviews.length === 0) {
+  if (reviews === undefined || (Array.isArray(reviews) && reviews.length === 0)) {
     return {
       allowed: false,
       state: "pending",
@@ -374,13 +473,13 @@ export function evaluateReviewGate(reviews?: readonly DeliverableReview[]): Revi
       reason: "awaiting Reviewer approval before deployment",
     };
   }
-  if (reviews.some((r) => !r || typeof r.at !== "number" || !Number.isFinite(r.at))) {
+  if (!isValidDeliverableReviews(reviews)) {
     return {
       allowed: false,
       state: "pending",
       rejectionCount: 0,
-      code: "REVIEW_PENDING",
-      reason: "invalid Reviewer decision timestamp",
+      code: "REVIEW_INVALID",
+      reason: "invalid Reviewer decisions: expected an array of pass/reject verdicts with reviewer and timestamp",
     };
   }
   // Stable sort: equal timestamps retain their original board order.
@@ -411,6 +510,162 @@ export function evaluateReviewGate(reviews?: readonly DeliverableReview[]): Revi
     code: "REVIEW_REJECTED",
     reason: "Reviewer rejected deliverable (round " + rejectionCount + "/1)",
   };
+}
+
+/** Only reviews of the current content can approve it; rejections across versions still count toward termination. */
+function evaluateVersionedReviewGate(
+  reviews: readonly DeliverableReview[] | undefined,
+  deliverableHash: string,
+): ReviewGateResult {
+  if (reviews === undefined || (Array.isArray(reviews) && reviews.length === 0)) {
+    return evaluateReviewGate(undefined);
+  }
+  if (!isValidDeliverableReviews(reviews)) return evaluateReviewGate(reviews);
+  const rejectionCount = reviews.filter((r) => r.verdict === "reject").length;
+  if (rejectionCount >= 2) return evaluateReviewGate(reviews);
+  const current = reviews.filter((r) => r.deliverableHash === deliverableHash);
+  if (current.length === 0) {
+    return {
+      allowed: false,
+      state: "pending",
+      rejectionCount,
+      code: "REVIEW_STALE",
+      reason: "no Reviewer decision matches the current deliverable hash " + deliverableHash,
+    };
+  }
+  return { ...evaluateReviewGate(current), rejectionCount };
+}
+
+const reviewFailures = new WeakMap<object, ReviewFailure>();
+const reviewReportingHandlers = new WeakSet<DeliverableHandler>();
+
+function writeReviewAudit(
+  board: Board,
+  agent: string,
+  ref: string | null,
+  failure: ReviewFailure,
+): void {
+  const store = board.storeHandle();
+  store.write(() =>
+    store.record(
+      "runtime.deliverable_review_blocked",
+      agent,
+      ref,
+      JSON.stringify({ code: failure.code, reason: failure.reason }),
+    ),
+  );
+}
+
+function publishReviewFailure(
+  ctx: DeliverableContext,
+  publisher: string,
+  failure: ReviewFailure,
+): string | undefined {
+  writeReviewAudit(ctx.board, publisher, ctx.input.id, failure);
+  return publishReportFact(
+    { board: ctx.board, publisher, publishKey: "review-blocked:" + randomUUID() },
+    "blocked",
+    "复核未通过，拒绝部署 [" + failure.code + "]: " + failure.reason,
+  );
+}
+
+function validTimeout(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 2_147_483_647;
+}
+
+/**
+ * Obtain and validate host reviews without skipping the deliverable handler.
+ * The callback has its own timeout; default is DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS (5000 ms).
+ */
+export async function resolveDeliverableReviews(
+  ctx: DeliverableContext,
+  handler: DeliverableHandler,
+  provider: DeliverableReviewsProvider | undefined,
+  timeoutMs: number | undefined,
+  publisher = "host",
+): Promise<void> {
+  let failure: ReviewFailure | undefined;
+  let result: unknown;
+  const timeout = timeoutMs === undefined ? DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS : timeoutMs;
+
+  if (!validTimeout(timeout)) {
+    failure = {
+      code: "REVIEW_TIMEOUT",
+      reason: "invalid limits.deliverableReviewsTimeoutMs; expected a positive integer",
+    };
+  } else if (provider) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timedOut = Symbol("review timeout");
+      const timeoutPromise = new Promise<typeof timedOut>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(timedOut), timeout);
+      });
+      const callbackResult = Promise.resolve().then(() => provider(ctx));
+      const value = await Promise.race([callbackResult, timeoutPromise]);
+      if (value === timedOut) {
+        failure = {
+          code: "REVIEW_TIMEOUT",
+          reason: "getDeliverableReviews timed out after " + timeout + " ms",
+        };
+      } else {
+        result = value;
+      }
+    } catch {
+      // Do not copy arbitrary callback error text to the board; it may contain secrets.
+      failure = { code: "REVIEW_CALLBACK_ERROR", reason: "getDeliverableReviews failed" };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  if (!failure) {
+    if (result === undefined || (Array.isArray(result) && result.length === 0)) {
+      if (result !== undefined) ctx.reviews = result as DeliverableReview[];
+      failure = { code: "REVIEW_PENDING", reason: "awaiting Reviewer approval before deployment" };
+    } else if (!isValidDeliverableReviews(result)) {
+      failure = {
+        code: "REVIEW_INVALID",
+        reason: "getDeliverableReviews returned invalid review data",
+      };
+    } else {
+      ctx.reviews = result;
+      const versions = ctx.reviews;
+      // Generic handlers also need version enforcement when a deployment is configured.
+      if (!reviewReportingHandlers.has(handler) && ctx.deploy) {
+        let hash: string | undefined;
+        try {
+          hash = computeDeliverableHash(ctx.workspaceDir);
+        } catch {
+          hash = undefined;
+        }
+        const gate = hash
+          ? evaluateVersionedReviewGate(versions, hash)
+          : {
+              allowed: false as const,
+              state: "pending" as const,
+              rejectionCount: 0,
+              code: "REVIEW_STALE" as const,
+              reason: "cannot compute current deliverable hash",
+            };
+        if (!gate.allowed) {
+          failure = { code: gate.code ?? "REVIEW_INVALID", reason: gate.reason ?? "review blocked deployment" };
+        }
+      }
+    }
+  }
+
+  if (failure) {
+    reviewFailures.set(ctx, failure);
+    if (!reviewReportingHandlers.has(handler)) {
+      // Record before invoking custom handlers, and still invoke them.
+      publishReviewFailure(ctx, publisher, failure);
+    }
+  }
+}
+
+/** Returns the review failure recorded for this delivery, if any. */
+export function getDeliverableReviewFailure(ctx: DeliverableContext): ReviewFailure | undefined {
+  return reviewFailures.get(ctx);
 }
 
 /** Board topic and type from which the host reads Reviewer decisions. */
@@ -444,7 +699,9 @@ function mapBoardVerdict(verdict: unknown): DeliverableReview["verdict"] | undef
  * Host provider for ExecHostOptions.getDeliverableReviews.
  *
  * Each review post: topic "review", type "deliverable.review", summary is JSON:
- *   { "taskId": "<input id or input fact id>", "agent": "<maker>", "verdict": "pass" | "reject", "reason"?: "..." }
+ *   { "taskId": "<input id or input fact id>", "agent": "<maker>", "verdict": "pass" | "reject",
+ *     "deliverableHash": "<sha256 from the preflight report>", "reason"?: "..." }
+ * deliverableHash is required to authorize deployment; posts without it or for another version are stale.
  * Legacy verdicts approved/rejected and the Chinese 通过/打回 are mapped to pass/reject.
  * Identity and time always come from the board fact's author and createdAt.
  */
@@ -497,13 +754,20 @@ export function createBoardDeliverableReviewsProvider(
         }
         const verdict = mapBoardVerdict(review.verdict);
         if (!verdict) continue;
-        reviews.push({ verdict, reviewer: fact.author, at: fact.createdAt });
+        reviews.push({
+          verdict,
+          reviewer: fact.author,
+          at: fact.createdAt,
+          ...(typeof review.deliverableHash === "string"
+            ? { deliverableHash: review.deliverableHash }
+            : {}),
+        });
       }
       if (reviews.length === 0) return undefined;
       return reviews.sort((a, b) => a.at - b.at);
     } catch {
-      // Unreadable board or missing reviewer appointment: fail closed.
-      return undefined;
+      // Unreadable board: the runtime records REVIEW_CALLBACK_ERROR and does not deploy.
+      throw Error("failed to read Reviewer decisions from the board");
     }
   };
 }
@@ -570,6 +834,7 @@ export function generatePreflightReport(options: PreflightPublishOptions): Prefl
     workspaceDir: validation.workspaceDir,
     fileCount: validation.files.length,
     totalBytes: validation.totalBytes,
+    deliverableHash: hashDeliverableFiles(validation.files),
     files: validation.files.map(({ name, size, sha256 }) => ({ name, size, sha256 })),
   };
   const summary =
@@ -578,12 +843,21 @@ export function generatePreflightReport(options: PreflightPublishOptions): Prefl
     " files, " +
     report.totalBytes +
     " bytes): " +
-    JSON.stringify({ fileCount: report.fileCount, totalBytes: report.totalBytes, files: report.files });
+    JSON.stringify({
+      fileCount: report.fileCount,
+      totalBytes: report.totalBytes,
+      deliverableHash: report.deliverableHash,
+      files: report.files,
+    });
   const factId = publishReportFact(options, "preflight", summary);
   return { ok: true, report, factId };
 }
 
 export interface DeployDeliverableOptions extends DeliverableValidationOptions {
+  /** Require reviews to match the current bundle content hash. */
+  bindReviewsToContent?: boolean;
+  /** Failure recorded while obtaining reviews; always blocks deployment. */
+  reviewFailure?: ReviewFailure;
   /** Target site directory on the host (configured per environment, e.g. /home/pi/neo-uat/sites/hello-world/). */
   siteDir: string;
   /** Reviewer decisions governing whether deployment may proceed. Missing decisions block deployment. */
@@ -694,6 +968,7 @@ export async function deployDeliverableSite(
     workspaceDir: validation.workspaceDir,
     fileCount: validation.files.length,
     totalBytes: validation.totalBytes,
+    deliverableHash: hashDeliverableFiles(validation.files),
     files: validation.files.map(({ name, size, sha256 }) => ({ name, size, sha256 })),
   };
   const preflightFactId = publishReportFact(
@@ -712,13 +987,31 @@ export async function deployDeliverableSite(
       JSON.stringify({
         fileCount: preflight.fileCount,
         totalBytes: preflight.totalBytes,
+        deliverableHash: preflight.deliverableHash,
         files: preflight.files,
       }),
   );
 
-  // 3. Enforce Reviewer gate.
-  const gate = evaluateReviewGate(options.reviews);
+  // 3. Enforce Reviewer gate against the exact bytes that will be deployed.
+  let gate = options.bindReviewsToContent
+    ? evaluateVersionedReviewGate(options.reviews, preflight.deliverableHash)
+    : evaluateReviewGate(options.reviews);
+  if (options.reviewFailure) {
+    gate = {
+      allowed: false,
+      state: gate.state === "terminated" ? "terminated" : "pending",
+      rejectionCount: gate.rejectionCount,
+      code: options.reviewFailure.code,
+      reason: options.reviewFailure.reason,
+    };
+  }
   if (!gate.allowed) {
+    if (options.board) {
+      writeReviewAudit(options.board, options.publisher ?? "host", options.publishKey ?? null, {
+        code: gate.code ?? "REVIEW_INVALID",
+        reason: gate.reason ?? "review blocked deployment",
+      });
+    }
     const summary =
       "复核未通过，拒绝部署 [" +
       gate.code +
@@ -1009,22 +1302,49 @@ export interface DeliverableHandlerAdapterOptions {
 export function createDeliverableHandler(
   options: DeliverableHandlerAdapterOptions = {},
 ): DeliverableHandler {
-  return async (ctx: DeliverableContext) => {
+  const handler: DeliverableHandler = async (ctx: DeliverableContext) => {
     const siteDir = options.siteDir ?? ctx.deploy?.dir;
     if (!siteDir) return;
-    const result = await deployDeliverableSite({
-      workspaceDir: ctx.workspaceDir,
-      siteDir,
-      reviews: ctx.reviews,
-      maxFileBytes: ctx.deploy?.maxBytes ?? MAX_DELIVERABLE_FILE_BYTES,
-      maxTotalBytes: ctx.deploy?.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
-      checkUrl: ctx.deploy?.checkUrl,
-      expectedText: ctx.deploy?.expectedText,
-      board: ctx.board,
-      publisher: options.host ?? "host",
-      publishKey: "deliverable:" + ctx.input.id + ":" + ctx.agent,
-      preflightPublishKey: "preflight:" + ctx.input.id + ":" + ctx.agent,
-    });
+    const publisher = options.host ?? "host";
+    const failure = reviewFailures.get(ctx);
+    let result: DeployDeliverableResult;
+    try {
+      result = await deployDeliverableSite({
+        workspaceDir: ctx.workspaceDir,
+        siteDir,
+        reviews: ctx.reviews,
+        bindReviewsToContent: true,
+        ...(failure ? { reviewFailure: failure } : {}),
+        maxFileBytes:
+          ctx.deploy?.maxBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : ctx.deploy.maxBytes,
+        maxTotalBytes:
+          ctx.deploy?.maxTotalBytes === undefined
+            ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES
+            : ctx.deploy.maxTotalBytes,
+        checkUrl: ctx.deploy?.checkUrl,
+        expectedText: ctx.deploy?.expectedText,
+        board: ctx.board,
+        publisher,
+        publishKey: "deliverable:" + ctx.input.id + ":" + ctx.agent,
+        preflightPublishKey: "preflight:" + ctx.input.id + ":" + ctx.agent,
+      });
+    } catch (err) {
+      if (failure) {
+        // Preserve a visible review failure even if the original report could not be published.
+        publishReviewFailure(ctx, publisher, failure);
+      }
+      throw err;
+    }
+    // If bundle validation failed, still record the review callback failure visibly.
+    if (
+      failure &&
+      !result.ok &&
+      result.code !== failure.code
+    ) {
+      publishReviewFailure(ctx, publisher, failure);
+    }
     options.onResult?.(result, ctx);
   };
+  reviewReportingHandlers.add(handler);
+  return handler;
 }

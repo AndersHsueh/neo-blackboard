@@ -4,6 +4,7 @@ import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
+import { resolveDeliverableReviews } from "./deliverable";
 import type {
   DeliverableContext,
   DeliverableHandler,
@@ -125,6 +126,8 @@ export interface RuntimeHandlerOptions {
   actor: RuntimeActorLike;
   onDeliverable?: DeliverableHandler;
   getDeliverableReviews?: DeliverableReviewsProvider;
+  /** Host identity used to publish blocked review reports (default: "host"). */
+  host?: string;
   onWorkerStartError?: (error: unknown) => void;
 }
 
@@ -190,12 +193,26 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
             ? undefined
             : {
                 ...configuredDeploy,
-                maxTotalBytes: configuredDeploy.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
+                maxTotalBytes:
+                  configuredDeploy.maxTotalBytes === undefined
+                    ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES
+                    : configuredDeploy.maxTotalBytes,
               },
       };
-      if (opts.getDeliverableReviews) {
-        const reviews = await opts.getDeliverableReviews(deliverable);
-        if (reviews !== undefined) deliverable.reviews = reviews;
+      // Resolve reviews with a separate timeout (default 5000 ms).
+      // Failures are recorded and the deliverable handler is still invoked.
+      try {
+        await resolveDeliverableReviews(
+          deliverable,
+          opts.onDeliverable,
+          opts.getDeliverableReviews,
+          opts.runtimeConfig.limits?.deliverableReviewsTimeoutMs,
+          opts.host ?? "host",
+        );
+      } catch (err) {
+        // Even if reporting fails, invoke the handler with the blocked decision recorded.
+        await opts.onDeliverable(deliverable);
+        throw err;
       }
       await opts.onDeliverable(deliverable);
     }

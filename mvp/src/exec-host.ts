@@ -28,6 +28,7 @@ import {
 import { Board } from "./board";
 import { name, normalizeGrant } from "./contracts";
 import { checkCostAlerts } from "./cost-alert";
+import { checkRuntimeDeployLimits } from "./deliverable";
 import { ContractError } from "./contracts-v2";
 import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
@@ -364,6 +365,11 @@ export class ExecHost {
     this.runtimeConfig =
       options.runtimeConfig ??
       (options.runtimeConfigPath ? loadRuntimeConfig(options.runtimeConfigPath) : undefined);
+    // Also validate programmatic configs that did not pass through loadRuntimeConfig.
+    if (this.runtimeConfig?.deploy) {
+      const limitError = checkRuntimeDeployLimits(this.runtimeConfig.deploy);
+      if (limitError) throw new ContractError("INVALID_CONTRACT", limitError.reason);
+    }
     this.actorFactory = options.actorFactory;
     this.onDeliverable = options.onDeliverable;
     this.getDeliverableReviews = options.getDeliverableReviews;
@@ -1269,6 +1275,7 @@ export class ExecHost {
           actor,
           onDeliverable: this.onDeliverable,
           getDeliverableReviews: this.getDeliverableReviews,
+          host: this.host,
           onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
         });
         const cfg: ExecAgentConfig = {

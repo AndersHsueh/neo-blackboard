@@ -38,16 +38,25 @@ export interface RuntimeDeployConfig {
   dir: string;
   allowedFiles: string[];
   maxBytes: number;
-  /** Maximum total deployment size in bytes. Defaults to 1 MiB; at most 16 MiB. */
+  /**
+   * Maximum total deployment size in bytes. Must be a positive integer, at most 16 MiB.
+   * Defaults to 1 MiB. The per-file limit (maxBytes) must not exceed this total limit;
+   * configuration validation and deployment both reject configurations that violate this.
+   */
   maxTotalBytes?: number;
   checkUrl?: string;
   expectedText?: string;
 }
 
+/** Default timeout for the host's getDeliverableReviews callback: 5 seconds. */
+export const DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS = 5_000;
+
 export interface RuntimeLimitsConfig {
   maxConcurrency?: number;
   workerIdleMs?: number;
   scanIntervalMs?: number;
+  /** Separate timeout in milliseconds for getDeliverableReviews. Default: 5000 ms (5 seconds). */
+  deliverableReviewsTimeoutMs?: number;
 }
 
 export interface RuntimeConfig {
@@ -100,6 +109,11 @@ export interface DeliverableReview {
   reviewer: string;
   /** Review time in milliseconds since the Unix epoch. */
   at: number;
+  /**
+   * SHA-256 of the reviewed deliverable bundle (see hashDeliverableFiles).
+   * The deployment handler requires this to match the current bundle.
+   */
+  deliverableHash?: string;
 }
 
 /** Context passed to DeliverableHandler after a worker produces a turn answer. */
@@ -149,7 +163,12 @@ const ALLOWED_SUB_KEYS = new Set(["name", "topic", "type", "from"]);
 
 const ALLOWED_DEPLOY_KEYS = new Set(["dir", "allowedFiles", "maxBytes", "maxTotalBytes", "checkUrl", "expectedText"]);
 
-const ALLOWED_LIMIT_KEYS = new Set(["maxConcurrency", "workerIdleMs", "scanIntervalMs"]);
+const ALLOWED_LIMIT_KEYS = new Set([
+  "maxConcurrency",
+  "workerIdleMs",
+  "scanIntervalMs",
+  "deliverableReviewsTimeoutMs",
+]);
 
 const FORBIDDEN_SECRET_KEYS = new Set([
   "apikey",
@@ -460,6 +479,10 @@ function normalizeDeploy(raw: unknown, baseDir: string): RuntimeDeployConfig {
       "deploy.maxTotalBytes must be a positive integer no greater than 16777216",
     );
   }
+  // A per-file limit larger than the whole bundle limit is an inconsistent configuration.
+  if (maxBytes > maxTotalBytes) {
+    throw new ContractError("INVALID_CONTRACT", "deploy.maxBytes must not exceed deploy.maxTotalBytes");
+  }
   const deploy: RuntimeDeployConfig = { dir, allowedFiles, maxBytes, maxTotalBytes };
   if (obj.checkUrl !== undefined) {
     const u = nonEmptyString(obj.checkUrl, "deploy.checkUrl");
@@ -499,6 +522,15 @@ function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
   }
   if (obj.scanIntervalMs !== undefined) {
     limits.scanIntervalMs = positiveInt(obj.scanIntervalMs, "limits.scanIntervalMs");
+  }
+  if (obj.deliverableReviewsTimeoutMs !== undefined) {
+    limits.deliverableReviewsTimeoutMs = positiveInt(
+      obj.deliverableReviewsTimeoutMs,
+      "limits.deliverableReviewsTimeoutMs",
+    );
+    if (limits.deliverableReviewsTimeoutMs > 2_147_483_647) {
+      throw new ContractError("INVALID_CONTRACT", "invalid runtime config limits.deliverableReviewsTimeoutMs");
+    }
   }
   return limits;
 }
