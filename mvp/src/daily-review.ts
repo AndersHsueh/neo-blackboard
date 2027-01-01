@@ -532,7 +532,7 @@ export class DailyReview {
           nextCheckAt,
           input.escalateTo ?? (existing.escalate_to as string),
           JSON.stringify((input.evidence ?? JSON.parse(existing.evidence as string)) as EvidenceRef[]),
-          input.sourceStartedAt ?? (existing.source_started_at as number) ?? (existing.created_at as number),
+          (existing.source_started_at as number) || (existing.created_at as number),
           now,
           existing.id as string,
         );
@@ -668,14 +668,20 @@ export class DailyReview {
     );
   }
 
-  private markItemResolvedFromSource(itemId: string, reason: string): void {
+  private markItemResolvedFromSource(itemId: string, reason: string, subjectSuffix = ""): void {
     const now = this.clock();
+    const row = this.getOpenItem(itemId);
+    if (!row || row.state === "resolved") return;
+    const subject =
+      subjectSuffix && !row.subject.includes(subjectSuffix.trim())
+        ? row.subject + subjectSuffix
+        : row.subject;
     this.db
       .query(
-        `UPDATE open_items SET state='resolved', resolved_by=?, resolved_at=?, updated_at=?
+        `UPDATE open_items SET state='resolved', subject=?, resolved_by=?, resolved_at=?, updated_at=?
          WHERE id=? AND project=? AND state!='resolved'`,
       )
-      .run("daily-review", now, now, itemId, this.board.project);
+      .run(subject, "daily-review", now, now, itemId, this.board.project);
     this.audit("supervision.resolved", "daily-review", itemId, { reason, via: "source" });
   }
 
@@ -768,8 +774,8 @@ export class DailyReview {
 
     // Dead jobs
     if (withinBudget()) {
-      for (const job of store.all<{ id: string; agent: string; reason: string; due: number }>(
-        "SELECT id,agent,reason,due FROM jobs WHERE project=? AND state='dead'",
+      for (const job of store.all<{ id: string; agent: string; reason: string }>(
+        "SELECT id,agent,reason FROM jobs WHERE project=? AND state='dead'",
         this.board.project,
       )) {
         if (!withinBudget()) break;
@@ -785,7 +791,6 @@ export class DailyReview {
             nextCheckAt: now,
             escalateTo: boss ?? "unresolved",
             evidence: [{ store: "board", table: "jobs", id: job.id }],
-            sourceStartedAt: job.due,
             keepLaterNextCheck: true,
           }),
         );
@@ -802,9 +807,13 @@ export class DailyReview {
         name: string;
         n: number;
         total: number;
+        wait_started: number;
+        last_arrival: number;
       }>(
         `
-   SELECT r.id,r.name,r.agent,a.workflow,count(*) n,json_array_length(r.spec,'$.all') total
+   SELECT r.id,r.name,r.agent,a.workflow,count(*) n,json_array_length(r.spec,'$.all') total,
+          min(json_extract(e.fact,'$.createdAt')) wait_started,
+          max(json_extract(e.fact,'$.createdAt')) last_arrival
    FROM arrivals a JOIN rules r ON r.id=a.rule JOIN events e ON e.id=a.event
    WHERE r.project=? AND r.through_seq IS NULL GROUP BY r.id,a.workflow
    HAVING count(*) < json_array_length(r.spec,'$.all') AND max(json_extract(e.fact,'$.createdAt'))<=?`,
@@ -815,6 +824,8 @@ export class DailyReview {
         if (!withinBudget()) break;
         budget?.consume();
         const sourceRef = "join:" + j.id + ":" + j.workflow;
+        const waitStarted = Number(j.wait_started);
+        const deadline = Number(j.last_arrival) + waitMs;
         push(
           this.upsertOpenItem({
             kind: "join_wait",
@@ -823,13 +834,18 @@ export class DailyReview {
             sourceRef,
             responsibleRole: managerRole,
             responsibleAgent: managerAgent ?? j.agent,
-            deadline: now - waitMs,
+            deadline,
             nextCheckAt: now,
             escalateTo: boss ?? "unresolved",
             evidence: [
-              { store: "board", table: "arrivals", id: String(j.id), note: j.workflow },
+              {
+                store: "board",
+                table: "arrivals",
+                id: String(j.id),
+                note: j.workflow + ";wait_started=" + waitStarted,
+              },
             ],
-            sourceStartedAt: now - waitMs,
+            sourceStartedAt: waitStarted,
             keepLaterNextCheck: true,
           }),
         );
@@ -839,7 +855,7 @@ export class DailyReview {
     // Goals: overdue unfinished goals (ACTIVE/BLOCKED/BUDGET_EXHAUSTED).
     // BUDGET_EXHAUSTED means deadline/budget ended without completion — still unfinished.
     // SUCCEEDED/CANCELLED/FAILED are finished end-states and are not registered;
-    // SUCCEEDED/CANCELLED also resolve any previously registered open item.
+    // SUCCEEDED/CANCELLED/FAILED also resolve any previously registered open item.
     // A goal whose span from creation to deadline crosses a project-timezone natural-day
     // boundary is a commitment; otherwise it is an overdue short goal.
     if (withinBudget() && existsSync(this.goalsDbPath)) {
@@ -854,8 +870,12 @@ export class DailyReview {
           const gid = item.sourceRef.slice("goal:".length);
           const g = byId.get(gid);
           if (!g) continue;
-          if (g.state === "SUCCEEDED" || g.state === "CANCELLED") {
-            this.markItemResolvedFromSource(item.id, "goal_" + g.state.toLowerCase());
+          if (g.state === "SUCCEEDED" || g.state === "CANCELLED" || g.state === "FAILED") {
+            this.markItemResolvedFromSource(
+              item.id,
+              "goal_" + g.state.toLowerCase(),
+              g.state === "FAILED" ? " [FAILED]" : "",
+            );
           }
         }
         const registered = this.db
@@ -1006,7 +1026,6 @@ export class DailyReview {
                       note: row.long_goal_id,
                     },
                   ],
-                  sourceStartedAt: row.last_seen_at,
                   keepLaterNextCheck: true,
           }),
               );
@@ -1856,8 +1875,12 @@ export interface SupervisionTickState {
   projects: number;
   budgetMs: number;
   maxProjects: number;
-  /** First project skipped this tick due to max_projects or wall budget. */
-  skippedForMax?: string;
+  /** Projects selected for this host tick after applying the shared cursor. */
+  plannedProjects?: string[];
+  plannedSet?: Set<string>;
+  /** Full project list rotated so the cursor is first. */
+  rotatedAll?: string[];
+  rotationCommitted?: boolean;
 }
 
 function openSupervisionMetaDb(boardPath: string): Database | null {
@@ -1894,7 +1917,11 @@ export function readProjectRotationCursor(boardPath: string): string {
   }
 }
 
-export function writeProjectRotationCursor(boardPath: string, nextProject: string, now = Date.now()): void {
+export function writeProjectRotationCursor(
+  boardPath: string,
+  nextProject: string,
+  now = Date.now(),
+): void {
   try {
     const dbPath = supervisionDbPath(boardPath);
     if (dbPath === ":memory:" || !existsSync(dbPath)) return;
@@ -1920,26 +1947,44 @@ export function writeProjectRotationCursor(boardPath: string, nextProject: strin
   }
 }
 
-/**
- * Rotate project order so the shared supervision.sqlite cursor is first.
- * Cursor lives in the board database directory (shared by all projects in that db).
- */
-export function rotateProjectsForTick(boardPath: string, projects: string[]): string[] {
-  const start = readProjectRotationCursor(boardPath);
+function rotateProjectList(projects: string[], start: string): string[] {
   if (!start) return projects.slice();
   const idx = projects.indexOf(start);
   if (idx <= 0) return projects.slice();
   return projects.slice(idx).concat(projects.slice(0, idx));
 }
 
-/** Persist the next starting project after a host tick. */
-export function commitProjectRotation(boardPath: string, tick: SupervisionTickState): void {
-  if (tick.skippedForMax) {
-    writeProjectRotationCursor(boardPath, tick.skippedForMax);
-    return;
+function listBoardProjects(board: Board): string[] {
+  try {
+    return board
+      .storeHandle()
+      .all<{ project: string }>("SELECT project FROM projects ORDER BY project")
+      .map((row) => row.project);
+  } catch {
+    return [board.project];
   }
-  if (tick.projects > 0) writeProjectRotationCursor(boardPath, "");
 }
+
+function ensureSupervisionPlan(
+  board: Board,
+  boardPath: string,
+  tick: SupervisionTickState,
+): void {
+  if (tick.plannedSet) return;
+  const all = listBoardProjects(board);
+  const cursor = readProjectRotationCursor(boardPath);
+  const rotated = rotateProjectList(all, cursor);
+  tick.rotatedAll = rotated;
+  tick.plannedProjects = rotated.slice(0, tick.maxProjects);
+  tick.plannedSet = new Set(tick.plannedProjects);
+}
+
+function commitSupervisionRotation(boardPath: string, tick: SupervisionTickState, nextProject: string): void {
+  if (tick.rotationCommitted) return;
+  writeProjectRotationCursor(boardPath, nextProject);
+  tick.rotationCommitted = true;
+}
+
 export function createSupervisionTickState(
   options: TickOptions = {},
 ): SupervisionTickState {
@@ -1956,6 +2001,8 @@ export function createSupervisionTickState(
  * Schedule-host hook. Safe to call after runScheduledReviews.
  * Skips when schema < v8, board is memory-only, budget exhausted, or supervision.sqlite is busy.
  * Never creates supervision.sqlite when schema < v8.
+ * Project rotation is decided and persisted entirely inside this call; the host must keep
+ * iterating projects in baseline order for schedules.
  */
 export function runDailySupervision(
   board: Board,
@@ -1965,14 +2012,6 @@ export function runDailySupervision(
 ): { ran: boolean; skippedReason?: string } {
   const wallNow = options.wallNow ?? (() => performance.now());
   const tick = state ?? createSupervisionTickState(options);
-  if (tick.projects >= tick.maxProjects) {
-    if (!tick.skippedForMax) tick.skippedForMax = board.project;
-    return { ran: false, skippedReason: "max_projects" };
-  }
-  if (wallNow() - tick.startedAt >= tick.budgetMs) {
-    if (!tick.skippedForMax) tick.skippedForMax = board.project;
-    return { ran: false, skippedReason: "budget" };
-  }
   const boardPath = board.storeHandle().path;
   if (boardPath === ":memory:" || boardPath === "") {
     return { ran: false, skippedReason: "memory_board" };
@@ -1980,6 +2019,22 @@ export function runDailySupervision(
   if (board.schemaVersion < DAILY_REVIEW_MIN_SCHEMA_VERSION) {
     return { ran: false, skippedReason: "schema" };
   }
+
+  try {
+    ensureSupervisionPlan(board, boardPath, tick);
+  } catch {
+    return { ran: false, skippedReason: "rotation_plan" };
+  }
+
+  if (!tick.plannedSet!.has(board.project)) {
+    return { ran: false, skippedReason: "rotation" };
+  }
+
+  if (wallNow() - tick.startedAt >= tick.budgetMs) {
+    commitSupervisionRotation(boardPath, tick, board.project);
+    return { ran: false, skippedReason: "budget" };
+  }
+
   const dbPath = supervisionDbPath(boardPath);
   let review: DailyReview | undefined;
   try {
@@ -2001,6 +2056,18 @@ export function runDailySupervision(
     );
     review.runTick(projectBudget);
     tick.projects += 1;
+    if (tick.projects >= (tick.plannedProjects?.length ?? tick.maxProjects)) {
+      const next = tick.rotatedAll?.[tick.plannedProjects!.length] ?? "";
+      commitSupervisionRotation(boardPath, tick, next);
+    } else if (projectBudget.exhausted()) {
+      // Leave remaining planned projects for the next host tick.
+      const idx = tick.plannedProjects!.indexOf(board.project);
+      const next =
+        idx >= 0 && idx + 1 < tick.plannedProjects!.length
+          ? tick.plannedProjects![idx + 1]!
+          : tick.rotatedAll?.[tick.plannedProjects!.length] ?? "";
+      commitSupervisionRotation(boardPath, tick, next);
+    }
     return { ran: true, skippedReason: projectBudget.exhausted() ? "budget" : undefined };
   } catch (error) {
     if (isBusyError(error)) return { ran: false, skippedReason: "busy" };

@@ -9,9 +9,7 @@ import {
   DailyReview,
   DAILY_REVIEW_MIN_SCHEMA_VERSION,
   TickBudget,
-  commitProjectRotation,
   createSupervisionTickState,
-  rotateProjectsForTick,
   runDailySupervision,
 } from "../src/daily-review";
 import { Goals } from "../src/goals";
@@ -908,8 +906,8 @@ test("project rotation across ticks reaches all projects beyond maxProjects", ()
   const seen = new Set<string>();
   for (let round = 0; round < 3; round++) {
     const tick = createSupervisionTickState({ maxProjects: 5, budgetMs: 60_000 });
-    const ordered = rotateProjectsForTick(dbPath, names);
-    for (const project of ordered) {
+    // Host keeps baseline project order; rotation is decided inside runDailySupervision.
+    for (const project of names) {
       const board = new Board(dbPath, project);
       try {
         const result = runDailySupervision(board, now, tick, {
@@ -922,9 +920,63 @@ test("project rotation across ticks reaches all projects beyond maxProjects", ()
         board.close();
       }
     }
-    commitProjectRotation(dbPath, tick);
   }
   expect([...seen].sort()).toEqual(names.slice().sort());
+});
+
+test("schedule fire order stays in baseline project order while supervision rotates", () => {
+  const dir = mkDir("nb16-sched-order-");
+  const names = ["alpha", "beta", "gamma"];
+  const dbPath = makeMigratedDb(dir, 10, names[0]!);
+  for (const name of names.slice(1)) {
+    const b = new Board(dbPath, name);
+    b.close();
+  }
+  const definedAt = bj(2027, 1, 5, 10, 0);
+  const fireAt = bj(2027, 1, 5, 22, 30);
+  for (const project of names) {
+    const board = new Board(dbPath, project);
+    try {
+      board.register({
+        agent: "boss",
+        read: ["schedule", "reports"],
+        publish: ["schedule", "reports"],
+      });
+      board.defineSchedule(
+        {
+          id: "daily-report",
+          agent: "boss",
+          timezone: "Asia/Shanghai",
+          at: "22:00",
+          catchUp: "once",
+          result: { topic: "reports", type: "daily_report.due", summary: "due {{date}}" },
+        },
+        definedAt,
+      );
+    } finally {
+      board.close();
+    }
+  }
+  const fireOrder: string[] = [];
+  const supervisionOrder: string[] = [];
+  const tick = createSupervisionTickState({ maxProjects: 1, budgetMs: 60_000 });
+  for (const project of names) {
+    const board = new Board(dbPath, project);
+    try {
+      const fired = board.tickSchedules(fireAt);
+      if (fired.length) fireOrder.push(project);
+      const result = runDailySupervision(board, fireAt, tick, {
+        ownerControlDbPath: join(dir, "owner-control.sqlite"),
+        goalsDbPath: join(dir, "goals.sqlite"),
+        reviewsDbPath: join(dir, "reviews.sqlite"),
+      });
+      if (result.ran) supervisionOrder.push(project);
+    } finally {
+      board.close();
+    }
+  }
+  expect(fireOrder).toEqual(names);
+  expect(supervisionOrder).toEqual(["alpha"]);
 });
 
 test("A3 loss trail does not leak another org valuation or review", () => {
@@ -1002,6 +1054,195 @@ test("queryLossTrail does not create goals.sqlite when missing", () => {
     expect(existsSync(goalsPath)).toBe(false);
     expect(trail.review.status).toBe("unverified");
     expect(trail.valuation.status).toBe("unverified");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+
+test("FAILED goal resolves previously registered open item with FAILED note", () => {
+  const dir = mkDir("nb16-failed-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const created = Date.now() - 120_000;
+  let now = created;
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const goals = new Goals(join(dir, "goals.sqlite"), { now: () => now });
+  try {
+    setupOrgOn(board);
+    goals.command("boss", "GOPEN fail-1 将失败的目标", "gopen:fail-1", { durationMs: 60_000 });
+    now = created + 90_000;
+    review.syncOpenItemsFromSources();
+    const before = review.listOpenItems().find((i) => i.sourceRef === "goal:fail-1");
+    expect(before?.state).toBe("open");
+    now = created + 30_000; // still within original deadline for FAIL command path
+    // Goals refuse commands after deadline; FAIL while still active using a fresh clock on Goals.
+    const g2 = new Goals(join(dir, "goals.sqlite"), { now: () => created + 10_000 });
+    try {
+      g2.command("boss", "FAIL fail-1 主动失败", "fail:fail-1");
+      expect(JSON.parse(g2.status("fail-1")).state).toBe("FAILED");
+    } finally {
+      g2.close();
+    }
+    now = created + 90_000;
+    review.syncOpenItemsFromSources();
+    const after = review.getOpenItem(before!.id)!;
+    expect(after.state).toBe("resolved");
+    expect(after.subject).toContain("[FAILED]");
+  } finally {
+    goals.close();
+    review.close();
+    board.close();
+  }
+});
+
+test("join_wait activity window starts at first arrival and stays in-window for manager", () => {
+  const dir = mkDir("nb16-join-win-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop", { now: () => now });
+  const review = openReview(board, dir, () => now, { joinWaitMs: 5_000 });
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    board.subscribe({
+      agent: "buyer1",
+      name: "both",
+      all: [
+        { topic: "x", type: "msg", from: "mgr1" },
+        { topic: "x", type: "msg", from: "peer" },
+      ],
+    });
+    board.publish("mgr1", { topic: "x", type: "msg", summary: "leg1" }, "jw1");
+    board.dispatch();
+    const waitStarted = Date.now();
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "经理在等待窗口内" }, "jw-act");
+    now = waitStarted + 6_000;
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.kind === "join_wait");
+    expect(item).toBeTruthy();
+    expect(item!.sourceStartedAt).toBeLessThan(item!.deadline);
+    // second sync must not move the window start
+    const started = item!.sourceStartedAt;
+    now = waitStarted + 7_000;
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(item!.id)!.sourceStartedAt).toBe(started);
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item!.id);
+    expect(esc).toHaveLength(1);
+    expect(esc[0].target).toBe("mgr1");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("dead_job window uses first registration time and detects in-window manager activity", () => {
+  const dir = mkDir("nb16-dead-win-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop", { now: () => now });
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    board.subscribe({
+      agent: "buyer1",
+      name: "once",
+      all: [{ topic: "x", type: "msg", from: "peer" }],
+    });
+    board.publish("peer", { topic: "x", type: "msg", summary: "wake" }, "dead-wake");
+    board.dispatch();
+    const store = board.storeHandle();
+    const job = store.all<{ id: string }>(
+      "SELECT id FROM jobs WHERE project=? AND state!='dead' LIMIT 1",
+      "shop",
+    )[0];
+    expect(job).toBeTruthy();
+    store.write(() => {
+      store.run("UPDATE jobs SET state='dead', reason=? WHERE id=?", "boom", job!.id);
+    });
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.kind === "dead_job");
+    expect(item).toBeTruthy();
+    const started = item!.sourceStartedAt;
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(item!.id)!.sourceStartedAt).toBe(started);
+    review.upsertOpenItem({
+      kind: "dead_job",
+      subject: item!.subject,
+      sourceRef: item!.sourceRef,
+      responsibleRole: "manager",
+      responsibleAgent: "mgr1",
+      deadline: started + 20_000,
+      nextCheckAt: started,
+      keepLaterNextCheck: false,
+    });
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "处理死信" }, "dead-act");
+    now = started + 25_000;
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item!.id);
+    expect(esc).toHaveLength(1);
+    expect(esc[0].target).toBe("mgr1");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+test("inspection_risk window uses first open_items registration not last_seen_at", () => {
+  const dir = mkDir("nb16-insp-win-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now0 = Date.now();
+  let now = now0;
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    const db = new Database(reviewsPath, { create: true, strict: true });
+    try {
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS issue_trackers (" +
+          "project TEXT NOT NULL, long_goal_id TEXT NOT NULL, issue_key TEXT NOT NULL," +
+          "metric TEXT NOT NULL, subject TEXT NOT NULL, occurrence INTEGER NOT NULL DEFAULT 0," +
+          "active_goal_id TEXT, active_creator TEXT, state TEXT NOT NULL," +
+          "cooldown_until INTEGER, last_seen_at INTEGER NOT NULL, last_resolution_reason TEXT," +
+          "PRIMARY KEY(project, long_goal_id, issue_key))",
+      );
+      db.query(
+        "INSERT INTO issue_trackers(project,long_goal_id,issue_key,metric,subject,occurrence,state,last_seen_at) VALUES (?,?,?,?,?,?,?,?)",
+      ).run("shop", "lg1", "iss-1", "cash", "风险主体", 1, "open", now0 - 50_000);
+    } finally {
+      db.close();
+    }
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.kind === "inspection_risk");
+    expect(item).toBeTruthy();
+    const started = item!.sourceStartedAt;
+    expect(started).not.toBe(now0 - 50_000);
+    const db2 = new Database(reviewsPath, { create: false, strict: true });
+    try {
+      db2.query("UPDATE issue_trackers SET last_seen_at=? WHERE issue_key=?").run(now0 + 10_000, "iss-1");
+    } finally {
+      db2.close();
+    }
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(item!.id)!.sourceStartedAt).toBe(started);
+    review.upsertOpenItem({
+      kind: "inspection_risk",
+      subject: item!.subject,
+      sourceRef: item!.sourceRef,
+      responsibleRole: "manager",
+      responsibleAgent: "mgr1",
+      deadline: started + 20_000,
+      nextCheckAt: started,
+      keepLaterNextCheck: false,
+    });
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "巡检处理" }, "insp-act");
+    now = started + 25_000;
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item!.id);
+    expect(esc).toHaveLength(1);
+    expect(esc[0].target).toBe("mgr1");
   } finally {
     review.close();
     board.close();
