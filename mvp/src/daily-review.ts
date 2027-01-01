@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, type Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
@@ -326,6 +326,72 @@ export class TickBudget {
   }
 }
 
+function supervisionLstat(path: string): Stats | null {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) {
+      throw new ContractError("FORBIDDEN", "refusing to open supervision database through symbolic link: " + path);
+    }
+    return st;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Prepare a private supervision database without following links or changing existing directories. */
+function prepareSupervisionFile(path: string): void {
+  supervisionLstat(path);
+  const missing: string[] = [];
+  let dir = dirname(resolve(path));
+  while (true) {
+    try {
+      lstatSync(dir);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      missing.push(dir);
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  for (const d of missing.reverse()) {
+    try {
+      mkdirSync(d, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+    chmodSync(d, 0o700);
+  }
+  let st = supervisionLstat(path);
+  if (!st) {
+    try {
+      const fd = openSync(
+        path,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        fchmodSync(fd, 0o600);
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      st = supervisionLstat(path);
+      if (!st) throw error;
+    }
+  }
+  // Tighten broader permissions; leave an existing file that is already stricter unchanged.
+  if (st.isFile() && ((st.mode & 0o7777) & ~0o600) !== 0) {
+    supervisionLstat(path);
+    chmodSync(path, 0o600);
+  }
+}
+
 export class DailyReview {
   private db: Database;
   private readonly clock: () => number;
@@ -357,6 +423,15 @@ export class DailyReview {
     if (dbPath === ":memory:") {
       this.db = new Database(":memory:", { create: true, strict: true });
     } else {
+      prepareSupervisionFile(dbPath);
+      supervisionLstat(dbPath);
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        const sidecar = dbPath + suffix;
+        const st = supervisionLstat(sidecar);
+        if (st && st.isFile() && ((st.mode & 0o7777) & ~0o600) !== 0) {
+          chmodSync(sidecar, 0o600);
+        }
+      }
       this.db = new Database(dbPath, { create: true, strict: true });
     }
     this.busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_SUPERVISION_BUSY_TIMEOUT_MS;
@@ -592,6 +667,27 @@ export class DailyReview {
     const actor = name(actorInput);
     const item = this.getOpenItem(itemIdInput);
     if (!item) throw new ContractError("STATE_CONFLICT", "unknown open item");
+    const { boss } = this.resolveBoss();
+    // Use the escalation history: source synchronization may reset open_items.escalate_to.
+    const latest = this.db
+      .query<{ target: string }, [string, string]>(
+        "SELECT target FROM escalations WHERE project=? AND item_id=? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(this.board.project, item.id);
+    const currentTarget = latest && latest.target !== "unresolved" ? latest.target : null;
+    const allowed =
+      (item.responsibleAgent !== null && actor === item.responsibleAgent) ||
+      (currentTarget !== null && actor === currentTarget) ||
+      (boss !== null && actor === boss);
+    if (!allowed) {
+      this.audit("supervision.acknowledge_denied", actor, item.id, {
+        reason: "FORBIDDEN",
+        state: item.state,
+        responsibleAgent: item.responsibleAgent,
+        currentEscalationTarget: currentTarget,
+      });
+      throw new ContractError("FORBIDDEN", "actor cannot acknowledge open item");
+    }
     if (item.state === "resolved") {
       throw new ContractError("STATE_CONFLICT", "resolved item cannot be acknowledged");
     }
@@ -828,6 +924,42 @@ export class DailyReview {
       if (item) created.push(item);
     };
     const withinBudget = () => !budget || !budget.exhausted();
+
+    // Close join-wait and dead-job items whose source condition has cleared, including acknowledged ones.
+    for (const item of this.listOpenItems()) {
+      if (!withinBudget()) break;
+      if (item.state === "resolved") continue;
+      let cleared = false;
+      if (item.kind === "dead_job" && item.sourceRef.startsWith("dead:")) {
+        const job = store.one<{ state: string }>(
+          "SELECT state FROM jobs WHERE project=? AND id=?",
+          this.board.project,
+          item.sourceRef.slice("dead:".length),
+        );
+        cleared = !!job && job.state !== "dead";
+      } else if (item.kind === "join_wait" && item.sourceRef.startsWith("join:")) {
+        const rest = item.sourceRef.slice("join:".length);
+        const sep = rest.indexOf(":");
+        if (sep > 0) {
+          const ruleId = rest.slice(0, sep);
+          const workflow = rest.slice(sep + 1);
+          const rule = store.one<{ through_seq: number | null; n: number; total: number }>(
+            `SELECT r.through_seq,
+                    (SELECT count(*) FROM arrivals a WHERE a.rule=r.id AND a.workflow=?) n,
+                    json_array_length(r.spec,'$.all') total
+             FROM rules r WHERE r.project=? AND CAST(r.id AS TEXT)=?`,
+            workflow,
+            this.board.project,
+            ruleId,
+          );
+          cleared = !!rule && (rule.through_seq !== null || rule.n >= rule.total);
+        }
+      }
+      if (cleared) {
+        budget?.consume();
+        this.markItemResolvedFromSource(item.id, "source_cleared");
+      }
+    }
 
     // Dead jobs
     if (withinBudget()) {
@@ -1992,6 +2124,7 @@ function inspectionSourceRef(issueKey: string, occurrence: number): string {
 function openSupervisionMetaDb(boardPath: string): Database | null {
   if (boardPath === ":memory:" || boardPath === "") return null;
   const dbPath = supervisionDbPath(boardPath);
+  supervisionLstat(dbPath);
   if (!existsSync(dbPath)) return null;
   return openReadOnlyDatabase(dbPath, { strict: true });
 }
@@ -2026,7 +2159,9 @@ export function writeProjectRotationCursor(
 ): void {
   try {
     const dbPath = supervisionDbPath(boardPath);
-    if (dbPath === ":memory:" || !existsSync(dbPath)) return;
+    if (dbPath === ":memory:") return;
+    supervisionLstat(dbPath);
+    if (!existsSync(dbPath)) return;
     const db = new Database(dbPath, { create: false, strict: true });
     try {
       db.exec("PRAGMA busy_timeout=200");

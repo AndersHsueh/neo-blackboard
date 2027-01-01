@@ -1618,3 +1618,259 @@ test("inspection_risk start correction only moves earlier and writes an audit", 
     board.close();
   }
 });
+
+test("cleared join_wait and dead_job sources close open and acknowledged items and remove them from report risks", () => {
+  const dir = mkDir("nb16-source-cleared-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop", { now: () => now });
+  const review = openReview(board, dir, () => now, { joinWaitMs: 1_000 });
+  try {
+    setupOrgOn(board);
+    for (const ruleName of ["complete", "cancel", "pending"]) {
+      board.subscribe({
+        agent: "buyer1",
+        name: ruleName,
+        all: [
+          { topic: "x", type: "msg", from: "mgr1" },
+          { topic: "x", type: "msg", from: "peer" },
+        ],
+      });
+    }
+    board.subscribe({
+      agent: "buyer1",
+      name: "dead-source",
+      all: [{ topic: "room", type: "chat", from: "mgr1" }],
+    });
+    board.publish("mgr1", { topic: "x", type: "msg", summary: "first leg" }, "clear-leg1");
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "dead candidate" }, "clear-dead");
+    board.dispatch();
+    const store = board.storeHandle();
+    const jobs = store.all<{ id: string }>("SELECT id FROM jobs WHERE project=?", "shop");
+    expect(jobs.length).toBeGreaterThan(0);
+    const deadId = jobs[0].id;
+    store.write(() => {
+      store.run("UPDATE jobs SET state='dead', reason='boom' WHERE id=?", deadId);
+    });
+    now = Date.now() + 10_000;
+    review.syncOpenItemsFromSources();
+
+    const ruleId = (n: string) =>
+      store.one<{ id: number }>("SELECT id FROM rules WHERE project=? AND name=?", "shop", n)!.id;
+    const joinItem = (n: string) =>
+      review.listOpenItems().find((i) => i.kind === "join_wait" && i.sourceRef.startsWith("join:" + ruleId(n) + ":"))!;
+    const completed = joinItem("complete");
+    const cancelled = joinItem("cancel");
+    const pending = joinItem("pending");
+    const dead = review.listOpenItems().find((i) => i.kind === "dead_job" && i.sourceRef === "dead:" + deadId)!;
+    expect(completed).toBeTruthy();
+    expect(cancelled).toBeTruthy();
+    expect(pending).toBeTruthy();
+    expect(dead).toBeTruthy();
+
+    review.syncOpenItemsFromSources();
+    for (const i of [completed, cancelled, pending, dead]) {
+      expect(review.getOpenItem(i.id)!.state).toBe("open");
+    }
+    const before = review.generateManualReport("boss", "2027-01-02");
+    expect((before.content.risks.data as { id: string }[]).map((i) => i.id)).toContain(dead.id);
+
+    review.acknowledgeItem("boss", completed.id);
+    review.acknowledgeItem("boss", dead.id);
+    expect(review.getOpenItem(completed.id)!.state).toBe("acknowledged");
+    expect(review.getOpenItem(dead.id)!.state).toBe("acknowledged");
+
+    store.write(() => {
+      store.run("UPDATE rules SET through_seq=0 WHERE id=?", ruleId("cancel"));
+      store.run("INSERT INTO arrivals(rule,workflow,slot,event) SELECT ?,?,1,event FROM arrivals WHERE rule=? LIMIT 1",
+        ruleId("complete"),
+        completed.sourceRef.slice(("join:" + ruleId("complete") + ":").length),
+        ruleId("complete"));
+      store.run("UPDATE jobs SET state='done' WHERE id=?", deadId);
+    });
+
+    review.syncOpenItemsFromSources();
+    for (const i of [completed, cancelled, dead]) {
+      const after = review.getOpenItem(i.id)!;
+      expect(after.state).toBe("resolved");
+      expect(after.resolvedBy).toBe("daily-review");
+      const audit = store.all<{ detail: string }>(
+        "SELECT detail FROM audit_log WHERE project=? AND action='supervision.resolved' AND ref=?",
+        "shop",
+        i.id,
+      );
+      expect(audit).toHaveLength(1);
+      expect(JSON.parse(audit[0].detail).reason).toBe("source_cleared");
+    }
+    expect(review.getOpenItem(completed.id)!.acknowledgedBy).toBe("boss");
+    expect(review.getOpenItem(pending.id)!.state).toBe("open");
+
+    review.syncOpenItemsFromSources();
+    const afterReport = review.generateManualReport("boss", "2027-01-03");
+    for (const i of [completed, cancelled, dead]) {
+      expect(review.getOpenItem(i.id)!.state).toBe("resolved");
+      expect(JSON.stringify(afterReport.content.risks)).not.toContain(i.id);
+    }
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("supervision database rejects dangling and existing-target symlinks without creating targets", async () => {
+  const { symlinkSync, lstatSync } = await import("node:fs");
+  const { readProjectRotationCursor, writeProjectRotationCursor } = await import("../src/daily-review");
+  const dir = mkDir("nb16-symlink-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const board = new Board(dbPath, "shop");
+  const link = join(dir, "supervision.sqlite");
+  try {
+    const missing = join(dir, "missing-target.sqlite");
+    symlinkSync(missing, link);
+    expect(() => new DailyReview(board, link)).toThrow(/symbolic link/);
+    expect(existsSync(missing)).toBe(false);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readProjectRotationCursor(dbPath)).toBe("");
+    writeProjectRotationCursor(dbPath, "shop");
+    expect(existsSync(missing)).toBe(false);
+    const { unlinkSync } = await import("node:fs");
+    unlinkSync(link);
+
+    const target = join(dir, "other-target");
+    writeFileSync(target, "unchanged", { mode: 0o644 });
+    const { chmodSync, readFileSync } = await import("node:fs");
+    chmodSync(target, 0o644);
+    symlinkSync(target, link);
+    expect(() => new DailyReview(board, link)).toThrow(/symbolic link/);
+    expect(readFileSync(target, "utf8")).toBe("unchanged");
+    expect(lstatSync(target).mode & 0o777).toBe(0o644);
+    expect(readProjectRotationCursor(dbPath)).toBe("");
+    writeProjectRotationCursor(dbPath, "shop");
+    expect(readFileSync(target, "utf8")).toBe("unchanged");
+    expect(existsSync(target + "-wal")).toBe(false);
+    expect(existsSync(target + "-shm")).toBe(false);
+
+    expect(() => runDailySupervision(board, Date.now())).toThrow(/symbolic link/);
+  } finally {
+    board.close();
+  }
+});
+
+test("supervision database uses private permissions and preserves existing directory permissions", async () => {
+  const { chmodSync, statSync } = await import("node:fs");
+  const dir = mkDir("nb16-perms-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const board = new Board(dbPath, "shop");
+  const mode = (p: string) => statSync(p).mode & 0o777;
+  const previous = process.umask(0o022);
+  try {
+    const nested = join(dir, "new-parent", "new-child");
+    const fresh = join(nested, "supervision.sqlite");
+    const r1 = new DailyReview(board, fresh);
+    try {
+      expect(mode(fresh)).toBe(0o600);
+      expect(mode(nested)).toBe(0o700);
+      expect(mode(join(dir, "new-parent"))).toBe(0o700);
+    } finally {
+      r1.close();
+    }
+
+    chmodSync(dir, 0o755);
+    const existingDirFile = join(dir, "supervision.sqlite");
+    const r2 = new DailyReview(board, existingDirFile);
+    r2.close();
+    expect(mode(dir)).toBe(0o755);
+    expect(mode(existingDirFile)).toBe(0o600);
+
+    chmodSync(existingDirFile, 0o644);
+    const r3 = new DailyReview(board, existingDirFile);
+    try {
+      expect(mode(existingDirFile)).toBe(0o600);
+      expect(mode(dir)).toBe(0o755);
+    } finally {
+      r3.close();
+    }
+    expect(mode(existingDirFile)).toBe(0o600);
+  } finally {
+    process.umask(previous);
+    board.close();
+  }
+});
+
+test("acknowledgeItem allows responsible agent, current escalation target, and host only", () => {
+  const dir = mkDir("nb16-ack-auth-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop", { now: () => now });
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    const make = (ref: string, responsibleAgent: string) =>
+      review.upsertOpenItem({
+        kind: "short_goal",
+        subject: "确认权限 " + ref,
+        sourceRef: "goal:" + ref,
+        responsibleRole: "buyer",
+        responsibleAgent,
+        deadline: now + 5_000,
+        escalateTo: "boss",
+        sourceStartedAt: now - 1_000,
+      });
+
+    const own = make("ack-own", "buyer1");
+    expect(review.acknowledgeItem("buyer1", own.id).acknowledgedBy).toBe("buyer1");
+
+    const host = make("ack-host", "buyer1");
+    expect(review.acknowledgeItem("boss", host.id).acknowledgedBy).toBe("boss");
+
+    const denied = (actor: string, id: string) => {
+      const before = review.getOpenItem(id)!;
+      const count = () =>
+        board.storeHandle().all<{ detail: string }>(
+          "SELECT detail FROM audit_log WHERE project=? AND action='supervision.acknowledge_denied' AND agent=? AND ref=?",
+          "shop",
+          actor,
+          id,
+        );
+      const n = count().length;
+      let code = "";
+      try {
+        review.acknowledgeItem(actor, id);
+      } catch (error) {
+        if (error instanceof ContractError) code = error.code;
+        else throw error;
+      }
+      expect(code).toBe("FORBIDDEN");
+      expect(review.getOpenItem(id)!).toEqual(before);
+      const after = count();
+      expect(after).toHaveLength(n + 1);
+      expect(JSON.parse(after[after.length - 1].detail).reason).toBe("FORBIDDEN");
+    };
+
+    const escalated = make("ack-escalated", "buyer1");
+    const other = make("ack-previous", "buyer1");
+    denied("mgr1", escalated.id);
+    denied("peer", escalated.id);
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "经理在岗" }, "ack-mgr-active");
+    now += 6_000;
+    const esc = review.escalateDueItems().find((e) => e.itemId === escalated.id)!;
+    expect(esc.target).toBe("mgr1");
+    const acked = review.acknowledgeItem("mgr1", escalated.id);
+    expect(acked.state).toBe("acknowledged");
+    expect(acked.acknowledgedBy).toBe("mgr1");
+    denied("peer", escalated.id);
+
+    // After escalation moves to the boss, the previous manager is no longer the current target.
+    review.escalateDueItems();
+    expect(review.listEscalations(other.id).map((e) => e.target)).toEqual(["mgr1"]);
+    board.control("mgr1", "offline");
+    now += 3_600_001;
+    review.escalateDueItems();
+    expect(review.listEscalations(other.id).at(-1)!.target).toBe("boss");
+    denied("mgr1", other.id);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
