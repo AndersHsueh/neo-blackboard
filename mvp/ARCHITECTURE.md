@@ -97,8 +97,8 @@ schedule-host 每次触发并派发日程后，在同一个 tick 循环内执行
 - 需要自定义验收回调的目标，schedule-host 无法执行巡检，该次尝试记为失败并告警。
 - reviews.sqlite 和白板库放在同一目录。
 - schedule-host 执行巡检时始终启用契约权限检查。
-- 快照文件使用与版本文件相同的只读检查：先检查 lstat，再以 O_NOFOLLOW|O_NONBLOCK 打开，通过 fstat 确认是同一普通文件（dev/ino 一致）后从文件描述符读取。符号链接、FIFO、目录等不合规文件会被拒绝，巡检记为 undetermined 并写审计。
-- 巡检按至少一次执行。每个周期最多尝试 3 次，reviews.sqlite 的 review_inspection_state.attempts 记录尝试次数；巡检完成后才写 last_run。3 次都未完成时，写审计并向项目宿主告警，然后进入下一周期。
+- 快照文件与知识版本文件采用父目录 realpath + dev/ino 核对（打开前核对一次，以 O_NOFOLLOW|O_NONBLOCK 打开 fd 并比对 fd dev/ino 后再核对一次父目录）；两次核对之间替换 0700 父目录的极窄竞态要求攻击者具备宿主目录写权限，属于威胁模型之外。符号链接、FIFO、目录或无父目录身份的旧快照记录会被拒绝，巡检记为 undetermined 并写审计。
+- 巡检连接的 SQLite busy_timeout 为 200ms，单次 tick 内巡检总时限为 1000ms，超时计入一次失败尝试。每个周期最多尝试 3 次，reviews.sqlite 的 review_inspection_state.attempts 记录尝试次数；巡检完成后才写 last_run。中间失败只写审计，仅在 3 次用尽时向项目宿主告警一次，随后进入下一周期。
 
 ## 信任边界与接入
 

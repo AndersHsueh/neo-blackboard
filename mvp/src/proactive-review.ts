@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Board } from "./board";
-import { readRegularFileLimited } from "./handover";
+import { captureParentDirIdentity, readRegularFileWithParentCheck, type ParentDirIdentity } from "./handover";
 import {
   MAX_REVIEW_ATTEMPTS,
   beginReviewAttempt,
@@ -243,6 +243,7 @@ export interface RoleAdjustmentRecord {
 export interface ProactiveReviewOptions {
   now?: () => number;
   hostEventTopic?: string;
+  busyTimeoutMs?: number;
 }
 
 const REVIEWS_SCHEMA = `
@@ -350,6 +351,9 @@ CREATE TABLE IF NOT EXISTS review_snapshot_files (
   source_id TEXT NOT NULL,
   file_path TEXT NOT NULL,
   registered_by TEXT NOT NULL,
+  parent_realpath TEXT,
+  parent_dev INTEGER,
+  parent_ino INTEGER,
   PRIMARY KEY (project, source_id)
 );
 `;
@@ -360,9 +364,12 @@ class SnapshotFileError extends Error {
   }
 }
 
-function snapshotFileReader(path: string): SnapshotReader {
+function snapshotFileReader(path: string, expectedParent: ParentDirIdentity | null): SnapshotReader {
   return () => {
-    const result = readRegularFileLimited(path);
+    if (!expectedParent) {
+      throw new SnapshotFileError("parent_identity_missing_reregister_required");
+    }
+    const result = readRegularFileWithParentCheck(path, expectedParent);
     if (result.kind === "missing") throw new SnapshotFileError("missing");
     if (result.kind === "invalid") throw new SnapshotFileError(result.reason);
     try {
@@ -396,7 +403,6 @@ export function reportScheduledReviewError(board: Board, ref: string, error: unk
     store.write(() => {
       const detail = JSON.stringify({ project: board.project, ref, error: message });
       store.record("review.inspection_failed", "schedule-host", ref, detail);
-      store.record("review.alert", "schedule-host", ref, detail);
     });
   } catch {
     // The alert below is still emitted if the audit database is unavailable.
@@ -542,19 +548,36 @@ export class ProactiveReview {
     this.hostEventTopic = options.hostEventTopic;
 
     mkdirSync(dirname(this.reviewsPath), { recursive: true, mode: 0o700 });
+    const busyTimeout = options.busyTimeoutMs ?? 5000;
+    if (!Number.isSafeInteger(busyTimeout) || busyTimeout < 0) {
+      throw new ContractError("INVALID_CONTRACT", "invalid busyTimeoutMs");
+    }
     this.db = new Database(this.reviewsPath, { create: true, strict: true });
     this.db.exec(
-      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON",
+      "PRAGMA busy_timeout=" + busyTimeout + "; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON",
     );
     this.db.exec(REVIEWS_SCHEMA);
     ensureReviewRetrySchema(this.db);
     const files = this.db
-      .query<{ source_id: string; file_path: string }, [string]>(
-        "SELECT source_id,file_path FROM review_snapshot_files WHERE project=?",
+      .query<
+        {
+          source_id: string;
+          file_path: string;
+          parent_realpath: string | null;
+          parent_dev: number | null;
+          parent_ino: number | null;
+        },
+        [string]
+      >(
+        "SELECT source_id,file_path,parent_realpath,parent_dev,parent_ino FROM review_snapshot_files WHERE project=?",
       )
       .all(this.project);
     for (const file of files) {
-      this.snapshotSources.set(file.source_id, snapshotFileReader(file.file_path));
+      const parent: ParentDirIdentity | null =
+        file.parent_realpath !== null && file.parent_dev !== null && file.parent_ino !== null
+          ? { realpath: file.parent_realpath, dev: file.parent_dev, ino: file.parent_ino }
+          : null;
+      this.snapshotSources.set(file.source_id, snapshotFileReader(file.file_path, parent));
     }
   }
 
@@ -621,13 +644,19 @@ export class ProactiveReview {
     const host = this.requireProjectHost(actor);
     const id = name(sourceId);
     const path = resolve(nonEmpty(filePath, "filePath", 4096));
+    const parent = captureParentDirIdentity(path);
     this.db
       .query(
-        `INSERT INTO review_snapshot_files(project,source_id,file_path,registered_by) VALUES (?,?,?,?)
-        ON CONFLICT(project,source_id) DO UPDATE SET file_path=excluded.file_path,registered_by=excluded.registered_by`,
+        `INSERT INTO review_snapshot_files(project,source_id,file_path,registered_by,parent_realpath,parent_dev,parent_ino) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(project,source_id) DO UPDATE SET
+          file_path=excluded.file_path,
+          registered_by=excluded.registered_by,
+          parent_realpath=excluded.parent_realpath,
+          parent_dev=excluded.parent_dev,
+          parent_ino=excluded.parent_ino`,
       )
-      .run(this.project, id, path, host);
-    this.snapshotSources.set(id, snapshotFileReader(path));
+      .run(this.project, id, path, host, parent.realpath, parent.dev, parent.ino);
+    this.snapshotSources.set(id, snapshotFileReader(path, parent));
   }
 
   /** Host-only: register a deterministic comparison rule (TL0 #2: zero model calls). */
@@ -848,7 +877,7 @@ export class ProactiveReview {
             results.push(saved);
             continue;
           }
-          const attempts = beginReviewAttempt(this.db, cycle);
+          const attempts = beginReviewAttempt(this.db, cycle, this.board);
           if (attempts === null) continue;
           if (attempts === 0) {
             exhaustReviewCycle(
@@ -939,11 +968,24 @@ export class ProactiveReview {
         store.record(action, host, ref, JSON.stringify(detail));
       });
     }
-    if (this.hostEventTopic && host !== "unresolved") {
+    const topic =
+      this.hostEventTopic ??
+      (detail.detail === "parent_identity_missing_reregister_required" ? "alerts" : undefined);
+    if (topic && host !== "unresolved") {
       try {
         this.board.publish(
           host,
-          { topic: this.hostEventTopic, type: action, summary: action + " " + ref },
+          {
+            topic,
+            type:
+              detail.detail === "parent_identity_missing_reregister_required"
+                ? "review.snapshot_reregister_required"
+                : action,
+            summary:
+              detail.detail === "parent_identity_missing_reregister_required"
+                ? "快照源缺少父目录身份，需要宿主重新登记: " + ref
+                : action + " " + ref,
+          },
           eventKey,
         );
       } catch {

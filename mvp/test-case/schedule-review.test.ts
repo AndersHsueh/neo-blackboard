@@ -328,7 +328,7 @@ test("real schedule-host tick inspects with a mock clock and no new messages, pe
     expect(f.inspections().map((i) => i.long_goal_id)).toEqual(["inventory", "inventory"]);
     const audits = f.board.audit();
     expect(audits.filter((a) => a.action === "review.inspection_failed")).toHaveLength(3);
-    expect(audits.filter((a) => a.action === "review.alert")).toHaveLength(4);
+    expect(audits.filter((a) => a.action === "review.alert")).toHaveLength(1);
     expect(audits.find((a) => a.action === "review.alert")!.detail).toContain("injected inspection failure");
     await until(() => f.output().stderr.includes("injected inspection failure"));
 
@@ -676,3 +676,227 @@ test("schedule-host rejects symlink, FIFO and directory snapshot files without b
     await f.close();
   }
 }, 15000);
+
+
+test("goals database write-lock causes scheduled review to time out within budget, count as one attempt, and leave schedules unaffected", async () => {
+  const f = fixture();
+  let pr: ProactiveReview | undefined;
+  let locker: Database | undefined;
+  try {
+    pr = new ProactiveReview(f.board, f.goals, f.reviewsPath, { now: () => start });
+    pr.registerSnapshotFileSource("host", "shop-feed", join(f.dir, "snapshot.json"));
+    f.createGoal(pr, "inventory");
+    f.snapshot(due);
+
+    // Hold an exclusive write transaction on goals.sqlite externally.
+    locker = new Database(f.goalsPath, { strict: true });
+    locker.exec("BEGIN IMMEDIATE");
+
+    f.board.tickSchedules(due);
+    const t0 = performance.now();
+    const quiet = console.error;
+    try {
+      console.error = () => {};
+      runScheduledReviews(f.board, due);
+    } finally {
+      console.error = quiet;
+    }
+    const elapsed = performance.now() - t0;
+
+    // Must fail fast under REVIEW_BUSY_TIMEOUT_MS (200ms) & REVIEW_TICK_BUDGET_MS (1000ms), never blocking 5000ms!
+    expect(elapsed).toBeLessThan(1500);
+    expect(query(f.reviewsPath, "SELECT last_run,attempts FROM review_inspection_state")).toEqual([
+      { last_run: null, attempts: 1 },
+    ]);
+    expect(f.board.audit().filter((a) => a.action === "review.inspection_failed")).toHaveLength(1);
+    // Intermediate failure writes audit only, NO alert!
+    expect(f.board.audit().filter((a) => a.action === "review.alert")).toHaveLength(0);
+    // Schedule firing in the same tick was unaffected.
+    expect(f.board.scheduleFires("review:inventory").filter((x) => x.mode !== "skipped")).toHaveLength(1);
+
+    // Also verify tick budget check: when wallNow exceeds tickBudgetMs before starting a due goal, it records a failed attempt.
+    locker.exec("ROLLBACK");
+    locker.close();
+    locker = undefined;
+    let fakeWall = 0;
+    const quiet2 = console.error;
+    try {
+      console.error = () => {};
+      runScheduledReviews(f.board, due + 1000, {
+        tickBudgetMs: 1000,
+        wallNow: () => {
+          fakeWall += 1500;
+          return fakeWall;
+        },
+      });
+    } finally {
+      console.error = quiet2;
+    }
+    expect(query(f.reviewsPath, "SELECT last_run,attempts FROM review_inspection_state")).toEqual([
+      { last_run: null, attempts: 2 },
+    ]);
+    expect(f.board.audit().filter((a) => a.action === "review.inspection_failed")).toHaveLength(2);
+    expect(f.board.audit().filter((a) => a.action === "review.alert")).toHaveLength(0);
+  } finally {
+    try { locker?.exec("ROLLBACK"); } catch {}
+    locker?.close();
+    pr?.close();
+    await f.close();
+  }
+}, 15000);
+
+test("replacing snapshot parent directory with a symlink or reading legacy record without parent identity marks undetermined, audits, and emits prompt event", async () => {
+  const f = fixture();
+  let pr: ProactiveReview | undefined;
+  try {
+    const snapDir = join(f.dir, "snaps");
+    const altDir = join(f.dir, "alt-snaps");
+    mkdirSync(snapDir);
+    mkdirSync(altDir);
+    const snapFile = join(snapDir, "feed.json");
+    const altFile = join(altDir, "feed.json");
+    const payload = JSON.stringify({
+      source: "parent-check",
+      at: due,
+      data: { items: [{ id: "sku-1", unsoldDays: 20 }] },
+    });
+    writeFileSync(snapFile, payload);
+    writeFileSync(altFile, payload);
+
+    pr = new ProactiveReview(f.board, f.goals, f.reviewsPath, { now: () => start });
+    pr.registerSnapshotFileSource("host", "parent-check", snapFile);
+    pr.createLongTermGoal("host", {
+      id: "parent-goal",
+      org: "store",
+      title: "父目录安全检查",
+      ownerRole: "ops",
+      metrics: [{ id: "unsold", label: "滞销天数", kind: "max_unsold_days", threshold: 14 }],
+      constraints: [],
+      snapshotSource: "parent-check",
+      reviewPeriodMs: day,
+      schedule: {
+        agent: "host",
+        timezone: "Asia/Shanghai",
+        at: "10:00",
+        result: { topic: "schedule", type: "review.tick", summary: "parent check" },
+      },
+    });
+
+    // Also create a legacy snapshot source row without parent_realpath/dev/ino (simulating pre-#13 record).
+    pr.registerSnapshotFileSource("host", "legacy-src", altFile);
+    pr.createLongTermGoal("host", {
+      id: "legacy-goal",
+      org: "store",
+      title: "旧快照记录检查",
+      ownerRole: "ops",
+      metrics: [{ id: "unsold", label: "滞销天数", kind: "max_unsold_days", threshold: 14 }],
+      constraints: [],
+      snapshotSource: "legacy-src",
+      reviewPeriodMs: day,
+      schedule: {
+        agent: "host",
+        timezone: "Asia/Shanghai",
+        at: "10:00",
+        result: { topic: "schedule", type: "review.tick", summary: "legacy check" },
+      },
+    });
+    pr.close();
+    pr = undefined;
+
+    // Clear parent identity on legacy-src to simulate legacy record.
+    const db = new Database(f.reviewsPath, { strict: true });
+    try {
+      db.query(
+        "UPDATE review_snapshot_files SET parent_realpath=NULL, parent_dev=NULL, parent_ino=NULL WHERE source_id='legacy-src'",
+      ).run();
+    } finally {
+      db.close();
+    }
+
+    // Swap snapDir with a symlink pointing to altDir!
+    rmSync(snapDir, { recursive: true, force: true });
+    symlinkSync(altDir, snapDir);
+
+    f.setClock(due);
+    f.startHost();
+    await f.waitTicks();
+
+    expect(f.inspections().map((i) => [i.long_goal_id, i.status]).sort()).toEqual([
+      ["legacy-goal", "undetermined"],
+      ["parent-goal", "undetermined"],
+    ]);
+    const audits = f.board.audit().filter((a) => a.action === "review.undetermined");
+    expect(audits).toHaveLength(2);
+    const parentAudit = audits.find((a) => a.ref === "parent-goal")!;
+    expect(JSON.parse(parentAudit.detail)).toMatchObject({
+      reason: "snapshot_read_error",
+      detail: "parent_dir_symlink",
+    });
+    const legacyAudit = audits.find((a) => a.ref === "legacy-goal")!;
+    expect(JSON.parse(legacyAudit.detail)).toMatchObject({
+      reason: "snapshot_read_error",
+      detail: "parent_identity_missing_reregister_required",
+    });
+    // Prompt event emitted on board for legacy record requiring re-registration.
+    const promptEvents = query<{ fact: string }>(
+      f.dbPath,
+      "SELECT fact FROM events WHERE json_extract(fact,'$.type')='review.snapshot_reregister_required'",
+    );
+    expect(promptEvents).toHaveLength(1);
+    expect(query(f.goalsPath, "SELECT id FROM goals")).toHaveLength(0);
+  } finally {
+    pr?.close();
+    await f.close();
+  }
+}, 15000);
+
+test("three SIGKILL interruptions emit three inspection_failed audits and only one review.alert on exhaustion", async () => {
+  const f = fixture();
+  let pr: ProactiveReview | undefined;
+  try {
+    pr = new ProactiveReview(f.board, f.goals, f.reviewsPath, { now: () => start });
+    pr.registerSnapshotFileSource("host", "shop-feed", join(f.dir, "snapshot.json"));
+    f.createGoal(pr, "sigkill-goal");
+    f.snapshot(due);
+
+    const marker = join(f.dir, "sigkill-stop-marker");
+    await f.addCrashHook([
+      'const { ProactiveReview: KillReview } = await import(' + JSON.stringify(resolve(import.meta.dir, "../src/proactive-review.ts")) + ');',
+      'const { writeFileSync: killWrite } = await import("node:fs");',
+      'const origInspect = KillReview.prototype.inspectGoal;',
+      'KillReview.prototype.inspectGoal = function (...args: any[]) {',
+      '  killWrite(' + JSON.stringify(marker) + ', String(Date.now()));',
+      '  process.kill(process.pid, "SIGSTOP");',
+      '  return origInspect.apply(this, args);',
+      '};',
+    ].join("\n"));
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (existsSync(marker)) rmSync(marker);
+      f.setClock(due + (attempt - 1) * 1000);
+      f.startHost();
+      await until(() => existsSync(marker));
+      const proc = [...children].find((child) => child.exitCode === null && child.signalCode === null);
+      if (!proc) throw Error("schedule-host missing");
+      proc.kill("SIGKILL");
+      await f.reapCrashed();
+      expect(f.board.audit().filter((a) => a.action === "review.alert")).toHaveLength(0);
+    }
+
+    // 4th start detects 3 exhausted attempts, records final audit + single review.alert to host, and skips cycle.
+    f.setClock(due + 4000);
+    f.startHost();
+    await until(() => f.board.audit().some((a) => a.action === "review.inspection_exhausted"));
+    await f.waitTicks();
+
+    expect(f.board.audit().filter((a) => a.action === "review.inspection_failed")).toHaveLength(3);
+    expect(f.board.audit().filter((a) => a.action === "review.inspection_exhausted")).toHaveLength(1);
+    const alerts = f.board.audit().filter((a) => a.action === "review.alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.agent).toBe("host");
+    await f.stopHost();
+  } finally {
+    pr?.close();
+    await f.close();
+  }
+}, 25000);

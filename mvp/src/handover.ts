@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError, type Appointment } from "./contracts-v2";
@@ -123,6 +123,7 @@ export interface WakeContext {
 
 export interface KnowledgeHandoverOptions {
   now?: () => number;
+  stateDir: string;
 }
 
 interface BindingDbRow {
@@ -711,6 +712,132 @@ const MAX_VERSION_FILE_BYTES = 2 * 1024 * 1024;
  * 3. fstatSync on the opened fd to re-confirm it is the same regular file (dev/ino) within size limit.
  * 4. Read all bytes from the fd once and close it.
  */
+export interface ParentDirIdentity {
+  realpath: string;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Capture the realpath and (dev, ino) of a file's parent directory.
+ * Rejects symlinked parent directories or non-directory parents.
+ */
+export function captureParentDirIdentity(filePath: string): ParentDirIdentity {
+  const parent = dirname(resolve(filePath));
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(parent);
+  } catch {
+    throw new ContractError("FORBIDDEN", "parent directory does not exist: " + parent);
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new ContractError("FORBIDDEN", "parent directory must be a real directory, not a symlink: " + parent);
+  }
+  const real = realpathSync(parent);
+  const rst = lstatSync(real);
+  if (!rst.isDirectory()) {
+    throw new ContractError("FORBIDDEN", "parent directory realpath is not a directory: " + real);
+  }
+  return { realpath: real, dev: Number(rst.dev), ino: Number(rst.ino) };
+}
+
+function verifyParentDirIdentity(
+  parentPath: string,
+  expected: ParentDirIdentity,
+): { ok: true } | { ok: false; reason: string } {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(parentPath);
+  } catch {
+    return { ok: false, reason: "parent_dir_missing" };
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    return { ok: false, reason: "parent_dir_symlink" };
+  }
+  let real: string;
+  try {
+    real = realpathSync(parentPath);
+  } catch {
+    return { ok: false, reason: "parent_dir_realpath_failed" };
+  }
+  if (real !== expected.realpath || Number(lst.dev) !== expected.dev || Number(lst.ino) !== expected.ino) {
+    return { ok: false, reason: "parent_dir_mismatch" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Safely read a regular file with parent-directory realpath + (dev, ino) verification
+ * both before opening and after opening the file descriptor (TL0 #13 decision #7).
+ * Note: the narrow TOCTOU window between the two parent checks and openSync is documented
+ * in the threat model (requires write access to the 0700 parent directory).
+ */
+export function readRegularFileWithParentCheck(
+  filePath: string,
+  expectedParent: ParentDirIdentity,
+  maxBytes = MAX_VERSION_FILE_BYTES,
+): { kind: "ok"; bytes: Buffer } | { kind: "missing" } | { kind: "invalid"; reason: string } {
+  const resolved = resolve(filePath);
+  const parent = dirname(resolved);
+  const before = verifyParentDirIdentity(parent, expectedParent);
+  if (!before.ok) {
+    return { kind: "invalid", reason: before.reason };
+  }
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" ? { kind: "missing" } : { kind: "invalid", reason: "lstat_failed" };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { kind: "invalid", reason: "not_regular_file" };
+  }
+  if (lst.size > maxBytes) {
+    return { kind: "invalid", reason: "file_too_large" };
+  }
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(resolved, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" ? { kind: "missing" } : { kind: "invalid", reason: "open_failed" };
+  }
+  try {
+    const after = verifyParentDirIdentity(parent, expectedParent);
+    if (!after.ok) {
+      return { kind: "invalid", reason: after.reason === "parent_dir_mismatch" ? "parent_dir_changed" : after.reason };
+    }
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      return { kind: "invalid", reason: "not_regular_file" };
+    }
+    if (fst.size > maxBytes) {
+      return { kind: "invalid", reason: "file_too_large" };
+    }
+    if (fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      return { kind: "invalid", reason: "file_changed" };
+    }
+    const bytes = readFileSync(fd);
+    if (bytes.length > maxBytes) {
+      return { kind: "invalid", reason: "file_too_large" };
+    }
+    return { kind: "ok", bytes };
+  } catch {
+    return { kind: "invalid", reason: "read_failed" };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
 export function readRegularFileLimited(
   filePath: string,
   maxBytes = MAX_VERSION_FILE_BYTES,
@@ -771,16 +898,72 @@ export function readRegularFileLimited(
  * bytes recorded when the immutable version file was written. knowledge_bindings.digest stays the
  * review digest used for approval and is not used here.
  */
+function verifyKnowledgeParentDir(
+  row: BindingDbRow,
+  stateDir: string,
+): { ok: true; parent: ParentDirIdentity } | { ok: false } {
+  const fileDir = dirname(resolve(row.file_path));
+  const suffix =
+    row.kind === "role"
+      ? ["knowledge-scopes", "role", row.role ?? ""]
+      : ["knowledge-scopes", "project"];
+  if (row.kind === "role" && !row.role) return { ok: false };
+
+  let baseStateDir: string;
+  try {
+    baseStateDir = realpathSync(resolve(stateDir));
+  } catch {
+    return { ok: false };
+  }
+
+  // Every segment under stateDir (knowledge-scopes, role/project, <role>) must be a real directory, never a symlink.
+  let walk = baseStateDir;
+  for (const seg of suffix) {
+    walk = join(walk, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(walk);
+    } catch {
+      return { ok: false };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false };
+  }
+
+  let actualParentReal: string;
+  let actualParentStat: ReturnType<typeof lstatSync>;
+  try {
+    actualParentStat = lstatSync(fileDir);
+    if (actualParentStat.isSymbolicLink() || !actualParentStat.isDirectory()) return { ok: false };
+    actualParentReal = realpathSync(fileDir);
+  } catch {
+    return { ok: false };
+  }
+  if (actualParentReal !== walk) return { ok: false };
+  return {
+    ok: true,
+    parent: {
+      realpath: walk,
+      dev: Number(actualParentStat.dev),
+      ino: Number(actualParentStat.ino),
+    },
+  };
+}
+
 function checkBindingIntegrity(
   row: BindingDbRow,
+  stateDir: string,
 ): {
   status: KnowledgeIntegrity;
   expectedDigest: string | null;
   actualDigest: string | null;
   bytes: Buffer | null;
 } {
-  // Read once via O_NOFOLLOW|O_NONBLOCK regular-file check: the same bytes are hashed and returned.
-  const res = readRegularFileLimited(row.file_path, MAX_VERSION_FILE_BYTES);
+  const parentCheck = verifyKnowledgeParentDir(row, stateDir);
+  if (!parentCheck.ok) {
+    return { status: "mismatch", expectedDigest: row.file_sha256, actualDigest: null, bytes: null };
+  }
+  // Read once via parent-dir realpath/dev/ino + O_NOFOLLOW|O_NONBLOCK regular-file check.
+  const res = readRegularFileWithParentCheck(row.file_path, parentCheck.parent, MAX_VERSION_FILE_BYTES);
   if (res.kind === "missing") {
     return { status: "missing", expectedDigest: row.file_sha256, actualDigest: null, bytes: null };
   }
@@ -814,17 +997,22 @@ export class KnowledgeHandover {
   private readonly org: string;
   private readonly host: string;
   private readonly clock: () => number;
+  private readonly stateDir: string;
 
   constructor(
     private readonly board: Board,
     private readonly membership: Membership,
-    options: KnowledgeHandoverOptions = {},
+    options: KnowledgeHandoverOptions,
   ) {
     this.store = board.storeHandle();
     requireKnowledgeSchema(this.store);
     this.project = membership.project;
     this.org = membership.org;
     this.host = membership.host;
+    if (typeof options?.stateDir !== "string" || !options.stateDir.trim()) {
+      throw new ContractError("INVALID_CONTRACT", "KnowledgeHandover requires stateDir");
+    }
+    this.stateDir = resolve(options.stateDir);
     this.clock = options.now ?? (() => Date.now());
   }
 
@@ -1351,7 +1539,7 @@ export class KnowledgeHandover {
         omittedRefs.push(ref);
         continue;
       }
-      const integrity = checkBindingIntegrity(row);
+      const integrity = checkBindingIntegrity(row, this.stateDir);
       if (integrity.status !== "ok") {
         // Skip the tampered or missing item; never fall back to an older version.
         this.store.write(() => {
@@ -1438,7 +1626,7 @@ export class KnowledgeHandover {
         let status: "active" | "superseded" | "expired" = "active";
         if (supersededIds.has(r.proposal_id)) status = "superseded";
         else if (r.expires_at !== null && r.expires_at <= now) status = "expired";
-        return { ...toBindingRecord(r), status, integrity: checkBindingIntegrity(r).status };
+        return { ...toBindingRecord(r), status, integrity: checkBindingIntegrity(r, this.stateDir).status };
       });
   }
 

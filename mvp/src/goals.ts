@@ -43,6 +43,7 @@ export type GoalOptions = {
   maxDurationMs?: number;
   maxCommands?: number;
   idleMs?: number;
+  busyTimeoutMs?: number;
   now?: () => number;
 };
 
@@ -152,10 +153,12 @@ export class Goals {
       this.config[k] = n;
     }
     if (this.options.contracts !== undefined) this.options.contracts.ledger.requireSchema();
+    const busyTimeout = options.busyTimeoutMs ?? 5000;
+    if (!Number.isSafeInteger(busyTimeout) || busyTimeout < 0) throw Error("invalid goal policy: busyTimeoutMs");
     this.db = new Database(path, { strict: true, create: true });
     try {
-      this.db.exec(`
-        PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+      this.db.exec(
+        "PRAGMA busy_timeout=" + busyTimeout + "; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\n" + `
         CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY, state TEXT, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS goal_commands(
           actor TEXT, request TEXT, command TEXT, result TEXT, at INTEGER, PRIMARY KEY(actor,request));

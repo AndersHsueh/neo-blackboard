@@ -226,7 +226,7 @@ test("schema v10 stepwise migration from v9, storage-v9 fixture parity, fail-clo
     const ms9 = new Membership(b9, "studio", "bridge");
     let err: unknown;
     try {
-      new KnowledgeHandover(b9, ms9);
+      new KnowledgeHandover(b9, ms9, { stateDir: dir });
     } catch (e) {
       err = e;
     }
@@ -287,7 +287,7 @@ test("role knowledge stays outside project wiki/, uses immutable versioned files
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
     const rec = new Recruitment(board, ms);
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
 
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     ms.join("bridge", { employee: "bob", role: "auditor", session: "sess-bob", read: ["room", "audit"], publish: ["room", "audit"] });
@@ -472,7 +472,7 @@ test("supersedes chain prevents older proposal approved later from overwriting n
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge", { now: () => now });
-    const kh = new KnowledgeHandover(board, ms, { now: () => now });
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir, now: () => now });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice" });
 
     // Create two proposals: pOld (older) and pNew (newer, supersedes pOld).
@@ -581,8 +581,8 @@ test("recall enforces byte/item budgets, excludes expired entries while keeping 
     setupOrg(boardB);
     const msA = new Membership(boardA, "studio", "bridge", { now: () => now });
     const msB = new Membership(boardB, "studio", "bridge", { now: () => now });
-    const khA = new KnowledgeHandover(boardA, msA, { now: () => now });
-    const khB = new KnowledgeHandover(boardB, msB, { now: () => now });
+    const khA = new KnowledgeHandover(boardA, msA, { stateDir: projA.stateDir, now: () => now });
+    const khB = new KnowledgeHandover(boardB, msB, { stateDir: projB.stateDir, now: () => now });
 
     msA.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice" });
     msB.join("bridge", { employee: "bob", role: "dev1", session: "sess-bob" });
@@ -675,7 +675,7 @@ test("multi-role union recall, explicit role requirement on propose, pause/resum
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
     const rec = new Recruitment(board, ms);
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
 
     // Multi-role employee alice: dev1 + auditor; successor bob: dev2; lead: lead.
     ms.join("bridge", { employee: "lead1", role: "lead", session: "sess-lead", read: ["room"], publish: ["room"] });
@@ -880,7 +880,7 @@ test("immutable versioned role knowledge files remain intact on DB rollback and 
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice" });
 
     // Approve v1
@@ -908,7 +908,7 @@ test("immutable versioned role knowledge files remain intact on DB rollback and 
     const board2 = new Board(dbPath, "team");
     try {
       const ms2 = new Membership(board2, "studio", "bridge");
-      const kh2 = new KnowledgeHandover(board2, ms2);
+      const kh2 = new KnowledgeHandover(board2, ms2, { stateDir: project.stateDir });
       const p2 = kh2.proposeKnowledge(project, {
         session: "bridge",
         page: "运维手册",
@@ -935,7 +935,7 @@ test("immutable versioned role knowledge files remain intact on DB rollback and 
     const boardRb = new Board(dbPath, "team");
     try {
       const msRb = new Membership(boardRb, "studio", "bridge");
-      const khRb = new KnowledgeHandover(boardRb, msRb);
+      const khRb = new KnowledgeHandover(boardRb, msRb, { stateDir: project.stateDir });
       const recalled = khRb.recallFor("alice").items.find((i) => i.page === "运维手册");
       expect(recalled?.version).toBe(1);
       expect(recalled?.content).toBe(v1Content);
@@ -957,7 +957,7 @@ test("Room delivers one handover notification per role#generation to a multi-rol
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice" });
     ms.join("bridge", { employee: "alice", role: "auditor", session: "sess-alice" });
     ms.join("bridge", { employee: "alice", role: "ops", session: "sess-alice" });
@@ -1136,7 +1136,7 @@ test("approval scope must equal the proposal scope (SCOPE_MISMATCH), host cannot
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     ms.join("bridge", { employee: "alice", role: "auditor", session: "sess-alice", read: ["room", "audit"], publish: ["room", "audit"] });
 
@@ -1173,7 +1173,7 @@ test("supersedes must be an acyclic chain of older proposals on the same page an
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     const mk = async (page: string, text: string, role = "dev1") => {
       const p = kh.proposeKnowledge(project, { session: "sess-alice", page, text, source: "raw/rules.md#L2", scope: { kind: "role", role } });
@@ -1224,7 +1224,7 @@ test("recall skips tampered or missing version files, audits knowledge.integrity
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     const approve = (id: string, supersedes?: string) =>
       kh.approveKnowledge("bridge", { project, proposalId: id, digest: review(project, id).digest, scope: { kind: "role", role: "dev1" }, ...(supersedes ? { supersedes } : {}) });
@@ -1272,7 +1272,7 @@ test("ClientRegistry.leave seals personal memory through the shared sealing path
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: dir });
     const reg = new ClientRegistry(board, ms);
     const inv = reg.createInvite("bridge", { employee: "carol", role: "ops", read: ["room"], publish: ["room"] });
     const red = reg.redeemInvite(inv.token);
@@ -1294,7 +1294,7 @@ test("pausing one role of a multi-role employee keeps the session and the remain
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
     const rec = new Recruitment(board, ms);
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     ms.join("bridge", { employee: "alice", role: "auditor", session: "sess-alice", read: ["room", "audit"], publish: ["room", "audit"] });
     rec.downsize("bridge", { employee: "alice", role: "auditor", action: "pause", reason: "pause auditor only" });
@@ -1326,7 +1326,7 @@ test("a newer version stays active when the older proposal it supersedes is late
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     const pA = kh.proposeKnowledge(project, { session: "sess-alice", page: "驳回页", text: "OLD_A", source: "raw/rules.md#L2", scope: { kind: "role", role: "dev1" } });
     const pB = kh.proposeKnowledge(project, { session: "sess-alice", page: "驳回页", text: "NEW_B", source: "raw/rules.md#L2", scope: { kind: "role", role: "dev1" } });
@@ -1351,7 +1351,7 @@ test("proposals created in the same millisecond are ordered by insertion sequenc
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room", "dev"], publish: ["room", "dev"] });
     const mk = (page: string, text: string) =>
       kh.proposeKnowledge(project, { session: "sess-alice", page, text, source: "raw/rules.md#L2", scope: { kind: "role", role: "dev1" } });
@@ -1417,7 +1417,7 @@ test("reapproval after rollback to v9 rejects a tampered leftover version file a
   let proposalId = "";
   let filePath = "";
   try {
-    const kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"));
+    const kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir });
     const p = kh.proposeKnowledge(project, {
       session: "sess-alice",
       page: "残留页",
@@ -1446,7 +1446,7 @@ test("reapproval after rollback to v9 rejects a tampered leftover version file a
 
   board = new Board(dbPath, "team");
   try {
-    const kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"));
+    const kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir });
     let error: unknown;
     try {
       kh.approveKnowledge("bridge", {
@@ -1510,7 +1510,7 @@ test("approval reuses an existing version file only when it is byte-identical", 
   const now = () => 10000;
   try {
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms, { now });
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir, now });
     proposalId = kh.proposeKnowledge(project, {
       session: "sess-alice",
       page: "复用页",
@@ -1533,7 +1533,7 @@ test("approval reuses an existing version file only when it is byte-identical", 
   Board.migrate(dbPath, { to: 10 });
   const reopened = new Board(dbPath, "team");
   try {
-    const kh = new KnowledgeHandover(reopened, new Membership(reopened, "studio", "bridge"), { now });
+    const kh = new KnowledgeHandover(reopened, new Membership(reopened, "studio", "bridge"), { stateDir: project.stateDir, now });
     const again = kh.approveKnowledge("bridge", {
       project,
       proposalId,
@@ -1560,7 +1560,7 @@ test("recall reads a version file once and returns the same bytes it verified", 
   try {
     setupOrg(board);
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room"], publish: ["room"] });
     const scope = { kind: "role" as const, role: "dev1" };
     const p = kh.proposeKnowledge(project, { session: "sess-alice", page: "单次读取页", text: "SINGLE_READ_GOOD", source: "raw/rules.md#L2", scope });
@@ -1618,7 +1618,7 @@ test("rollback leaves an untouched version file that is reused when the same pro
     let clock = 10000;
     const scope = { kind: "role" as const, role: "dev1" };
     let board = new Board(dbPath, "team");
-    let kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { now: () => clock });
+    let kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir, now: () => clock });
     const p = kh.proposeKnowledge(project, { session: "sess-alice", page: "延后批准页", text: "REUSE_LATER", source: "raw/rules.md#L2", scope });
     const newer = kh.proposeKnowledge(project, { session: "sess-alice", page: "延后批准页", text: "NEWER", source: "raw/rules.md#L2", scope });
     // Force distinct creation order independent of clock resolution.
@@ -1662,7 +1662,7 @@ test("rollback leaves an untouched version file that is reused when the same pro
     board = new Board(dbPath, "team");
     try {
       clock = 30000;
-      kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { now: () => clock });
+      kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir, now: () => clock });
       if (intervening) {
         const other = approve(newer.id, p.id);
         expect(other.version).toBe(1);
@@ -1719,7 +1719,7 @@ test("a tampered leftover version file is still rejected when reapproval assigns
   Board.migrate(dbPath, { to: 10 });
   const scope = { kind: "project" as const };
   let board = new Board(dbPath, "team");
-  let kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { now: () => 10000 });
+  let kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir, now: () => 10000 });
   let pId = "";
   let nId = "";
   let filePath = "";
@@ -1743,7 +1743,7 @@ test("a tampered leftover version file is still rejected when reapproval assigns
   Board.migrate(dbPath, { to: 10 });
   board = new Board(dbPath, "team");
   try {
-    kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { now: () => 20000 });
+    kh = new KnowledgeHandover(board, new Membership(board, "studio", "bridge"), { stateDir: project.stateDir, now: () => 20000 });
     kh.approveKnowledge("bridge", { project, proposalId: nId, digest: review(project, nId).digest, scope, supersedes: pId });
     expect(() =>
       kh.approveKnowledge("bridge", { project, proposalId: pId, digest: review(project, pId).digest, scope }),
@@ -1751,6 +1751,99 @@ test("a tampered leftover version file is still rejected when reapproval assigns
     expect(board.storeHandle().all("SELECT * FROM knowledge_bindings WHERE proposal_id=?", pId)).toHaveLength(0);
     expect(board.storeHandle().all("SELECT * FROM audit_log WHERE action='knowledge.integrity_failed'")).toHaveLength(1);
     expect(readFileSync(filePath, "utf8")).toContain("TAMPERED");
+  } finally {
+    board.close();
+  }
+});
+
+
+test("replacing knowledge-scopes parent directory with a symlink rejects version file integrity check without adding schema columns", () => {
+  const dir = mkDir("nb-i13-ho-parent-");
+  const dbPath = join(dir, "board.sqlite");
+  const init = new Board(dbPath, "team");
+  init.close();
+  Board.migrate(dbPath, { to: 10 });
+
+  const { project } = makeProjectFixture(dir, "team");
+  const board = new Board(dbPath, "team");
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    ms.join("bridge", { employee: "alice", role: "dev1", session: "s-alice", read: ["room"], publish: ["room"] });
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
+
+    const prop = kh.proposeKnowledge(project, {
+      session: "bridge",
+      scope: { kind: "project" },
+      page: "采购规范",
+      source: "raw/rules.md#L1",
+      text: "必须经老板批准后方可采购",
+    });
+    const rev = review(project, prop.id);
+    const binding = kh.approveKnowledge("bridge", {
+      project,
+      proposalId: prop.id,
+      digest: rev.digest,
+      scope: { kind: "project" },
+    });
+
+    // Normal read succeeds and knowledge_bindings has no new parent columns added
+    expect(kh.traceKnowledge({ page: "采购规范" })[0]!.integrity).toBe("ok");
+    expect(columns(dbPath, "knowledge_bindings")).not.toContain("parent_realpath");
+
+    // Replace knowledge-scopes/project with a symlink pointing to an external directory containing the exact same file!
+    const scopesProject = join(project.stateDir, "knowledge-scopes", "project");
+    const decoyDir = join(dir, "decoy-project");
+    mkdirSync(decoyDir, { recursive: true });
+    copyFileSync(binding.filePath, join(decoyDir, binding.filePath.split("/").pop()!));
+    rmSync(scopesProject, { recursive: true, force: true });
+    fs.symlinkSync(decoyDir, scopesProject);
+
+    expect(kh.traceKnowledge({ page: "采购规范" })[0]!.integrity).toBe("mismatch");
+    const recalled = kh.recallFor("alice");
+    expect(recalled.items).toHaveLength(0);
+    expect(
+      board.storeHandle().all("SELECT * FROM audit_log WHERE action='knowledge.integrity_failed'"),
+    ).toHaveLength(1);
+  } finally {
+    board.close();
+  }
+});
+
+test("KnowledgeHandover validates stateDir before reading options.now and rejects missing options with INVALID_CONTRACT", () => {
+  const dir = mkDir("nb-i13-ho-statedir-");
+  const dbPath = join(dir, "board.sqlite");
+  const init = new Board(dbPath, "team");
+  init.close();
+  Board.migrate(dbPath, { to: 10 });
+  const board = new Board(dbPath, "team");
+  try {
+    setupOrg(board);
+    const ms = new Membership(board, "studio", "bridge");
+    let nowReads = 0;
+    const options = {
+      get now() {
+        nowReads++;
+        return () => 0;
+      },
+    };
+    let missingStateDir: unknown;
+    try {
+      new KnowledgeHandover(board, ms, options as unknown as { stateDir: string });
+    } catch (e) {
+      missingStateDir = e;
+    }
+    expect(missingStateDir).toBeInstanceOf(ContractError);
+    expect((missingStateDir as ContractError).code).toBe("INVALID_CONTRACT");
+    expect(nowReads).toBe(0);
+    let missingOptions: unknown;
+    try {
+      new KnowledgeHandover(board, ms, undefined as unknown as { stateDir: string });
+    } catch (e) {
+      missingOptions = e;
+    }
+    expect(missingOptions).toBeInstanceOf(ContractError);
+    expect((missingOptions as ContractError).code).toBe("INVALID_CONTRACT");
   } finally {
     board.close();
   }

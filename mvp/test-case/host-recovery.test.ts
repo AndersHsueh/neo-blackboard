@@ -643,7 +643,7 @@ test("sealed employee is blocked without quarantine, emits host event, and runs 
     roles: { dev: ["submit"] },
   });
   const ms = new Membership(b, "studio", "host");
-  const kh = new KnowledgeHandover(b, ms);
+  const kh = new KnowledgeHandover(b, ms, { stateDir: dir });
   b.register({ agent: "host", read: ["room", "out"], publish: ["room"] });
   ms.join("host", { employee: "alice", role: "dev", session: "s-alice", read: ["room"], publish: ["out"] });
   b.subscribe({ agent: "alice", name: "sub", all: [{ topic: "room", type: "task" }] });
@@ -682,7 +682,7 @@ test("sealed employee is blocked without quarantine, emits host event, and runs 
   expect(b2.history().filter((e) => e.topic === "room").some((e) => e.type === "exec.sealed_blocked")).toBe(true);
   expect(b2.status().jobs.filter((j) => j.agent === "alice" && j.state === "ready")).toHaveLength(1);
   // Host unseals alice -> now exec-host wakes alice and runs the queued job
-  const kh2 = new KnowledgeHandover(b2, new Membership(b2, "studio", "host"));
+  const kh2 = new KnowledgeHandover(b2, new Membership(b2, "studio", "host"), { stateDir: dir });
   kh2.unsealPersonalMemory("host", "alice", "rehired");
   b2.close();
 
@@ -979,7 +979,7 @@ test("handover recall and trace never block on FIFO, symlink, or directory versi
       roles: { dev1: ["submit"] },
     });
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room"], publish: ["room"] });
     const scope = { kind: "role" as const, role: "dev1" };
 
@@ -1098,7 +1098,7 @@ test("handover reads and hashes the opened version file fd when its path is repl
       roles: { dev1: ["submit"] },
     });
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room"], publish: ["room"] });
     const scope = { kind: "role" as const, role: "dev1" };
     const p = kh.proposeKnowledge(project, {
@@ -1413,7 +1413,7 @@ test("handover rejects a version file replaced between lstat and open by compari
       v: 2, project: "team", org: "studio", by: "bridge", roles: { dev1: ["submit"] },
     });
     const ms = new Membership(board, "studio", "bridge");
-    const kh = new KnowledgeHandover(board, ms);
+    const kh = new KnowledgeHandover(board, ms, { stateDir: project.stateDir });
     ms.join("bridge", { employee: "alice", role: "dev1", session: "sess-alice", read: ["room"], publish: ["room"] });
     const scope = { kind: "role" as const, role: "dev1" };
     const p = kh.proposeKnowledge(project, {

@@ -19,6 +19,15 @@ import {
   savedCycleInspection,
 } from "./review-cycle";
 
+export const REVIEW_BUSY_TIMEOUT_MS = 200;
+export const REVIEW_TICK_BUDGET_MS = 1000;
+
+export interface ScheduledReviewOptions {
+  busyTimeoutMs?: number;
+  tickBudgetMs?: number;
+  wallNow?: () => number;
+}
+
 const warnedVersions = new Set<string>();
 const repeatedErrors = new Map<string, string>();
 
@@ -38,7 +47,15 @@ function errorText(error: unknown): string {
 }
 
 /** Run after the existing schedule-host tick, synchronously in its single tick loop. */
-export function runScheduledReviews(board: Board, now: number): void {
+export function runScheduledReviews(
+  board: Board,
+  now: number,
+  options: ScheduledReviewOptions = {},
+): void {
+  const busyTimeoutMs = options.busyTimeoutMs ?? REVIEW_BUSY_TIMEOUT_MS;
+  const tickBudgetMs = options.tickBudgetMs ?? REVIEW_TICK_BUDGET_MS;
+  const wallNow = options.wallNow ?? (() => performance.now());
+  const startedAt = wallNow();
   let key = board.project;
   try {
     const store = board.storeHandle();
@@ -66,7 +83,7 @@ export function runScheduledReviews(board: Board, now: number): void {
     const due: DueGoal[] = [];
     const read = openReadOnlyDatabase(reviewsPath, { strict: true });
     try {
-      read.exec("PRAGMA busy_timeout=5000");
+      read.exec("PRAGMA busy_timeout=" + busyTimeoutMs);
       const goals = read
         .query<{ id: string; org: string; schedule_id: string }, [string]>(
           "SELECT id,org,schedule_id FROM long_term_goals WHERE project=? AND status='active' ORDER BY created_at ASC,id ASC",
@@ -138,14 +155,14 @@ export function runScheduledReviews(board: Board, now: number): void {
       try {
         const db = new Database(reviewsPath, { create: false, strict: true });
         try {
-          db.exec("PRAGMA busy_timeout=5000");
+          db.exec("PRAGMA busy_timeout=" + busyTimeoutMs);
           ensureReviewRetrySchema(db);
           const cycle = makeReviewCycle(board.project, item.id, item.scheduleId, item.slots[0]!);
           if (savedCycleInspection(db, cycle)) {
             finishReviewCycle(db, cycle, "inspection-" + cycle.key, now, true);
             return;
           }
-          const attempts = beginReviewAttempt(db, cycle);
+          const attempts = beginReviewAttempt(db, cycle, board);
           if (attempts === null) return;
           if (attempts === 0) exhaustReviewCycle(db, board, cycle, error, now);
           else failReviewAttempt(db, board, cycle, attempts, error, now);
@@ -159,20 +176,28 @@ export function runScheduledReviews(board: Board, now: number): void {
     };
 
     for (const item of due) {
+      if (wallNow() - startedAt >= tickBudgetMs) {
+        fail(item, Error("scheduled review tick budget exceeded (" + tickBudgetMs + "ms)"));
+        break;
+      }
       let goals: Goals | undefined;
       let review: ProactiveReview | undefined;
       try {
         if (!existsSync(item.goalsPath)) throw Error("goals database does not exist: " + item.goalsPath);
         if (item.contractProject !== board.project) throw Error("goals database contract project mismatch");
-        const options = goalOptions(item.goalsPath);
-        options.now = () => now;
-        options.contracts = {
+        const gOptions = goalOptions(item.goalsPath, busyTimeoutMs);
+        gOptions.now = () => now;
+        gOptions.busyTimeoutMs = busyTimeoutMs;
+        gOptions.contracts = {
           ledger: board.contracts,
           project: board.project,
           org: item.contractOrg ?? item.org,
         };
-        goals = new Goals(item.goalsPath, options);
-        review = new ProactiveReview(board, goals, reviewsPath, { now: () => now });
+        goals = new Goals(item.goalsPath, gOptions);
+        review = new ProactiveReview(board, goals, reviewsPath, {
+          now: () => now,
+          busyTimeoutMs,
+        });
 
         // Malformed persisted goals are consumed once per cycle instead of alerting on every tick.
         const check = openReadOnlyDatabase(reviewsPath, { strict: true });
@@ -234,10 +259,10 @@ function noteError(board: Board, key: string, ref: string, error: unknown): void
 }
 
 /** Restore the persisted goal policy without changing the existing goals database policy. */
-function goalOptions(path: string): GoalOptions {
+function goalOptions(path: string, busyTimeoutMs: number): GoalOptions {
   const db = openReadOnlyDatabase(path, { strict: true });
   try {
-    db.exec("PRAGMA busy_timeout=5000");
+    db.exec("PRAGMA busy_timeout=" + busyTimeoutMs);
     const row = db.query<{ value: string }, []>("SELECT value FROM goal_policy WHERE id=1").get();
     if (!row) throw Error("goals database has no policy: " + path);
     const policy = JSON.parse(row.value) as GoalOptions & { verify?: boolean };

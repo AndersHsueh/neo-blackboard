@@ -62,6 +62,17 @@ export function ensureReviewRetrySchema(db: Database): void {
     }).immediate();
   }
   db.exec(REVIEW_CYCLE_SCHEMA);
+  const snapCols = db.query<{ name: string }, []>("PRAGMA table_info(review_snapshot_files)").all();
+  if (snapCols.length && !snapCols.some((c) => c.name === "parent_realpath")) {
+    db.transaction(() => {
+      const current = db.query<{ name: string }, []>("PRAGMA table_info(review_snapshot_files)").all();
+      if (!current.some((c) => c.name === "parent_realpath")) {
+        db.exec("ALTER TABLE review_snapshot_files ADD COLUMN parent_realpath TEXT");
+        db.exec("ALTER TABLE review_snapshot_files ADD COLUMN parent_dev INTEGER");
+        db.exec("ALTER TABLE review_snapshot_files ADD COLUMN parent_ino INTEGER");
+      }
+    }).immediate();
+  }
 }
 
 export function journalGet<T>(db: Database, c: ReviewCycle, step: string): T | null {
@@ -83,16 +94,29 @@ export function cycleFinished(db: Database, c: ReviewCycle): boolean {
   return !!row && row.inspection_id !== "pending";
 }
 
+/** Record audit (no alert) for an earlier attempt interrupted by SIGKILL/crash. */
+export function recordInterruptedAttemptAudit(board: Board, c: ReviewCycle, previousAttempts: number): void {
+  if (previousAttempts < 1) return;
+  cycleAudit(
+    board,
+    c,
+    "review.inspection_failed",
+    "attempt:" + previousAttempts,
+    Error("inspection interrupted before completion"),
+    previousAttempts,
+  );
+}
+
 /** Returns 0 if all attempts are exhausted; null if the cycle is already finished. */
-export function beginReviewAttempt(db: Database, c: ReviewCycle): number | null {
-  return db.transaction(() => {
-    if (cycleFinished(db, c)) return null;
+export function beginReviewAttempt(db: Database, c: ReviewCycle, board?: Board): number | null {
+  const result = db.transaction(() => {
+    if (cycleFinished(db, c)) return { next: null as number | null, previous: 0 };
     const state = db.query<StateRow, [string, string]>(
       "SELECT cycle_schedule_id,cycle_slot,attempts FROM review_inspection_state WHERE project=? AND long_goal_id=?",
     ).get(c.project, c.longGoalId);
     const previous =
       state && state.cycle_schedule_id === c.scheduleId && state.cycle_slot === c.slot ? state.attempts : 0;
-    if (previous >= MAX_REVIEW_ATTEMPTS) return 0;
+    if (previous >= MAX_REVIEW_ATTEMPTS) return { next: 0, previous };
     const attempts = previous + 1;
     db.query(
       `INSERT INTO review_inspection_state(project,long_goal_id,cycle_schedule_id,cycle_slot,attempts)
@@ -100,8 +124,12 @@ export function beginReviewAttempt(db: Database, c: ReviewCycle): number | null 
        ON CONFLICT(project,long_goal_id) DO UPDATE SET
          cycle_schedule_id=excluded.cycle_schedule_id,cycle_slot=excluded.cycle_slot,attempts=excluded.attempts`,
     ).run(c.project, c.longGoalId, c.scheduleId, c.slot, attempts);
-    return attempts;
+    return { next: attempts, previous };
   }).immediate();
+  if (board && result.previous > 0) {
+    recordInterruptedAttemptAudit(board, c, result.previous);
+  }
+  return result.next;
 }
 
 export function finishReviewCycle(
@@ -231,7 +259,6 @@ export function failReviewAttempt(
   }
   const suffix = "attempt:" + attempts;
   cycleAudit(board, c, "review.inspection_failed", suffix, error, attempts);
-  cycleAudit(board, c, "review.alert", suffix, error, attempts);
   alertLog(c, error, false);
   if (attempts >= MAX_REVIEW_ATTEMPTS) exhaustReviewCycle(db, board, c, error, now);
 }
