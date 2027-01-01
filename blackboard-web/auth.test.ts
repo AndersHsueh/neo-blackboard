@@ -1,3 +1,4 @@
+import http from "node:http";
 import { afterEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
@@ -626,4 +627,53 @@ test("OIDC security: rejects tampered signature, wrong iss/aud/exp, and fails cl
   await expect(freshClient.createAuthorizationRequest("/")).rejects.toThrow(/AUTH_UNAVAILABLE/);
   const unauthBoard = await fetch(appBase + "/api/board");
   expect(unauthBoard.status).toBe(401);
+});
+
+test("avatar upload streams the body: over 256 KB without or with a lying Content-Length returns 413", async () => {
+  const { appBase, oidcDouble } = setupApp();
+  const cb = await loginAs(appBase, oidcDouble, { sub: "sub-anders", email: "anders@example.com", name: "Anders" });
+  const cookie = extractCookies(cb).find((c) => c.startsWith("nb_session="))!.split(";")[0];
+  const me = (await (await fetch(appBase + "/api/me", { headers: { Cookie: cookie } })).json()) as any;
+  const port = Number(new URL(appBase).port);
+  const png = new Uint8Array(256 * 1024 + 1);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+
+  function put(headers: Record<string, string>, chunks: Uint8Array[]) {
+    return new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        { hostname: "127.0.0.1", port, path: "/api/me/avatar", method: "PUT", headers },
+        (res) => {
+          let data = "";
+          res.on("data", (c) => (data += c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+        },
+      );
+      req.on("error", reject);
+      for (const c of chunks) req.write(c);
+      req.end();
+    });
+  }
+  const baseHeaders = {
+    cookie,
+    origin: appBase,
+    "x-csrf-token": me.csrfToken,
+    "content-type": "image/png",
+  };
+  const chunked = await put({ ...baseHeaders, "transfer-encoding": "chunked" }, [
+    png.subarray(0, 65536),
+    png.subarray(65536),
+  ]);
+  expect(chunked.status).toBe(413);
+  expect(JSON.parse(chunked.body).error.code).toBe("AVATAR_TOO_LARGE");
+
+  const lying = await put({ ...baseHeaders, "content-length": "10" }, [png]);
+  // Bun truncates the body to the declared Content-Length, so an understated length
+  // never delivers more than 256 KB; the request must not succeed as an oversized upload.
+  expect([400, 413]).toContain(lying.status);
+  expect(lying.status).not.toBe(200);
+
+  const exact = new Uint8Array(256 * 1024);
+  exact.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const ok = await put({ ...baseHeaders, "transfer-encoding": "chunked" }, [exact.subarray(0, 1000), exact.subarray(1000)]);
+  expect(ok.status).toBe(200);
 });

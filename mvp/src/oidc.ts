@@ -66,10 +66,27 @@ function base64UrlDecode(str: string): Buffer {
   return Buffer.from(padded, "base64");
 }
 
-export function sanitizeReturnTo(raw: string | null | undefined): string {
+export function sanitizeReturnTo(
+  raw: string | null | undefined,
+  siteOrigin = "http://localhost",
+): string {
   if (!raw || typeof raw !== "string") return "/";
-  if (!raw.startsWith("/") || raw.startsWith("//") || /[\r\n\0]/.test(raw)) return "/";
-  return raw;
+  if (!raw.startsWith("/") || raw.startsWith("//")) return "/";
+  if (raw.includes("\\")) return "/";
+  if (/\p{Cc}/u.test(raw)) return "/";
+  if (/%5c/i.test(raw)) return "/";
+  try {
+    const base = new URL(siteOrigin);
+    const resolved = new URL(raw, base);
+    if (resolved.origin !== base.origin) return "/";
+    if (!resolved.pathname.startsWith("/") || resolved.pathname.startsWith("//")) return "/";
+    if (resolved.username || resolved.password) return "/";
+    const out = resolved.pathname + resolved.search + resolved.hash;
+    if (out.includes("\\") || /%5c/i.test(out) || /\p{Cc}/u.test(out)) return "/";
+    return out;
+  } catch {
+    return "/";
+  }
 }
 
 export function computePkceChallenge(verifier: string): string {

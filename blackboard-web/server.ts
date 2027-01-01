@@ -407,6 +407,36 @@ export function readDeployedVersion(dir = import.meta.dir): string | null {
   }
 }
 
+/** Stream the request body and stop as soon as it exceeds limit. Returns null when too large. */
+async function readBodyLimited(req: Request, limit: number): Promise<Uint8Array | null> {
+  if (!req.body) return new Uint8Array();
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
 function jsonError(
   status: number,
   code: string,
@@ -889,12 +919,12 @@ export function createAppServer(options: CreateServerOptions = {}) {
               "仅支持 application/json 或 image/png、image/jpeg、image/webp 二进制上传",
             );
           }
-          const cl = Number(req.headers.get("content-length") ?? "0");
-          if (cl > MAX_AVATAR_BYTES) {
+          const declared = req.headers.get("content-length");
+          if (declared !== null && Number(declared) > MAX_AVATAR_BYTES) {
             return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
           }
-          const bytes = new Uint8Array(await req.arrayBuffer());
-          if (bytes.byteLength > MAX_AVATAR_BYTES) {
+          const bytes = await readBodyLimited(req, MAX_AVATAR_BYTES);
+          if (bytes === null) {
             return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
           }
           const { member: updated } = identityStore.uploadCustomAvatar(member.memberId, bytes);
