@@ -15,11 +15,14 @@ type SubmitFeedback =
 
 export function NewProjectDialog({
   csrfToken,
+  boards = [],
   onClose,
   onCreated,
   onAuthFailure,
 }: {
   csrfToken: string;
+  /** Boards the signed-in member can see. More than one requires an explicit choice. */
+  boards?: { id: string; label: string }[];
   onClose: () => void;
   /** Called only when a new project was created (created:true); the parent closes the dialog, shows a toast and refreshes. */
   onCreated?: (project: CreatedProject) => void;
@@ -27,6 +30,8 @@ export function NewProjectDialog({
 }) {
   const [topic, setTopic] = useState("");
   const [projectNumber, setProjectNumber] = useState("");
+  const [board, setBoard] = useState("");
+  const mustChooseBoard = boards.length > 1;
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<SubmitFeedback | null>(null);
   // Disables submit synchronously from the first click until the request returns.
@@ -47,14 +52,18 @@ export function NewProjectDialog({
   const canonical = canonicalProjectNumber(projectNumber);
   const numberInvalid = numberEntered && canonical === null;
   const numberChanged = canonical !== null && canonical !== projectNumber;
-  const canSubmit = canSubmitNewProject(topic, projectNumber) && !topicHint;
+  const canSubmit =
+    canSubmitNewProject(topic, projectNumber) && !topicHint && (!mustChooseBoard || board !== "");
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!canSubmit || submitting || gate.busy) return;
     setSubmitting(true);
     setFeedback(null);
-    const result = await gate.run(() => createProject({ topic, projectNumber }, csrfToken));
+    const result = await gate.run(() => createProject(
+      { topic, projectNumber, ...(mustChooseBoard && board ? { board } : {}) },
+      csrfToken,
+    ));
     setSubmitting(false);
     if (result === undefined) return;
     if (result.ok) {
@@ -107,6 +116,23 @@ export function NewProjectDialog({
           </button>
         </div>
         <form className="dialog-form" onSubmit={handleSubmit}>
+          {mustChooseBoard && (
+            <div className="settings-field">
+              <label htmlFor="new-project-board">{tr("目标白板")}</label>
+              <select
+                id="new-project-board"
+                value={board}
+                onChange={(e) => setBoard(e.target.value)}
+              >
+                <option value="">{tr("请选择目标白板")}</option>
+                {boards.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="settings-field">
             <label htmlFor="new-project-topic">{tr("项目主题")}</label>
             <input

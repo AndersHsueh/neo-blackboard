@@ -193,7 +193,7 @@ export type CreateProjectResult =
   | { ok: false; kind: "error" };
 
 export async function createProject(
-  input: { topic: string; projectNumber: string },
+  input: { topic: string; projectNumber: string; board?: string },
   csrfToken: string,
   fetchFn: FetchLike = fetch,
 ): Promise<CreateProjectResult> {
@@ -205,7 +205,11 @@ export async function createProject(
         "Content-Type": "application/json",
         "X-CSRF-Token": csrfToken,
       },
-      body: JSON.stringify({ topic: input.topic, projectNumber: input.projectNumber }),
+      body: JSON.stringify({
+        topic: input.topic,
+        projectNumber: input.projectNumber,
+        ...(input.board ? { board: input.board } : {}),
+      }),
     });
     const body = await readJsonSafe(response);
     if (response.status === 201) {

@@ -322,6 +322,8 @@ export const messages = {
   暂无已授权项目: ["No authorized projects yet.", "権限のあるプロジェクトはありません。"],
   新项目: ["New project", "新規プロジェクト"],
   发布新项目: ["Publish new project", "新規プロジェクトを作成"],
+  目标白板: ["Target board", "対象ボード"],
+  请选择目标白板: ["Select a target board", "対象ボードを選択してください"],
   项目主题: ["Project topic", "プロジェクト件名"],
   项目编号: ["Project number", "プロジェクト番号"],
   "例如：P0001": ["e.g. P0001", "例: P0001"],
