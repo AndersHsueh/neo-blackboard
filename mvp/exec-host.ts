@@ -7,10 +7,11 @@ import {
   ExecHost,
   type HostMode,
 } from "./src/exec-host";
+import { loadRuntimeConfig } from "./src/runtime-config";
 
 const usage = `Neo Blackboard · 托管执行服务 CLI (#7)
 
-  bun mvp/exec-host.ts serve --db FILE --project ID --host ID [--actor-root DIR] [--mode on-demand|resident] [--max-concurrency N]
+  bun mvp/exec-host.ts serve --db FILE --project ID --host ID [--actor-root DIR] [--mode on-demand|resident] [--max-concurrency N] [--runtime-config FILE]
   bun mvp/exec-host.ts recover --db FILE --project ID --host ID [--actor-root DIR] [--json]
   bun mvp/exec-host.ts quarantine-list --db FILE --project ID --host ID [--actor-root DIR] [--json]
   bun mvp/exec-host.ts quarantine-clear --db FILE --project ID --host ID --agent ID [--actor-root DIR] [--reason TEXT]
@@ -33,6 +34,7 @@ async function main(argv: string[]) {
       "actor-root": { type: "string" },
       mode: { type: "string" },
       "max-concurrency": { type: "string" },
+      "runtime-config": { type: "string" },
       agent: { type: "string" },
       reason: { type: "string" },
       json: { type: "boolean" },
@@ -64,6 +66,14 @@ async function main(argv: string[]) {
   }
 
   const resolving = command === "quarantine-clear" || command === "quarantine-abandon";
+  const runtimeConfig =
+    values["runtime-config"] !== undefined
+      ? loadRuntimeConfig(values["runtime-config"])
+      : undefined;
+  const effectiveMaxConcurrency =
+    values["max-concurrency"] !== undefined
+      ? maxConcurrency
+      : (runtimeConfig?.limits?.maxConcurrency ?? maxConcurrency);
   const execHost = new ExecHost({
     dbPath,
     project: values.project,
@@ -71,7 +81,8 @@ async function main(argv: string[]) {
     host: resolving ? "unverified-cli-caller" : values.host,
     actorRoot,
     mode,
-    maxConcurrency,
+    maxConcurrency: effectiveMaxConcurrency,
+    runtimeConfig,
     log: (entry) => console.log(JSON.stringify(entry)),
     // §11.2 #3/#4: built-in simulated adapters; the registry opens simulated-external.sqlite lazily,
     // and startup reconciliation only runs when actions.sqlite exists.

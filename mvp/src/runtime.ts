@@ -58,6 +58,34 @@ export class Runtime {
     this.preserveLeaseOnStop = options.preserveLeaseOnStop ?? false;
   }
 
+  /** Register or replace an agent handler at runtime. Affects only future claims. */
+  addHandler(agent: string, handler: Handler): void {
+    this.handlers.set(agent, handler);
+    if (this.unsubscribe) this.wake();
+  }
+
+  /** Remove an agent handler at runtime without interrupting any currently running job. */
+  removeHandler(agent: string): boolean {
+    const removed = this.handlers.delete(agent);
+    if (removed && this.unsubscribe) this.wake();
+    return removed;
+  }
+
+  /** Whether an agent currently has a registered handler. */
+  hasHandler(agent: string): boolean {
+    return this.handlers.has(agent);
+  }
+
+  /** Whether this runtime currently has an in-flight handler execution for the agent. */
+  isRunning(agent: string): boolean {
+    return this.running.has(agent);
+  }
+
+  /** List agents currently registered with handlers. */
+  registeredAgents(): string[] {
+    return [...this.handlers.keys()];
+  }
+
   start(): void {
     if (this.unsubscribe) return;
     this.unsubscribe = this.board.onWake(this.wake);

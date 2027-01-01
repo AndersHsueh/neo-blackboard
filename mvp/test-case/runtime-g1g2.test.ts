@@ -1,0 +1,1010 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Board } from "../src/board";
+import { ExecHost, type ExecHostInternalOptions } from "../src/exec-host";
+import {
+  startModelStandin,
+  writeStandinPolicy,
+  writeStandinSettings,
+  type ModelStandin,
+} from "../src/model-standin";
+import { defaultTier } from "../src/notify";
+import { Runtime } from "../src/runtime";
+import {
+  loadRuntimeConfig,
+  type DeliverableContext,
+  type RuntimeActorLike,
+  type RuntimeConfig,
+} from "../src/runtime-config";
+import { BOARD_SCHEMA_VERSION } from "../src/storage";
+
+const dirs: string[] = [];
+const standins: ModelStandin[] = [];
+
+function mkDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(d);
+  return d;
+}
+
+function setupOrg(board: Board, roles: Record<string, string>) {
+  board.contracts.createOrganization({
+    v: 2,
+    project: "demo",
+    org: "acme",
+    by: "boss",
+    roles: Object.fromEntries(Object.keys(roles).map((k) => [k, ["submit"]])),
+  });
+}
+
+function appointRole(board: Board, role: string, agent: string) {
+  board.contracts.appoint({ v: 2, project: "demo", org: "acme", role, agent, by: "boss" });
+}
+
+function makeMigratedBoard(dir: string, project = "demo"): string {
+  const dbPath = join(dir, project + ".sqlite");
+  const init = new Board(dbPath, project);
+  init.close();
+  Board.migrate(dbPath, { to: BOARD_SCHEMA_VERSION });
+  return dbPath;
+}
+
+function writeConfigFile(dir: string, filename: string, obj: unknown, mode = 0o600): string {
+  const filePath = join(dir, filename);
+  writeFileSync(filePath, JSON.stringify(obj, null, 2) + "\n", { mode });
+  chmodSync(filePath, mode);
+  return filePath;
+}
+
+async function waitFor(fn: () => boolean, timeoutMs = 15_000, stepMs = 40): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await Bun.sleep(stepMs);
+  }
+  throw Error("timed out waiting for condition");
+}
+
+function collectFilesText(dir: string): string {
+  if (!existsSync(dir)) return "";
+  let out = "";
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out += collectFilesText(full);
+    else if (entry.isFile()) out += readFileSync(full, "utf8") + "\n";
+  }
+  return out;
+}
+
+afterEach(() => {
+  while (standins.length) standins.pop()!.stop();
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+test("#33 model stand-in serves Anthropic /v1/models and /v1/messages (SSE & JSON) for text, tool_use, multi-tool, auth, and errors", async () => {
+  const standin = startModelStandin({
+    apiKey: "sk-standin-secret-999",
+    model: "claude-standin-1",
+    steps: [
+      { type: "text", text: "hello json", usage: { inputTokens: 10, outputTokens: 5 } },
+      { type: "text", text: "hello sse", usage: { inputTokens: 12, outputTokens: 6 } },
+      {
+        type: "tool_use",
+        id: "toolu_1",
+        name: "ws_write",
+        input: { path: "index.html", content: "<h1>hi</h1>" },
+      },
+      {
+        type: "tool_calls",
+        calls: [
+          { id: "toolu_a", name: "ws_list", input: {} },
+          { id: "toolu_b", name: "ws_read", input: { path: "index.html" } },
+        ],
+      },
+      { type: "error", status: 500, errorType: "server_error", message: "boom" },
+    ],
+  });
+  standins.push(standin);
+
+  // 1. Missing/wrong key -> 401
+  const unauth = await fetch(standin.url + "/v1/models");
+  expect(unauth.status).toBe(401);
+
+  // 2. /v1/models with valid key
+  const modelsRes = await fetch(standin.url + "/v1/models", {
+    headers: { "x-api-key": standin.apiKey },
+  });
+  expect(modelsRes.status).toBe(200);
+  const modelsJson = (await modelsRes.json()) as { data: Array<{ id: string }> };
+  expect(modelsJson.data[0]?.id).toBe("claude-standin-1");
+
+  // 3. Non-streaming JSON text
+  const r1 = await fetch(standin.url + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": standin.apiKey },
+    body: JSON.stringify({
+      model: standin.model,
+      stream: false,
+      messages: [{ role: "user", content: "ping" }],
+      tools: [{ name: "ws_write", description: "write", input_schema: { type: "object" } }],
+    }),
+  });
+  expect(r1.status).toBe(200);
+  const j1 = (await r1.json()) as { content: Array<{ type: string; text?: string }>; stop_reason: string };
+  expect(j1.stop_reason).toBe("end_turn");
+  expect(j1.content[0]?.text).toBe("hello json");
+  expect(standin.requests[0]?.toolNames).toEqual(["ws_write"]);
+  expect(standin.requests[0]?.hasApiKey).toBe(true);
+
+  // 4. Streaming SSE text
+  const r2 = await fetch(standin.url + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + standin.apiKey },
+    body: JSON.stringify({ model: standin.model, stream: true, messages: [{ role: "user", content: "sse" }] }),
+  });
+  expect(r2.status).toBe(200);
+  const sseText = await r2.text();
+  expect(sseText).toContain("event: message_start");
+  expect(sseText).toContain('"text_delta","text":"hello sse"');
+  expect(sseText).toContain("event: message_stop");
+
+  // 5. Streaming tool_use
+  const r3 = await fetch(standin.url + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": standin.apiKey },
+    body: JSON.stringify({ model: standin.model, stream: true, messages: [{ role: "user", content: "tool" }] }),
+  });
+  const sseTool = await r3.text();
+  expect(sseTool).toContain('"type":"tool_use","id":"toolu_1","name":"ws_write"');
+  expect(sseTool).toContain('"stop_reason":"tool_use"');
+
+  // 6. Non-streaming multi-tool
+  const r4 = await fetch(standin.url + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": standin.apiKey },
+    body: JSON.stringify({ model: standin.model, stream: false, messages: [{ role: "user", content: "multi" }] }),
+  });
+  const j4 = (await r4.json()) as { content: Array<{ type: string; name?: string }>; stop_reason: string };
+  expect(j4.stop_reason).toBe("tool_use");
+  expect(j4.content.map((b) => b.name)).toEqual(["ws_list", "ws_read"]);
+
+  // 7. Error response
+  const r5 = await fetch(standin.url + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": standin.apiKey },
+    body: JSON.stringify({ model: standin.model, stream: false, messages: [{ role: "user", content: "err" }] }),
+  });
+  expect(r5.status).toBe(500);
+});
+
+test("#33 G1 Runtime addHandler and removeHandler affect only future claims without interrupting running jobs", async () => {
+  const dir = mkDir("nb-i33-rt-");
+  const dbPath = join(dir, "rt.sqlite");
+  const board = new Board(dbPath, "demo");
+  board.register({ agent: "boss", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.subscribe({ agent: "maker1", name: "tasks", all: [{ topic: "room", type: "task" }] });
+
+  const rt = new Runtime(board, {}, { scanMs: 50, timeoutMs: 10_000 });
+  rt.start();
+
+  try {
+    board.publish("boss", { topic: "room", type: "task", summary: "job-1" }, "k1");
+    await Bun.sleep(100);
+    expect(rt.hasHandler("maker1")).toBe(false);
+    expect(board.liveStatus().jobs.filter((j) => j.state === "ready").length).toBe(1);
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let startedFirst!: () => void;
+    const firstStarted = new Promise<void>((r) => {
+      startedFirst = r;
+    });
+    const handled: string[] = [];
+
+    rt.addHandler("maker1", async (input) => {
+      handled.push(input.inputs[0]!.summary);
+      if (input.inputs[0]!.summary === "job-1") {
+        startedFirst();
+        await firstGate;
+      }
+      return { topic: "reports", type: "result", summary: "done:" + input.inputs[0]!.summary };
+    });
+
+    await firstStarted;
+    expect(rt.isRunning("maker1")).toBe(true);
+
+    // Queue a second job and remove handler while job-1 is still running.
+    board.publish("boss", { topic: "room", type: "task", summary: "job-2" }, "k2");
+    expect(rt.removeHandler("maker1")).toBe(true);
+    expect(rt.hasHandler("maker1")).toBe(false);
+    expect(rt.isRunning("maker1")).toBe(true);
+
+    // Release job-1: it must complete normally, while job-2 stays ready.
+    releaseFirst();
+    await waitFor(() => !rt.isRunning("maker1"));
+    await Bun.sleep(120);
+    expect(handled).toEqual(["job-1"]);
+    const results1 = board.history().filter((e) => e.topic === "reports" && e.type === "result");
+    expect(results1.map((e) => e.summary)).toEqual(["done:job-1"]);
+    expect(board.liveStatus().jobs.filter((j) => j.state === "ready").length).toBe(1);
+
+    // Re-adding handler claims job-2.
+    rt.addHandler("maker1", async (input) => {
+      handled.push(input.inputs[0]!.summary);
+      return { topic: "reports", type: "result", summary: "done:" + input.inputs[0]!.summary };
+    });
+    await waitFor(
+      () => board.history().filter((e) => e.topic === "reports" && e.type === "result").length === 2,
+    );
+    expect(handled).toEqual(["job-1", "job-2"]);
+  } finally {
+    await rt.stop();
+    board.close();
+  }
+});
+
+test("#33 G1 runtime-config validates permissions (0600/0640), rejects symlinks, secret keys, and shell toolTier", () => {
+  const dir = mkDir("nb-i33-cfg-");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  writeStandinPolicy(policyFile, standin);
+
+  const baseCfg = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir,
+    policyFile,
+    workspaceRoot: join(dir, "workspaces"),
+    roles: {
+      maker: {
+        systemPrompt: "You are a maker.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "workspace",
+        turnTimeoutMs: 15_000,
+      },
+    },
+    deploy: {
+      dir: join(dir, "deploy"),
+      allowedFiles: ["index.html"],
+      maxBytes: 65536,
+      checkUrl: "http://127.0.0.1:8080/index.html",
+      expectedText: "Hello",
+    },
+    manager: "steve",
+    limits: { maxConcurrency: 2, workerIdleMs: 30_000, scanIntervalMs: 2_000 },
+  };
+
+  // 0600 accepted
+  const f600 = writeConfigFile(dir, "rc-600.json", baseCfg, 0o600);
+  const loaded = loadRuntimeConfig(f600);
+  expect(loaded.org).toBe("acme");
+  expect(loaded.policy.provider).toBe(standin.providerName);
+  expect(loaded.roles.maker?.toolTier).toBe("workspace");
+
+  // 0640 accepted
+  const f640 = writeConfigFile(dir, "rc-640.json", baseCfg, 0o640);
+  expect(loadRuntimeConfig(f640).org).toBe("acme");
+
+  // 0644 rejected
+  const f644 = writeConfigFile(dir, "rc-644.json", baseCfg, 0o644);
+  expect(() => loadRuntimeConfig(f644)).toThrow(/permissions must be 0600 or 0640/);
+
+  // Symlink rejected
+  const sym = join(dir, "rc-sym.json");
+  symlinkSync(f600, sym);
+  expect(() => loadRuntimeConfig(sym)).toThrow(/regular file/);
+
+  // Secret key rejected
+  const fSec = writeConfigFile(dir, "rc-sec.json", { ...baseCfg, apiKey: "leaked" }, 0o600);
+  expect(() => loadRuntimeConfig(fSec)).toThrow(/secret field/);
+
+  // Shell toolTier rejected
+  const fShell = writeConfigFile(
+    dir,
+    "rc-shell.json",
+    {
+      ...baseCfg,
+      roles: {
+        maker: { ...baseCfg.roles.maker, toolTier: "shell" },
+      },
+    },
+    0o600,
+  );
+  expect(() => loadRuntimeConfig(fShell)).toThrow(/toolTier/);
+
+  // Path traversal in deploy.allowedFiles rejected
+  const fTrav = writeConfigFile(
+    dir,
+    "rc-trav.json",
+    {
+      ...baseCfg,
+      deploy: { ...baseCfg.deploy, allowedFiles: ["../evil.html"] },
+    },
+    0o600,
+  );
+  expect(() => loadRuntimeConfig(fTrav)).toThrow(/invalid filename/);
+});
+
+test("#33 G1 dynamic registration filters members, creates 0700 workspace & idempotent subscriptions, runs NeoActor via model stand-in with zero key leakage", async () => {
+  const source = process.env.NEO_SOURCE_DIR;
+  expect(source).toBeTruthy();
+
+  const dir = mkDir("nb-i33-g1-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin({
+    apiKey: "sk-standin-unique-leak-canary-778899",
+    steps: [{ type: "text", text: "Built landing page successfully." }],
+  });
+  standins.push(standin);
+
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  writeStandinPolicy(policyFile, standin);
+  const workspaceRoot = join(dir, "workspaces");
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, {
+    maker: "Maker",
+    "maker-ext": "External Maker",
+    "maker-paused": "Paused Maker",
+    "maker-sealed": "Sealed Maker",
+    "maker-quar": "Quarantined Maker",
+    "maker-inactive": "Inactive Maker",
+    "qa-unconfigured": "QA",
+  });
+  board.register({ agent: "boss", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+
+  // 1. maker1: eligible internal active employee
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker", "maker1");
+
+  // 2. ext-maker: external member in client_members
+  board.register({ agent: "ext-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker-ext", "ext-maker");
+  board.storeHandle().write(() => {
+    board.storeHandle().run(
+      "INSERT INTO client_members(project,org,employee,origin,capability_labels,read_topics,publish_topics,created_by,created_at,updated_at) " +
+        "VALUES (?,?,?,'external','[]',?,?,'boss',?,?)",
+      "demo",
+      "acme",
+      "ext-maker",
+      JSON.stringify(["room"]),
+      JSON.stringify(["reports"]),
+      Date.now(),
+      Date.now(),
+    );
+  });
+
+  // 3. paused-maker: paused in recruitment_role_states
+  board.register({ agent: "paused-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker-paused", "paused-maker");
+  board.storeHandle().write(() => {
+    board.storeHandle().run(
+      "INSERT INTO recruitment_role_states(project,org,agent,role,read_topics,publish_topics,paused_at,updated_at) " +
+        "VALUES (?,?,?,?,?,?,?,?)",
+      "demo",
+      "acme",
+      "paused-maker",
+      "maker-paused",
+      JSON.stringify(["room"]),
+      JSON.stringify(["reports"]),
+      Date.now(),
+      Date.now(),
+    );
+  });
+
+  // 4. sealed-maker: sealed in memory_seals
+  board.register({ agent: "sealed-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker-sealed", "sealed-maker");
+  board.storeHandle().write(() => {
+    board.storeHandle().run(
+      "INSERT INTO memory_seals(project,org,agent,sealed_at,sealed_by,seal_reason) VALUES (?,?,?,?,?,?)",
+      "demo",
+      "acme",
+      "sealed-maker",
+      Date.now(),
+      "boss",
+      "test-seal",
+    );
+  });
+
+  // 4b. quar-maker: quarantined in <db>.exec/quarantine/
+  board.register({ agent: "quar-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker-quar", "quar-maker");
+  const qDir = join(dbPath + ".exec", "quarantine");
+  mkdirSync(qDir, { recursive: true, mode: 0o700 });
+  const qKey = createHash("sha256").update(JSON.stringify(["demo", "quar-maker"])).digest("hex");
+  writeFileSync(
+    join(qDir, qKey + ".json"),
+    JSON.stringify({ project: "demo", agent: "quar-maker", reason: "corrupt", checkpointPath: null, owner: "boss", detectedAt: Date.now() }),
+    { mode: 0o600 },
+  );
+
+  // 5. inactive-maker: agents.mode = 'paused'
+  board.register({ agent: "inactive-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.control("inactive-maker", "paused");
+  appointRole(board, "maker-inactive", "inactive-maker");
+
+  // 6. unconfigured-role: role not in runtimeConfig.roles
+  board.register({ agent: "unconfigured-emp", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "qa-unconfigured", "unconfigured-emp");
+  board.close();
+
+  const rcFile = writeConfigFile(dir, "runtime-config.json", {
+    org: "acme",
+    neoSource: resolve(source!),
+    settingsDir,
+    policyFile,
+    workspaceRoot,
+    roles: {
+      maker: {
+        systemPrompt: "Reply concisely to tasks.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+        turnTimeoutMs: 25_000,
+      },
+      "maker-ext": {
+        systemPrompt: "Reply.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+      "maker-paused": {
+        systemPrompt: "Reply.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+      "maker-sealed": {
+        systemPrompt: "Reply.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+      "maker-quar": {
+        systemPrompt: "Reply.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+      "maker-inactive": {
+        systemPrompt: "Reply.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+    manager: "boss",
+    limits: { maxConcurrency: 2, workerIdleMs: 30_000, scanIntervalMs: 200 },
+  });
+
+  const logs: Record<string, unknown>[] = [];
+  const deliverables: DeliverableContext[] = [];
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 100,
+    runtimeConfigPath: rcFile,
+    onDeliverable: (ctx) => {
+      deliverables.push(ctx);
+    },
+    log: (e) => logs.push(e),
+  });
+
+  host.start();
+  try {
+    expect(host.registeredDynamicAgents()).toEqual(["maker1"]);
+
+    // Workspace 0700 created
+    const ws = join(workspaceRoot, "maker1");
+    expect(existsSync(ws)).toBe(true);
+    expect(statSync(ws).mode & 0o777).toBe(0o700);
+
+    // Repeated scan does not duplicate subscriptions
+    const b = host.boardHandle();
+    const rulesBefore = b
+      .storeHandle()
+      .all<{ name: string }>("SELECT name FROM rules WHERE project='demo' AND agent='maker1' AND through_seq IS NULL");
+    expect(rulesBefore.length).toBe(1);
+    host.scanAgentsNow();
+    const rulesAfter = b
+      .storeHandle()
+      .all<{ name: string }>("SELECT name FROM rules WHERE project='demo' AND agent='maker1' AND through_seq IS NULL");
+    expect(rulesAfter.length).toBe(1);
+
+    // Publish task -> maker1 executes via NeoActor + Anthropic stand-in
+    const task = b.publish("boss", { topic: "room", type: "task", summary: "Create index.html" }, "task-1");
+    await waitFor(
+      () => b.history().some((e) => e.topic === "reports" && e.type === "result" && e.author === "maker1"),
+      25_000,
+    );
+
+    const resEvent = b
+      .history()
+      .find((e) => e.topic === "reports" && e.type === "result" && e.author === "maker1")!;
+    expect(resEvent.summary).toContain("Built landing page successfully.");
+    expect(resEvent.parents).toContain(task.id);
+    expect(deliverables.length).toBe(1);
+    expect(deliverables[0]?.agent).toBe("maker1");
+    expect(deliverables[0]?.role).toBe("maker");
+    expect(standin.requests.length).toBeGreaterThanOrEqual(1);
+    expect(standin.requests[0]?.hasApiKey).toBe(true);
+
+    // Leakage check: stand-in API key must not appear in board events, audit log, workspace, or host logs
+    const canary = standin.apiKey;
+    expect(JSON.stringify(b.history())).not.toContain(canary);
+    expect(JSON.stringify(b.audit())).not.toContain(canary);
+    expect(JSON.stringify(logs)).not.toContain(canary);
+    expect(collectFilesText(workspaceRoot)).not.toContain(canary);
+  } finally {
+    await host.stop();
+  }
+}, 30_000);
+
+test("#33 G1 unregistration on revoke removes handler without interrupting running task and closes actor afterward", async () => {
+  const dir = mkDir("nb-i33-unreg-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  const policy = writeStandinPolicy(policyFile, standin);
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker" });
+  board.register({ agent: "boss", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker", "maker1");
+  board.close();
+
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((r) => {
+    releaseTurn = r;
+  });
+  let startedTurn!: () => void;
+  const turnStarted = new Promise<void>((r) => {
+    startedTurn = r;
+  });
+  let closedCount = 0;
+
+  const runtimeConfig: RuntimeConfig = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir,
+    policyFile,
+    policy,
+    workspaceRoot: join(dir, "workspaces"),
+    roles: {
+      maker: {
+        systemPrompt: "Make.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+    limits: { scanIntervalMs: 100 },
+  };
+
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 50,
+    runtimeConfig,
+    actorFactory: (): RuntimeActorLike => ({
+      async send() {
+        startedTurn();
+        await turnGate;
+        return "finished-in-flight";
+      },
+      close() {
+        closedCount++;
+      },
+    }),
+  });
+
+  host.start();
+  try {
+    expect(host.registeredDynamicAgents()).toEqual(["maker1"]);
+    const b = host.boardHandle();
+    b.publish("boss", { topic: "room", type: "task", summary: "t1" }, "t1");
+    await turnStarted;
+
+    // Revoke appointment while t1 is running
+    b.contracts.revoke({ v: 2, project: "demo", org: "acme", role: "maker", by: "boss" });
+    host.scanAgentsNow();
+
+    expect(host.registeredDynamicAgents()).toEqual([]);
+    // Must not close actor while in-flight task is still executing
+    expect(closedCount).toBe(0);
+
+    // Publish second task: should NOT be claimed
+    b.publish("boss", { topic: "room", type: "task", summary: "t2" }, "t2");
+
+    // Release first task -> finishes and then closes actor
+    releaseTurn();
+    await waitFor(() => closedCount === 1);
+    await Bun.sleep(120);
+
+    const results = b.history().filter((e) => e.topic === "reports" && e.type === "result");
+    expect(results.map((r) => r.summary)).toEqual(["finished-in-flight"]);
+    expect(b.liveStatus().jobs.filter((j) => j.state === "ready").length).toBe(1);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("#33 G2 dynamic hire while ExecHost is running registers within 5 seconds without restart", async () => {
+  const source = process.env.NEO_SOURCE_DIR;
+  expect(source).toBeTruthy();
+
+  const dir = mkDir("nb-i33-g2-hire-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin({
+    steps: [{ type: "text", text: "new-hire-output" }],
+  });
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  const policy = writeStandinPolicy(policyFile, standin);
+  const workspaceRoot = join(dir, "workspaces");
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker" });
+  board.register({ agent: "boss", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+  board.close();
+
+  const runtimeConfig: RuntimeConfig = {
+    org: "acme",
+    neoSource: resolve(source!),
+    settingsDir,
+    policyFile,
+    policy,
+    workspaceRoot,
+    roles: {
+      maker: {
+        systemPrompt: "You are a maker.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+    // Use default 2000ms scan interval to verify the real <5s SLA
+  };
+
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 100,
+    runtimeConfig,
+  });
+
+  host.start();
+  try {
+    expect(host.registeredDynamicAgents()).toEqual([]);
+
+    // Hire maker-new while ExecHost is already running (from a separate Board connection, like Recruitment)
+    const hiredAt = Date.now();
+    const extBoard = new Board(dbPath, "demo");
+    try {
+      extBoard.register({ agent: "maker-new", read: ["room", "reports"], publish: ["room", "reports"] });
+      appointRole(extBoard, "maker", "maker-new");
+    } finally {
+      extBoard.close();
+    }
+
+    await waitFor(() => host.registeredDynamicAgents().includes("maker-new"), 5_000, 50);
+    const delayMs = Date.now() - hiredAt;
+    expect(delayMs).toBeLessThan(5_000);
+    expect(statSync(join(workspaceRoot, "maker-new")).mode & 0o777).toBe(0o700);
+
+    // Publish task and confirm new hire executes it without restarting ExecHost
+    const b = host.boardHandle();
+    b.publish("boss", { topic: "room", type: "task", summary: "welcome task" }, "w1");
+    await waitFor(
+      () => b.history().some((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-new"),
+      25_000,
+    );
+    const res = b.history().find((e) => e.topic === "reports" && e.type === "result" && e.author === "maker-new")!;
+    expect(res.summary).toContain("new-hire-output");
+  } finally {
+    await host.stop();
+  }
+}, 30_000);
+
+test("#33 G2 NeoActor start failure records runtime.worker_start_failed audit and critical alert without affecting other employees", async () => {
+  const dir = mkDir("nb-i33-g2-fail-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  const policy = writeStandinPolicy(policyFile, standin);
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { "maker-a": "Maker A", "maker-b": "Maker B" });
+  board.register({ agent: "boss", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+  board.register({ agent: "bad-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.register({ agent: "good-maker", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker-a", "bad-maker");
+  appointRole(board, "maker-b", "good-maker");
+  board.close();
+
+  const runtimeConfig: RuntimeConfig = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir,
+    policyFile,
+    policy,
+    workspaceRoot: join(dir, "workspaces"),
+    manager: "boss",
+    roles: {
+      "maker-a": {
+        systemPrompt: "A",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+      "maker-b": {
+        systemPrompt: "B",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+    limits: { scanIntervalMs: 100 },
+  };
+
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 50,
+    runtimeConfig,
+    actorFactory: (ctx): RuntimeActorLike => {
+      if (ctx.agent === "bad-maker") throw Error("simulated actor spawn failure");
+      return {
+        async send() {
+          return "good-maker-ok";
+        },
+        close() {},
+      };
+    },
+  });
+
+  host.start();
+  try {
+    expect(host.registeredDynamicAgents()).toEqual(["good-maker"]);
+
+    // Repeated scan must not duplicate the alert
+    host.scanAgentsNow();
+    host.scanAgentsNow();
+
+    const b = host.boardHandle();
+    const audits = b.audit().filter((a) => a.action === "runtime.worker_start_failed");
+    expect(audits.length).toBe(1);
+    expect(audits[0]?.agent).toBe("bad-maker");
+
+    const alertEvents = b
+      .history()
+      .filter((e) => e.topic === "alerts" && e.type === "urgent.worker_start_failed");
+    expect(alertEvents.length).toBe(1);
+    expect(defaultTier(alertEvents[0]!)).toBe("critical");
+    expect(alertEvents[0]!.summary).toContain("bad-maker");
+    expect(alertEvents[0]!.summary).toContain("simulated actor spawn failure");
+
+    // good-maker is unaffected and still processes tasks
+    b.publish("boss", { topic: "room", type: "task", summary: "work-for-good" }, "g1");
+    await waitFor(
+      () => b.history().some((e) => e.topic === "reports" && e.type === "result" && e.author === "good-maker"),
+    );
+  } finally {
+    await host.stop();
+  }
+});
+
+test("#33 G2 restart recovery re-registers eligible employees automatically", async () => {
+  const dir = mkDir("nb-i33-g2-restart-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  const policy = writeStandinPolicy(policyFile, standin);
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker" });
+  board.register({ agent: "boss", read: ["room", "reports"], publish: ["room", "reports"] });
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker", "maker1");
+  board.close();
+
+  const runtimeConfig: RuntimeConfig = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir,
+    policyFile,
+    policy,
+    workspaceRoot: join(dir, "workspaces"),
+    roles: {
+      maker: {
+        systemPrompt: "M",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+  };
+
+  const makeHost = () =>
+    new ExecHost({
+      dbPath,
+      project: "demo",
+      host: "boss",
+      actorRoot: join(dir, "actors"),
+      mode: "resident",
+      scanMs: 50,
+      runtimeConfig,
+      actorFactory: (): RuntimeActorLike => ({
+        async send() {
+          return "recovered-ok";
+        },
+        close() {},
+      }),
+    } as ExecHostInternalOptions);
+
+  const h1 = makeHost();
+  h1.start();
+  expect(h1.registeredDynamicAgents()).toEqual(["maker1"]);
+  await h1.stop();
+
+  const h2 = makeHost();
+  h2.start();
+  try {
+    expect(h2.registeredDynamicAgents()).toEqual(["maker1"]);
+    const b = h2.boardHandle();
+    b.publish("boss", { topic: "room", type: "task", summary: "after-restart" }, "r1");
+    await waitFor(
+      () => b.history().some((e) => e.topic === "reports" && e.type === "result" && e.author === "maker1"),
+    );
+  } finally {
+    await h2.stop();
+  }
+});
+
+test("#33 G1 exec-host CLI accepts --runtime-config, rejects bad permissions, and keeps legacy behavior when omitted", async () => {
+  const dir = mkDir("nb-i33-cli-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const settingsDir = join(dir, "settings");
+  writeStandinSettings(settingsDir, standin);
+  const policyFile = join(dir, "policy.json");
+  writeStandinPolicy(policyFile, standin);
+
+  const cfgObj = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir,
+    policyFile,
+    workspaceRoot: join(dir, "workspaces"),
+    roles: {
+      maker: {
+        systemPrompt: "M",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+  };
+  const okCfg = writeConfigFile(dir, "ok.json", cfgObj, 0o600);
+  const badCfg = writeConfigFile(dir, "bad.json", cfgObj, 0o644);
+  const cli = resolve(import.meta.dir, "../exec-host.ts");
+
+  const runCli = async (extra: string[]) => {
+    const p = Bun.spawn(
+      [process.execPath, cli, "recover", "--db", dbPath, "--project", "demo", "--host", "boss", "--json", ...extra],
+      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    const [code, stdout, stderr] = await Promise.all([
+      p.exited,
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+    ]);
+    return { code, stdout, stderr };
+  };
+
+  // Omitted --runtime-config (legacy behavior)
+  const rLegacy = await runCli([]);
+  expect(rLegacy.code).toBe(0);
+
+  // Valid 0600 --runtime-config
+  const rOk = await runCli(["--runtime-config", okCfg]);
+  expect(rOk.code).toBe(0);
+
+  // Bad 0644 --runtime-config rejected
+  const rBad = await runCli(["--runtime-config", badCfg]);
+  expect(rBad.code).not.toBe(0);
+  expect(rBad.stderr).toContain("permissions must be 0600 or 0640");
+});
+
+test("#33 G2 missing settings.json on default NeoActor path audits runtime.worker_start_failed and publishes critical alert", async () => {
+  const dir = mkDir("nb-i33-g2-noset-");
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const policyFile = join(dir, "policy.json");
+  const policy = writeStandinPolicy(policyFile, standin);
+
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker" });
+  board.register({ agent: "boss", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+  board.register({ agent: "maker1", read: ["room", "reports"], publish: ["room", "reports"] });
+  appointRole(board, "maker", "maker1");
+  board.close();
+
+  const runtimeConfig: RuntimeConfig = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir: join(dir, "missing-settings"),
+    policyFile,
+    policy,
+    workspaceRoot: join(dir, "workspaces"),
+    manager: "boss",
+    roles: {
+      maker: {
+        systemPrompt: "M",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+  };
+
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 50,
+    runtimeConfig,
+  });
+
+  host.start();
+  try {
+    expect(host.registeredDynamicAgents()).toEqual([]);
+    const b = host.boardHandle();
+    const audits = b.audit().filter((a) => a.action === "runtime.worker_start_failed");
+    expect(audits.length).toBe(1);
+    expect(audits[0]?.agent).toBe("maker1");
+    const alerts = b.history().filter((e) => e.topic === "alerts" && e.type === "urgent.worker_start_failed");
+    expect(alerts.length).toBe(1);
+    expect(defaultTier(alerts[0]!)).toBe("critical");
+  } finally {
+    await host.stop();
+  }
+});
