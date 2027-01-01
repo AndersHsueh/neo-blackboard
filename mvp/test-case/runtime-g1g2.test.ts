@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -10,10 +11,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { Board } from "../src/board";
 import { ExecHost, type ExecHostInternalOptions } from "../src/exec-host";
 import {
@@ -26,6 +26,7 @@ import { defaultTier } from "../src/notify";
 import { Runtime } from "../src/runtime";
 import {
   loadRuntimeConfig,
+  normalizeRuntimeConfig,
   type DeliverableContext,
   type RuntimeActorLike,
   type RuntimeConfig,
@@ -35,8 +36,13 @@ import { BOARD_SCHEMA_VERSION } from "../src/storage";
 const dirs: string[] = [];
 const standins: ModelStandin[] = [];
 
+// Runtime config rejects world-writable ancestors such as /tmp; keep test data in the ignored worktree .data dir.
+const testTempParent = resolve(import.meta.dir, "../.data");
+
 function mkDir(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(testTempParent, { recursive: true, mode: 0o700 });
+  const d = mkdtempSync(join(testTempParent, prefix));
+  chmodSync(d, 0o700);
   dirs.push(d);
   return d;
 }
@@ -1007,4 +1013,172 @@ test("#33 G2 missing settings.json on default NeoActor path audits runtime.worke
   } finally {
     await host.stop();
   }
+});
+
+function securityConfigFixture() {
+  const dir = mkDir("nb-i33-sec-");
+  const standin = startModelStandin();
+  standins.push(standin);
+  const policyFile = join(dir, "policy.json");
+  writeStandinPolicy(policyFile, standin);
+  const cfg = {
+    org: "acme",
+    neoSource: resolve(process.env.NEO_SOURCE_DIR ?? "/workspace/nb-eval/base/neo"),
+    settingsDir: join(dir, "settings"),
+    policyFile,
+    workspaceRoot: join(dir, "workspaces"),
+    roles: {
+      maker: {
+        systemPrompt: "Complete task-1 and avoid risk-free shortcuts.",
+        subscriptions: [{ topic: "room", type: "task" }],
+        toolTier: "text",
+      },
+    },
+    deploy: { dir: join(dir, "deploy"), allowedFiles: ["index.html"], maxBytes: 1024 },
+    manager: "boss",
+  };
+  return { dir, cfg, policyFile };
+}
+
+function errorText(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return "";
+}
+
+test("#33 runtime config accepts host-owned directories and root-owned system directories", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const parent = join(dir, "parent");
+  const leaf = join(parent, "leaf");
+  mkdirSync(leaf, { recursive: true, mode: 0o700 });
+  const file = writeConfigFile(leaf, "runtime.json", cfg);
+  // / and other system ancestors are root-owned; the temporary directories below the worktree belong to this uid.
+  expect(lstatSync("/").uid).toBe(0);
+  expect(lstatSync(leaf).uid).toBe(process.getuid!());
+  expect(loadRuntimeConfig(file).org).toBe("acme");
+  chmodSync(leaf, 0o755);
+  expect(loadRuntimeConfig(file).org).toBe("acme");
+  // Relative paths are checked from the same root.
+  expect(loadRuntimeConfig(relative(process.cwd(), file)).org).toBe("acme");
+});
+
+test("#33 runtime config rejects symlinked intermediate directories and a symlinked config directory", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const real = join(dir, "real");
+  mkdirSync(join(real, "child"), { recursive: true, mode: 0o700 });
+  const childFile = writeConfigFile(join(real, "child"), "runtime.json", cfg);
+  const directFile = writeConfigFile(real, "runtime.json", cfg);
+  const link = join(dir, "link");
+  symlinkSync(real, link);
+
+  expect(loadRuntimeConfig(childFile).org).toBe("acme");
+  expect(errorText(() => loadRuntimeConfig(join(link, "child", "runtime.json")))).toContain(
+    "runtime config directory must not be a symlink: " + link,
+  );
+  expect(errorText(() => loadRuntimeConfig(join(link, "runtime.json")))).toContain(
+    "runtime config directory must not be a symlink: " + link,
+  );
+  // Lexical normalization must not hide a symlink followed by "..".
+  expect(errorText(() => loadRuntimeConfig(link + "/../real/runtime.json"))).toContain(
+    "runtime config directory must not be a symlink: " + link,
+  );
+  expect(loadRuntimeConfig(directFile).org).toBe("acme");
+
+  const dangling = join(dir, "dangling");
+  symlinkSync(join(dir, "missing"), dangling);
+  expect(errorText(() => loadRuntimeConfig(join(dangling, "runtime.json")))).toContain("must not be a symlink");
+});
+
+test("#33 runtime config rejects world-writable, sticky, and foreign-owned directories", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const parent = join(dir, "parent");
+  const leaf = join(parent, "leaf");
+  mkdirSync(leaf, { recursive: true, mode: 0o700 });
+  const file = writeConfigFile(leaf, "runtime.json", cfg);
+
+  for (const mode of [0o777, 0o1777, 0o757]) {
+    for (const target of [parent, leaf]) {
+      chmodSync(target, mode);
+      try {
+        expect(errorText(() => loadRuntimeConfig(file))).toContain(
+          "runtime config directory must not be world-writable: " + target,
+        );
+      } finally {
+        chmodSync(target, 0o700);
+      }
+    }
+  }
+  expect(loadRuntimeConfig(file).org).toBe("acme");
+
+  // /tmp is a root-owned sticky world-writable directory.
+  if (existsSync("/tmp") && (lstatSync("/tmp").mode & 0o1002) === 0o1002) {
+    expect(errorText(() => loadRuntimeConfig("/tmp/nb-i33-no-such-runtime.json"))).toContain(
+      "runtime config directory must not be world-writable: /tmp",
+    );
+  }
+
+  // Simulate a different process uid without requiring privileges to chown directories.
+  const originalGetuid = process.getuid;
+  const foreignUid = originalGetuid!() === 0 ? 42424 : originalGetuid!() + 42424;
+  process.getuid = (() => foreignUid) as typeof process.getuid;
+  try {
+    expect(errorText(() => loadRuntimeConfig(file))).toContain(
+      "runtime config directory has an untrusted owner or permissions",
+    );
+  } finally {
+    process.getuid = originalGetuid;
+  }
+  expect(loadRuntimeConfig(file).org).toBe("acme");
+});
+
+const SECRET_MARKERS = ["sk-", "ghp_", "xai-", "Bearer ", "password=", "AKIA"];
+
+test("#33 runtime config rejects secret-like values in nested fields without echoing the value", () => {
+  const { dir, cfg, policyFile } = securityConfigFixture();
+  expect(loadRuntimeConfig(writeConfigFile(dir, "ok.json", cfg)).org).toBe("acme");
+
+  for (const marker of SECRET_MARKERS) {
+    const secret = marker + "FAKESECRETVALUE123456";
+    const cases: Array<{ path: string; mutate: (c: typeof cfg) => void }> = [
+      { path: "runtimeConfig.roles.maker.systemPrompt", mutate: (c) => { c.roles.maker.systemPrompt = "Use " + secret; } },
+      {
+        path: "runtimeConfig.roles.maker.subscriptions[0].topic",
+        mutate: (c) => { c.roles.maker.subscriptions[0]!.topic = secret; },
+      },
+      {
+        path: "runtimeConfig.deploy.allowedFiles[0]",
+        mutate: (c) => { c.deploy.allowedFiles[0] = secret; },
+      },
+      { path: "runtimeConfig.manager", mutate: (c) => { c.manager = secret; } },
+    ];
+    for (const item of cases) {
+      const copy = structuredClone(cfg);
+      item.mutate(copy);
+      const file = writeConfigFile(dir, "secret.json", copy);
+      const message = errorText(() => loadRuntimeConfig(file));
+      expect(message).toBe("INVALID_CONTRACT: runtime config must not contain secret-like value in field: " + item.path);
+      expect(message).not.toContain(secret);
+      expect(message).not.toContain("FAKESECRETVALUE123456");
+      expect(errorText(() => normalizeRuntimeConfig(copy))).toBe(message);
+    }
+
+    const roleCopy: Record<string, unknown> = {
+      ...structuredClone(cfg),
+      roles: { [marker + "FAKEROLE"]: cfg.roles.maker },
+    };
+    const roleMessage = errorText(() => normalizeRuntimeConfig(roleCopy));
+    expect(roleMessage).toContain("runtimeConfig.roles.<redacted>");
+    expect(roleMessage).not.toContain("FAKEROLE");
+  }
+
+  // The referenced policy file is loaded into the runtime config and is scanned too.
+  const policy = JSON.parse(readFileSync(policyFile, "utf8"));
+  policy.pricing[0].model = "sk-FAKEPOLICYVALUE123";
+  writeConfigFile(dir, "policy.json", policy);
+  const policyMessage = errorText(() => loadRuntimeConfig(writeConfigFile(dir, "policy-secret.json", cfg)));
+  expect(policyMessage).toBe("INVALID_CONTRACT: runtime config must not contain secret-like value in field: policyFile.pricing[0].model");
+  expect(policyMessage).not.toContain("FAKEPOLICYVALUE123");
 });

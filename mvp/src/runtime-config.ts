@@ -167,6 +167,93 @@ function assertNoSecretKeys(value: unknown, path: string): void {
   }
 }
 
+const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+  // Short prefixes must start a token so ordinary words such as "task-1" or "risk-free" stay valid.
+  /(?<![A-Za-z0-9])sk-/,
+  /ghp_/,
+  /(?<![A-Za-z0-9])xai-/,
+  /Bearer /,
+  /password=/i,
+  /AKIA/,
+];
+
+function looksLikeSecret(value: string): boolean {
+  return SECRET_VALUE_PATTERNS.some((p) => p.test(value));
+}
+
+function assertNoSecretValues(value: unknown, path: string): void {
+  if (typeof value === "string") {
+    if (looksLikeSecret(value)) {
+      throw new ContractError(
+        "INVALID_CONTRACT",
+        "runtime config must not contain secret-like value in field: " + path,
+      );
+    }
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertNoSecretValues(value[i], path + "[" + i + "]");
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (looksLikeSecret(k)) {
+      throw new ContractError(
+        "INVALID_CONTRACT",
+        "runtime config must not contain secret-like value in field: " + path + ".<redacted>",
+      );
+    }
+    assertNoSecretValues(v, path + "." + k);
+  }
+}
+
+/** Reject untrusted directories anywhere from / to the directory containing the runtime config. */
+function assertSafeRuntimeConfigDirectories(filePath: string): void {
+  const absolute = isAbsolute(filePath) ? filePath : process.cwd() + "/" + filePath;
+  const parts = absolute.split("/").filter((p) => p.length > 0);
+  // The last component is the config file itself; readBoundedRegularFile checks that it is a regular file.
+  const dirParts = parts.slice(0, -1);
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+
+  const check = (dir: string): void => {
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      throw new ContractError(
+        "INVALID_CONTRACT",
+        "cannot inspect runtime config directory" + (code ? " (" + code + ")" : "") + ": " + dir,
+      );
+    }
+    if (st.isSymbolicLink()) {
+      throw new ContractError("INVALID_CONTRACT", "runtime config directory must not be a symlink: " + dir);
+    }
+    if (!st.isDirectory()) {
+      throw new ContractError("INVALID_CONTRACT", "runtime config path component is not a directory: " + dir);
+    }
+    if ((st.mode & 0o002) !== 0) {
+      throw new ContractError("INVALID_CONTRACT", "runtime config directory must not be world-writable: " + dir);
+    }
+    if (uid !== undefined && st.uid === uid) return;
+    if (st.uid === 0 && (st.mode & 0o022) === 0) return;
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "runtime config directory has an untrusted owner or permissions: " + dir,
+    );
+  };
+
+  // Walk the supplied path before normalizing "..", so a symlinked component cannot be hidden by it.
+  check("/");
+  const walked: string[] = [];
+  for (const part of dirParts) {
+    if (part === ".") continue;
+    if (part === "..") walked.pop();
+    else walked.push(part);
+    check("/" + walked.join("/"));
+  }
+}
+
 function readBoundedRegularFile(
   filePath: string,
   allowedModes?: readonly number[],
@@ -384,6 +471,7 @@ export function validateRuntimeSettingsDir(settingsDir: string): string {
 
 /** Validate and normalize a runtime config object, loading policyFile from disk. */
 export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()): RuntimeConfig {
+  assertNoSecretValues(input, "runtimeConfig");
   assertNoSecretKeys(input, "runtimeConfig");
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new ContractError("INVALID_CONTRACT", "runtime config must be a JSON object");
@@ -415,7 +503,9 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
   let policy: ModelPolicy;
   try {
     const policyText = readBoundedRegularFile(policyFile, undefined, "policyFile");
-    policy = normalizeModelPolicy(JSON.parse(policyText));
+    const parsedPolicy: unknown = JSON.parse(policyText);
+    assertNoSecretValues(parsedPolicy, "policyFile");
+    policy = normalizeModelPolicy(parsedPolicy);
   } catch (err) {
     if (err instanceof ContractError) throw err;
     throw new ContractError(
@@ -445,7 +535,9 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
  */
 export function loadRuntimeConfig(filePath: string): RuntimeConfig {
   const resolved = resolve(filePath);
+  assertSafeRuntimeConfigDirectories(filePath);
   const text = readBoundedRegularFile(resolved, [0o600, 0o640], "runtime config");
+  assertSafeRuntimeConfigDirectories(filePath);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
