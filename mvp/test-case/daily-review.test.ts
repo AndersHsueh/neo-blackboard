@@ -1469,3 +1469,152 @@ test("reading the rotation cursor never creates or modifies supervision.sqlite",
     b7.close();
   }
 });
+
+test("resolved legacy inspection item with unknown round start registers current round and audits reason", () => {
+  const dir = mkDir("nb16-insp-legacy-unknown-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    const key = "lg1:cash:风险主体";
+    const legacy = review.upsertOpenItem({
+      kind: "inspection_risk",
+      subject: "巡检风险 cash 风险主体",
+      sourceRef: "issue:" + key,
+      responsibleRole: "manager",
+      responsibleAgent: "mgr1",
+      deadline: now,
+    });
+    review.resolveItem("mgr1", legacy.id);
+    now += 10_000;
+    // No short goal exists, so this round's discovery time cannot be read.
+    seedInspectionTracker(reviewsPath, {
+      issueKey: key,
+      occurrence: 2,
+      activeGoalId: "ltg-missing",
+      lastSeenAt: now - 1_000,
+    });
+    review.syncOpenItemsFromSources();
+    const items = review.listOpenItems().filter((i) => i.kind === "inspection_risk");
+    expect(items).toHaveLength(2);
+    const current = items.find((i) => i.sourceRef === "issue:" + key + ":occ:2");
+    expect(current).toBeTruthy();
+    expect(current!.id).not.toBe(legacy.id);
+    expect(current!.state).toBe("open");
+    expect(current!.sourceStartedAt).toBe(now);
+    expect(review.getOpenItem(legacy.id)!.state).toBe("resolved");
+
+    const audit = () =>
+      board
+        .storeHandle()
+        .all<{ ref: string; detail: string }>(
+          "SELECT ref,detail FROM audit_log WHERE project=? AND detail LIKE ?",
+          "shop",
+          "%round_start_unknown%",
+        );
+    expect(audit()).toHaveLength(1);
+    expect(audit()[0].ref).toBe(current!.id);
+    expect(JSON.parse(audit()[0].detail).reason).toBe("round_start_unknown");
+
+    review.syncOpenItemsFromSources();
+    expect(review.listOpenItems().filter((i) => i.kind === "inspection_risk")).toHaveLength(2);
+    expect(audit()).toHaveLength(1);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("resolved legacy inspection item stays resolved when resolved at or after current round discovery", () => {
+  const dir = mkDir("nb16-insp-legacy-resolved-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    const key = "lg1:cash:风险主体";
+    openGoal(dir, "ltg-same-round", "本轮", now, 3_600_000);
+    const legacy = review.upsertOpenItem({
+      kind: "inspection_risk",
+      subject: "巡检风险 cash 风险主体",
+      sourceRef: "issue:" + key,
+      responsibleRole: "manager",
+      responsibleAgent: "mgr1",
+      deadline: now,
+    });
+    review.resolveItem("mgr1", legacy.id);
+    seedInspectionTracker(join(dir, "reviews.sqlite"), {
+      issueKey: key,
+      occurrence: 1,
+      activeGoalId: "ltg-same-round",
+      lastSeenAt: now,
+    });
+    review.syncOpenItemsFromSources();
+    const items = review.listOpenItems().filter((i) => i.kind === "inspection_risk");
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe(legacy.id);
+    expect(items[0].state).toBe("resolved");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("inspection_risk start correction only moves earlier and writes an audit", () => {
+  const dir = mkDir("nb16-insp-correct-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const registeredAt = now;
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    const earlyKey = "lg1:cash:early";
+    const lateKey = "lg1:cash:late";
+    seedInspectionTracker(reviewsPath, { issueKey: earlyKey, occurrence: 1, activeGoalId: "ltg-early", lastSeenAt: now });
+    seedInspectionTracker(reviewsPath, { issueKey: lateKey, occurrence: 1, activeGoalId: "ltg-late", lastSeenAt: now });
+    review.syncOpenItemsFromSources();
+    const find = (key: string) =>
+      review.listOpenItems().find((i) => i.kind === "inspection_risk" && i.sourceRef === "issue:" + key + ":occ:1")!;
+    const early = find(earlyKey);
+    const late = find(lateKey);
+    expect(early.sourceStartedAt).toBe(registeredAt);
+    expect(late.sourceStartedAt).toBe(registeredAt);
+
+    now = registeredAt + 20_000;
+    openGoal(dir, "ltg-early", "更早发现", registeredAt - 30_000, 3_600_000);
+    openGoal(dir, "ltg-late", "更晚发现", registeredAt + 10_000, 3_600_000);
+    const earlyAt = goalGopenAt(dir, "ltg-early");
+    expect(earlyAt).toBeLessThan(registeredAt);
+    expect(goalGopenAt(dir, "ltg-late")).toBeGreaterThan(registeredAt);
+
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(early.id)!.sourceStartedAt).toBe(earlyAt);
+    expect(review.getOpenItem(late.id)!.sourceStartedAt).toBe(registeredAt);
+
+    const audit = () =>
+      board
+        .storeHandle()
+        .all<{ ref: string; detail: string }>(
+          "SELECT ref,detail FROM audit_log WHERE project=? AND action=?",
+          "shop",
+          "supervision.inspection_start_corrected",
+        );
+    expect(audit()).toHaveLength(1);
+    expect(audit()[0].ref).toBe(early.id);
+    expect(JSON.parse(audit()[0].detail)).toMatchObject({ from: registeredAt, to: earlyAt });
+
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(early.id)!.sourceStartedAt).toBe(earlyAt);
+    expect(review.getOpenItem(late.id)!.sourceStartedAt).toBe(registeredAt);
+    expect(audit()).toHaveLength(1);
+  } finally {
+    review.close();
+    board.close();
+  }
+});

@@ -777,16 +777,17 @@ export class DailyReview {
    * Returns false when the current round must not be registered.
    * - unresolved legacy item: adopt it into the current round's ref (same row, keeps state/acks).
    * - resolved legacy item: it belongs to the current round if it was resolved at or after this
-   *   round's discovery time (or the discovery time is unknown); then the round stays resolved.
+   *   round's discovery time; then the round stays resolved.
    *   If it was resolved before this round was discovered, it belongs to an earlier round and the
    *   current round is registered as a new item.
+   *   If the discovery time is unknown, the current round is also registered as a new item.
    */
   private adoptLegacyInspectionItem(
     issueKey: string,
     occurrence: number,
     sourceRef: string,
     discoveredAt: number | null,
-  ): boolean {
+  ): boolean | "unknown" {
     const find = (ref: string) =>
       this.db
         .query<Record<string, unknown>, [string, string]>(
@@ -808,7 +809,8 @@ export class DailyReview {
       return true;
     }
     const resolvedAt = (legacy.resolved_at as number | null) ?? (legacy.updated_at as number);
-    if (discoveredAt === null || resolvedAt >= discoveredAt) return false;
+    if (discoveredAt === null) return "unknown";
+    if (resolvedAt >= discoveredAt) return false;
     return true;
   }
 
@@ -1080,7 +1082,8 @@ export class DailyReview {
                   : deterministicShortGoalId(row.long_goal_id, row.issue_key, occurrence);
               const discoveredAt = goalCreated.get(shortGoalId);
               const sourceRef = inspectionSourceRef(row.issue_key, occurrence);
-              if (!this.adoptLegacyInspectionItem(row.issue_key, occurrence, sourceRef, discoveredAt ?? null)) {
+              const legacyDecision = this.adoptLegacyInspectionItem(row.issue_key, occurrence, sourceRef, discoveredAt ?? null);
+              if (legacyDecision === false) {
                 continue;
               }
               const item = this.upsertOpenItem({
@@ -1105,11 +1108,26 @@ export class DailyReview {
                   sourceStartedAt: discoveredAt,
           });
               push(item);
-              if (discoveredAt !== undefined && item.state !== "resolved" && item.sourceStartedAt !== discoveredAt) {
-                // Items registered before this rule may hold the registration time; move to the discovery time.
+              if (legacyDecision === "unknown") {
+                this.audit("supervision.inspection_registered", "daily-review", item.id, {
+                  reason: "round_start_unknown",
+                  legacySourceRef: "issue:" + row.issue_key,
+                  sourceRef,
+                  occurrence,
+                });
+              }
+              if (discoveredAt !== undefined && item.state !== "resolved" && discoveredAt < item.sourceStartedAt) {
+                // Only move the window start earlier, never later.
                 this.db
                   .query("UPDATE open_items SET source_started_at=? WHERE id=? AND project=?")
                   .run(discoveredAt, item.id, this.board.project);
+                this.audit("supervision.inspection_start_corrected", "daily-review", item.id, {
+                  reason: "short_goal_created_earlier",
+                  shortGoalId,
+                  from: item.sourceStartedAt,
+                  to: discoveredAt,
+                });
+                item.sourceStartedAt = discoveredAt;
               }
             }
           }
