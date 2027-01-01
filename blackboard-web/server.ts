@@ -1,10 +1,40 @@
 import { Database } from "bun:sqlite";
-import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
-import { readFileSync, existsSync, lstatSync, openSync, readSync, closeSync, constants } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
+import {
+  readFileSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readSync,
+  closeSync,
+  constants,
+} from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
-import type { Data, Source, Usage, Goal, Revision } from "./src/types";
-type Entry = Source & { file: string; last: number; solo: boolean };
-function read<T>(file: string, fn: (db: Database) => T) {
+import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
+import { formatMemberDisplayName } from "../mvp/src/member-labels";
+import { Board } from "../mvp/src/board";
+import {
+  IdentityError,
+  IdentityStore,
+  MAX_AVATAR_BYTES,
+  listDefaultAvatars,
+  sniffAvatarMimeType,
+  type HumanMember,
+} from "../mvp/src/identity";
+import { OidcClient, OidcError, sanitizeReturnTo } from "../mvp/src/oidc";
+import type { Data, Source, Usage, Goal, Revision, Agent } from "./src/types";
+
+export type Entry = Source & { file: string; last: number; solo: boolean };
+export type MemberKind = "human" | "agent" | "external" | "system";
+export type ServerAgent = Agent & { kind: MemberKind; displayLabel: string };
+export type ServerData = Omit<Data, "agents"> & { agents: ServerAgent[] };
+
+const SESSION_COOKIE = "nb_session";
+const OIDC_STATE_COOKIE = "nb_oidc_state";
+const CSP_HEADER =
+  "default-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+
+function readDb<T>(file: string, fn: (db: Database) => T) {
   if (lstatSync(file).isSymbolicLink()) throw Error("symlink");
   const db = openReadOnlyDatabase(file);
   try {
@@ -14,6 +44,7 @@ function read<T>(file: string, fn: (db: Database) => T) {
     db.close();
   }
 }
+
 export function discover(
   root = resolve(process.env.BLACKBOARD_DATA || join(import.meta.dir, "../mvp/.data")),
   config = process.env.NEO_PROJECTS_FILE,
@@ -47,7 +78,7 @@ export function discover(
   const entries: Entry[] = [];
   for (const file of files)
     try {
-      const rows = read(
+      const rows = readDb(
         file,
         (db) =>
           db
@@ -76,10 +107,12 @@ export function discover(
     }
   return entries.sort((a, b) => b.last - a.last);
 }
+
 function lines(file: string) {
   if (!existsSync(file) || lstatSync(file).isSymbolicLink()) return [];
   return readFileSync(file, "utf8").split("\n");
 }
+
 function goalView({ id, objective, state, progressAt, deadline, block, result, tasks }: Goal) {
   return {
     id,
@@ -111,42 +144,64 @@ function goalView({ id, objective, state, progressAt, deadline, block, result, t
     })),
   };
 }
-export function snapshot({ file, id, label, project, solo }: Entry): Data {
+
+export interface SnapshotOptions {
+  humanMembers?: HumanMember[];
+}
+
+export function snapshot(
+  { file, id, label, project, solo }: Entry,
+  options?: SnapshotOptions,
+): ServerData {
   const dir = dirname(file),
     names = new Map<string, string>();
   if (solo)
     for (const line of lines(join(dir, "events.log")))
       if (line.includes("白板已上线"))
-        for (const m of line.matchAll(/(\S+) (\d{8}-\d{6}-[\w-]+)/g)) names.set(m[2], m[1]);
-  const path = join(dir, "goals.sqlite");
-  const revisions: Revision[] = [];
+        for (const [, name, agent] of line.matchAll(/([^、\s]+)\(([^)]+)\)/g))
+          names.set(agent, name);
+  const goalsFile = join(dir, "goals.sqlite");
   const goals =
-    solo && existsSync(path)
-      ? read(path, (db) => {
-          // Never forward commands themselves: submissions contain private lease tokens.
+    solo && existsSync(goalsFile)
+      ? readDb(goalsFile, (db) =>
+          (db.query("select data from goals").all() as { data: string }[]).map((r) =>
+            goalView(JSON.parse(r.data)),
+          ),
+        )
+      : [];
+  const revisions: Revision[] =
+    solo && existsSync(goalsFile)
+      ? readDb(goalsFile, (db) => {
           const rows = db
-            .query(
-              "select actor,at,command,result from goal_commands where upper(substr(command,1,6)) in ('SUBMIT','ACCEPT','REJECT') order by rowid",
-            )
-            .all() as { actor: string; at: number; command: string; result: string }[];
-          for (const { actor, at, command, result } of rows) {
-            const m = command.match(/^(SUBMIT|ACCEPT|REJECT)\s+(\S+)\s+(\S+)\s+(\S+)\s+([\s\S]+)$/i);
-            if (!m) continue;
-            const [, op, goal, task, key, body] = m;
-            if (op.toUpperCase() === "SUBMIT") {
-              const v = result.match(/ SUBMITTED version=(\S+)/);
-              if (v) revisions.push({ goal, task, version: v[1], author: actor, at, artifact: body });
-            } else {
-              const prior = revisions.find(
-                (r) => r.version === key && r.goal === goal && r.task === task,
+            .query("select actor,at,command,result from goal_commands order by rowid")
+            .all() as {
+            actor: string;
+            at: number;
+            command: string;
+            result: string;
+          }[];
+          const items: Revision[] = [];
+          for (const r of rows) {
+            const sub = r.command.match(/^SUBMIT\s+(\S+)\s+(\S+)\s+\S+\s+([\s\S]+)$/);
+            const ver = r.result.match(/SUBMITTED\s+version=(\S+)/);
+            if (sub && ver)
+              items.push({
+                goal: sub[1],
+                task: sub[2],
+                version: ver[1],
+                author: r.actor,
+                at: r.at,
+                artifact: sub[3],
+              });
+            const rev = r.command.match(/^REVIEW\s+(\S+)\s+(\S+)\s+(\S+)\s+(ACCEPT|REJECT)\s+([\s\S]+)$/);
+            if (rev && r.result.includes("ACCEPTED") !== r.result.includes("REJECTED")) {
+              const hit = items.find(
+                (i) => i.goal === rev[1] && i.task === rev[2] && i.version === rev[3],
               );
-              if (prior) prior.review = { actor, state: result.split(" ")[2], reason: body };
+              if (hit) hit.review = { actor: r.actor, state: rev[4], reason: rev[5] };
             }
           }
-          return db
-            .query("select data from goals")
-            .all()
-            .map((row: any) => goalView(JSON.parse(row.data)));
+          return items;
         })
       : [];
   const usage: Usage[] = [];
@@ -189,7 +244,12 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
         completion: row.completionTokens,
       });
   }
-  return read(file, (db) => {
+  const humansById = new Map<string, HumanMember>();
+  for (const hm of options?.humanMembers ?? []) {
+    humansById.set(hm.memberId, hm);
+  }
+
+  return readDb(file, (db) => {
     const all = (sql: string): any[] => db.query(sql).all(project);
     const memberMeta = new Map<
       string,
@@ -201,9 +261,7 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
       ).user_version;
       if (version >= 6) {
         for (const row of db
-          .query(
-            "SELECT agent, display_name FROM member_bindings WHERE project=?",
-          )
+          .query("SELECT agent, display_name FROM member_bindings WHERE project=?")
           .all(project) as { agent: string; display_name: string }[]) {
           memberMeta.set(row.agent, {
             origin: "internal",
@@ -246,6 +304,63 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
     } catch {
       /* older schemas or missing tables */
     }
+
+    const seenHumans = new Set<string>();
+    const agents: ServerAgent[] = all(
+      "select agent,mode from agents where project=? order by rowid",
+    ).map((a) => {
+      const human = humansById.get(a.agent);
+      if (human) {
+        seenHumans.add(human.memberId);
+        return {
+          ...a,
+          system: false,
+          name: human.displayName,
+          origin: "internal" as const,
+          capabilityLabels: [],
+          kind: "human" as const,
+          displayLabel: formatMemberDisplayName(human.displayName, "human"),
+        };
+      }
+      const meta = memberMeta.get(a.agent);
+      const baseName = names.get(a.agent) ?? meta?.displayName ?? a.agent;
+      const isSystem = a.agent === "board-" + basename(dir);
+      const origin = meta?.origin ?? "internal";
+      const labels = meta?.labels ?? [];
+      const kind: MemberKind = isSystem
+        ? "system"
+        : origin === "external"
+          ? "external"
+          : "agent";
+      const displayLabel =
+        kind === "external"
+          ? formatMemberDisplayName(baseName, "external", labels)
+          : formatMemberDisplayName(baseName, kind === "system" ? "system" : "internal");
+      return {
+        ...a,
+        system: isSystem,
+        name: baseName,
+        origin,
+        capabilityLabels: labels,
+        kind,
+        displayLabel,
+      };
+    });
+
+    for (const human of humansById.values()) {
+      if (seenHumans.has(human.memberId)) continue;
+      agents.push({
+        agent: human.memberId,
+        mode: "active",
+        system: false,
+        name: human.displayName,
+        origin: "internal",
+        capabilityLabels: [],
+        kind: "human",
+        displayLabel: formatMemberDisplayName(human.displayName, "human"),
+      });
+    }
+
     return {
       id,
       label,
@@ -256,24 +371,13 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
       facts: all("select fact,routed from events where project=? order by seq").map(
         ({ fact, routed }) => ({ version: 1, ...JSON.parse(fact), routed }),
       ),
-      agents: all("select agent,mode from agents where project=? order by rowid").map((a) => {
-        const meta = memberMeta.get(a.agent);
-        const baseName = names.get(a.agent) ?? meta?.displayName ?? a.agent;
-        return {
-          ...a,
-          system: a.agent === "board-" + basename(dir),
-          name: baseName,
-          origin: meta?.origin ?? "internal",
-          capabilityLabels: meta?.labels ?? [],
-        };
-      }),
+      agents,
       jobs: all(
-        "select id,agent,workflow,inputs,attempt,state,reason,due,expires from jobs where project=? order by rowid",
+        "select id,agent,workflow,inputs,attempt,state,reason,due,expires from jobs where project=? order by due,id",
       ).map((j) => ({ ...j, inputs: JSON.parse(j.inputs) })),
-      rules: all("select id,spec from rules where project=? and through_seq is null").map((r) => ({
-        ...JSON.parse(r.spec),
-        id: r.id,
-      })),
+      rules: all("select id,spec from rules where project=? and through_seq is null order by id").map(
+        (r) => ({ ...JSON.parse(r.spec), id: r.id }),
+      ),
       arrivals: all(
         "select a.* from arrivals a join rules r on r.id=a.rule where r.project=? and r.through_seq is null",
       ),
@@ -281,13 +385,10 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
     };
   });
 }
-// Deployed release tag (#30). Written into the release directory at packaging time as
-// VERSION next to this file (<release>/board/blackboard-web/VERSION); never committed.
-// Read on every request from this server's own directory, so switching the service to
-// another release directory (upgrade or rollback) changes what is shown, and a release
-// without the file shows nothing.
-export const VERSION_FILE = "VERSION";
+
+const VERSION_FILE = "VERSION";
 const VERSION_PATTERN = /^v\d+\.\d+\.\d+$/;
+
 export function readDeployedVersion(dir = import.meta.dir): string | null {
   let fd: number | undefined;
   try {
@@ -305,58 +406,681 @@ export function readDeployedVersion(dir = import.meta.dir): string | null {
     if (fd !== undefined) closeSync(fd);
   }
 }
-if (import.meta.main) {
-  const port = Number(process.env.PORT || 4317);
-  let entries = discover(),
-    checked = Date.now();
+
+function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  extra?: Record<string, unknown>,
+): Response {
+  return Response.json(
+    { error: { code, message }, ...(extra ?? {}) },
+    { status, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+function unauthenticatedJson(): Response {
+  return jsonError(401, "UNAUTHENTICATED", "请重新登录", { loginUrl: "/auth/login" });
+}
+
+function parseCookies(header: string | null): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!header) return map;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) map.set(k, decodeURIComponent(v));
+  }
+  return map;
+}
+
+function buildCookie(
+  name: string,
+  value: string,
+  opts: { path?: string; maxAge?: number } = {},
+): string {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    "HttpOnly",
+    "Secure",
+    "SameSite=Lax",
+    `Path=${opts.path ?? "/"}`,
+  ];
+  if (opts.maxAge !== undefined) parts.push(`Max-Age=${opts.maxAge}`);
+  return parts.join("; ");
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
+function isSpaRoute(pathname: string): boolean {
+  if (pathname === "/") return true;
+  if (pathname.startsWith("/api/") || pathname.startsWith("/auth/")) return false;
+  if (/^\/[\w.-]+\.[a-z0-9]{1,8}$/i.test(pathname)) return false;
+  return /^\/[A-Za-z0-9/_-]+$/.test(pathname);
+}
+
+export interface AuthServerConfig {
+  identityStore: IdentityStore;
+  oidcClient: OidcClient;
+  botIconsDir?: string;
+  /** Optional board to publish #新项目# facts into. If omitted, uses first discovered board. */
+  projectBoard?: Board;
+}
+
+export interface CreateServerOptions {
+  port?: number;
+  hostname?: string;
+  dataRoot?: string;
+  projectsFile?: string;
+  distDir?: string;
+  versionDir?: string;
+  publicOrigin?: string;
+  allowedHosts?: string[];
+  auth?: AuthServerConfig;
+}
+
+export function createAppServer(options: CreateServerOptions = {}) {
+  const hostname = options.hostname ?? "127.0.0.1";
+  const distDir = options.distDir ?? join(import.meta.dir, "dist");
+  const versionDir = options.versionDir ?? import.meta.dir;
+  const botIconsDir =
+    options.auth?.botIconsDir ?? resolve(import.meta.dir, "../bot-icons");
+
+  let entries = discover(options.dataRoot, options.projectsFile);
+  let checked = Date.now();
+  const refreshEntries = () => {
+    if (Date.now() - checked > 5000) {
+      entries = discover(options.dataRoot, options.projectsFile);
+      checked = Date.now();
+    }
+    return entries;
+  };
+
+  let boundPort = options.port ?? Number(process.env.PORT || 4317);
+
+  function allowedHostSet(): Set<string> {
+    const set = new Set<string>([
+      "127.0.0.1:" + boundPort,
+      "localhost:" + boundPort,
+    ]);
+    if (options.publicOrigin) {
+      try {
+        set.add(new URL(options.publicOrigin).host);
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const h of options.allowedHosts ?? []) {
+      if (h.trim()) set.add(h.trim());
+    }
+    return set;
+  }
+
+  function isSameOrigin(req: Request): boolean {
+    const origin = req.headers.get("origin");
+    if (!origin) return false;
+    const host = req.headers.get("host");
+    if (!host) return false;
+    if (options.publicOrigin && origin === options.publicOrigin) return true;
+    try {
+      const parsed = new URL(origin);
+      return parsed.host === host && (parsed.protocol === "http:" || parsed.protocol === "https:");
+    } catch {
+      return false;
+    }
+  }
+
+  function authorizedEntriesFor(member: HumanMember, all: Entry[]): Entry[] {
+    if (member.role === "admin") return all;
+    const granted = new Set(options.auth!.identityStore.listGrantedProjectIds(member.memberId));
+    return all.filter((e) => granted.has(e.id) || granted.has(e.project));
+  }
+
+  function buildMePayload(member: HumanMember, csrfToken: string) {
+    const defaults = listDefaultAvatars(botIconsDir);
+    const avatarUrl = options.auth!.identityStore.resolveAvatarUrl(member, defaults);
+    const visible = authorizedEntriesFor(member, refreshEntries());
+    return {
+      memberId: member.memberId,
+      displayName: member.displayName,
+      email: member.email,
+      avatarUrl,
+      kind: "human" as const,
+      role: member.role,
+      isAdmin: member.role === "admin",
+      projects: visible.map(({ id, label }) => ({ id, label })),
+      csrfToken,
+    };
+  }
+
+  function serveIndexHtml(): Response {
+    const file = join(distDir, "index.html");
+    if (!existsSync(file)) {
+      return new Response("<!doctype html><html><body>Blackboard</body></html>", {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": CSP_HEADER,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    return new Response(Bun.file(file), {
+      headers: {
+        "Content-Security-Policy": CSP_HEADER,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
   const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    fetch(req) {
-      const { pathname, searchParams } = new URL(req.url);
-      if (
-        !["127.0.0.1:" + port, "localhost:" + port].includes(req.headers.get("host") || "") ||
-        req.method !== "GET" ||
-        req.headers.get("sec-fetch-site") === "cross-site"
-      )
+    hostname,
+    port: options.port ?? boundPort,
+    async fetch(req) {
+      boundPort = server.port ?? boundPort;
+      const url = new URL(req.url);
+      const { pathname, searchParams } = url;
+      const host = req.headers.get("host") || "";
+
+      if (!allowedHostSet().has(host)) {
         return new Response(null, { status: 403 });
+      }
+
+      const isAuthCallback = pathname === "/auth/callback" || pathname === "/auth/login";
+      if (!isAuthCallback && req.headers.get("sec-fetch-site") === "cross-site") {
+        return jsonError(403, "CSRF_REJECTED", "禁止跨站请求");
+      }
+
       if (pathname === "/favicon.ico") return new Response(null, { status: 204 });
-      if (pathname === "/api/version")
+      if (pathname === "/api/version" && req.method === "GET") {
         return Response.json(
-          { version: readDeployedVersion() },
+          { version: readDeployedVersion(versionDir) },
           { headers: { "Cache-Control": "no-store" } },
         );
-      if (pathname === "/api/board")
-        try {
-          if (Date.now() - checked > 5000) {
-            entries = discover();
-            checked = Date.now();
+      }
+
+      // --- Legacy read-only mode (no auth configured) ---
+      if (!options.auth) {
+        if (req.method !== "GET") return new Response(null, { status: 403 });
+        if (pathname === "/api/me") return new Response(null, { status: 404 });
+        if (pathname === "/api/board") {
+          try {
+            const list = refreshEntries();
+            const sources = list.map(({ id, label, project }) => ({ id, label, project }));
+            const selected = searchParams.get("id");
+            const entry = selected ? list.find((e) => e.id === selected) : list[0];
+            const body = JSON.stringify({ sources, data: entry ? snapshot(entry) : null });
+            const etag = '"' + Bun.hash(body) + '"';
+            return req.headers.get("if-none-match") === etag
+              ? new Response(null, { status: 304 })
+              : new Response(body, {
+                  headers: {
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-cache",
+                    etag,
+                  },
+                });
+          } catch {
+            return new Response("读取白板失败", { status: 503 });
           }
-          const sources = entries.map(({ id, label, project }) => ({ id, label, project }));
+        }
+        if (pathname !== "/" && !/^\/[\w.-]+\.(css|js|svg|html)$/.test(pathname)) {
+          return new Response(null, { status: 404 });
+        }
+        return new Response(
+          Bun.file(join(distDir, pathname === "/" ? "index.html" : pathname)),
+          { headers: { "Content-Security-Policy": CSP_HEADER } },
+        );
+      }
+
+      // --- Auth mode (#25) ---
+      const { identityStore, oidcClient } = options.auth;
+
+      // 1. OIDC Login
+      if (pathname === "/auth/login") {
+        if (req.method !== "GET") return jsonError(403, "FORBIDDEN", "方法不允许");
+        try {
+          const returnTo = sanitizeReturnTo(searchParams.get("returnTo"));
+          const { authorizationUrl, state } = await oidcClient.createAuthorizationRequest(returnTo);
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: authorizationUrl,
+              "Set-Cookie": buildCookie(OIDC_STATE_COOKIE, state, {
+                path: "/auth",
+                maxAge: 600,
+              }),
+              "Cache-Control": "no-store",
+            },
+          });
+        } catch (err) {
+          if (err instanceof OidcError) {
+            return jsonError(503, "AUTH_UNAVAILABLE", "认证服务暂不可用，请稍后重试");
+          }
+          return jsonError(503, "AUTH_UNAVAILABLE", "认证服务异常");
+        }
+      }
+
+      // 2. OIDC Callback
+      if (pathname === "/auth/callback") {
+        if (req.method !== "GET") return jsonError(403, "FORBIDDEN", "方法不允许");
+        const cookies = parseCookies(req.headers.get("cookie"));
+        const code = searchParams.get("code") ?? "";
+        const state = searchParams.get("state") ?? "";
+        const cookieState = cookies.get(OIDC_STATE_COOKIE) ?? null;
+        try {
+          const { claims, returnTo } = await oidcClient.handleCallback({
+            code,
+            state,
+            cookieState,
+          });
+          const member = identityStore.upsertFromOidc({
+            sub: claims.sub,
+            email: claims.email,
+            name: claims.name,
+          });
+          const { rawToken } = identityStore.createSession(member.memberId);
+          const headers = new Headers({
+            Location: sanitizeReturnTo(returnTo),
+            "Cache-Control": "no-store",
+          });
+          headers.append("Set-Cookie", buildCookie(SESSION_COOKIE, rawToken, { maxAge: 7 * 24 * 3600 }));
+          headers.append("Set-Cookie", buildCookie(OIDC_STATE_COOKIE, "", { path: "/auth", maxAge: 0 }));
+          return new Response(null, { status: 302, headers });
+        } catch (err) {
+          if (err instanceof IdentityError && err.code === "MEMBER_DISABLED") {
+            return jsonError(403, "MEMBER_DISABLED", "账号已停用");
+          }
+          if (err instanceof OidcError && err.code === "AUTH_UNAVAILABLE") {
+            return jsonError(503, "AUTH_UNAVAILABLE", "认证服务暂不可用");
+          }
+          return unauthenticatedJson();
+        }
+      }
+
+      // Enforce write-endpoint allowlist before anything else
+      const isWrite = req.method !== "GET";
+      const allowedWrite =
+        (req.method === "POST" && pathname === "/auth/logout") ||
+        (req.method === "PATCH" && pathname === "/api/me") ||
+        (req.method === "PUT" && pathname === "/api/me/avatar") ||
+        (req.method === "POST" && pathname === "/api/projects") ||
+        pathname.startsWith("/api/admin/");
+      if (isWrite && !allowedWrite) {
+        return jsonError(403, "FORBIDDEN", "不允许的写操作");
+      }
+
+      // Allow static assets from dist/ without breaking login page resources
+      if (
+        req.method === "GET" &&
+        pathname !== "/" &&
+        /^\/[\w.-]+\.(css|js|svg|html|webp|png|jpe?g)$/i.test(pathname) &&
+        !pathname.startsWith("/api/")
+      ) {
+        const assetPath = join(distDir, pathname);
+        if (existsSync(assetPath) && !lstatSync(assetPath).isSymbolicLink()) {
+          return new Response(Bun.file(assetPath), {
+            headers: { "Content-Security-Policy": CSP_HEADER },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }
+
+      // Authenticate session for all protected APIs and pages
+      const cookies = parseCookies(req.headers.get("cookie"));
+      const rawSession = cookies.get(SESSION_COOKIE) ?? null;
+      const authResult = identityStore.validateSession(rawSession);
+
+      const isApi = pathname.startsWith("/api/") || pathname === "/auth/logout";
+      if (!authResult.ok) {
+        if (authResult.code === "MEMBER_DISABLED") {
+          return jsonError(403, "MEMBER_DISABLED", "账号已停用");
+        }
+        if (isApi) return unauthenticatedJson();
+        const loginTarget = "/auth/login?returnTo=" + encodeURIComponent(pathname + url.search);
+        return new Response(null, {
+          status: 302,
+          headers: { Location: loginTarget, "Cache-Control": "no-store" },
+        });
+      }
+
+      const { member, session } = authResult;
+
+      // CSRF + Origin verification on ALL write operations
+      if (isWrite) {
+        const csrfHeader = req.headers.get("x-csrf-token") ?? "";
+        if (!isSameOrigin(req) || !csrfHeader || !safeEqual(csrfHeader, session.csrfToken)) {
+          return jsonError(403, "CSRF_REJECTED", "CSRF 或 Origin 校验失败");
+        }
+      }
+
+      // 3. Logout
+      if (pathname === "/auth/logout" && req.method === "POST") {
+        if (rawSession) identityStore.revokeSession(rawSession);
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "Set-Cookie": buildCookie(SESSION_COOKIE, "", { maxAge: 0 }),
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      // 4. Admin route & API guard (non-admin -> 403)
+      if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+        if (member.role !== "admin") {
+          return jsonError(403, "FORBIDDEN", "需要管理员权限");
+        }
+        return serveIndexHtml();
+      }
+      if (pathname.startsWith("/api/admin/")) {
+        if (member.role !== "admin") {
+          return jsonError(403, "FORBIDDEN", "需要管理员权限");
+        }
+        return jsonError(501, "NOT_IMPLEMENTED", "管理员接口将在 #29 实现");
+      }
+
+      // 5. GET /api/me & PATCH /api/me
+      if (pathname === "/api/me" && req.method === "GET") {
+        return Response.json(buildMePayload(member, session.csrfToken), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      if (pathname === "/api/me" && req.method === "PATCH") {
+        const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          return jsonError(400, "INVALID_DISPLAY_NAME", "请求体须为 application/json");
+        }
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return jsonError(400, "INVALID_DISPLAY_NAME", "JSON 解析失败");
+        }
+        try {
+          const updated = identityStore.updateDisplayName(member.memberId, body?.displayName);
+          return Response.json(buildMePayload(updated, session.csrfToken), {
+            headers: { "Cache-Control": "no-store" },
+          });
+        } catch (err) {
+          if (err instanceof IdentityError && err.code === "INVALID_DISPLAY_NAME") {
+            return jsonError(
+              400,
+              "INVALID_DISPLAY_NAME",
+              err.message.replace(/^INVALID_DISPLAY_NAME:\s*/, ""),
+            );
+          }
+          throw err;
+        }
+      }
+
+      // 6. GET /api/me/password-url
+      if (pathname === "/api/me/password-url" && req.method === "GET") {
+        return Response.json(
+          { url: oidcClient.getAccountUrl() },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+
+      // 7. Avatars: GET /api/avatars/defaults, GET /api/avatars/defaults/:id, GET /api/avatars/custom/:id, PUT /api/me/avatar
+      if (pathname === "/api/avatars/defaults" && req.method === "GET") {
+        return Response.json(
+          { avatars: listDefaultAvatars(botIconsDir) },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      if (pathname.startsWith("/api/avatars/defaults/") && req.method === "GET") {
+        const id = decodeURIComponent(pathname.slice("/api/avatars/defaults/".length));
+        const defaults = listDefaultAvatars(botIconsDir);
+        if (!defaults.some((d) => d.id === id)) {
+          return jsonError(404, "NOT_FOUND", "默认头像不存在");
+        }
+        const filePath = join(botIconsDir, id);
+        const bytes = new Uint8Array(readFileSync(filePath));
+        const mime = sniffAvatarMimeType(bytes) ?? "application/octet-stream";
+        return new Response(bytes, {
+          headers: {
+            "Content-Type": mime,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+          },
+        });
+      }
+      if (pathname.startsWith("/api/avatars/custom/") && req.method === "GET") {
+        const id = decodeURIComponent(pathname.slice("/api/avatars/custom/".length));
+        const avatar = identityStore.getCustomAvatar(id);
+        if (!avatar) return jsonError(404, "NOT_FOUND", "头像不存在");
+        return new Response(Buffer.from(avatar.data), {
+          headers: {
+            "Content-Type": avatar.mimeType,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+          },
+        });
+      }
+      if (pathname === "/api/me/avatar" && req.method === "PUT") {
+        const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+        try {
+          if (ct.includes("application/json")) {
+            const body = (await req.json()) as { avatarId?: unknown };
+            if (typeof body?.avatarId !== "string" || !body.avatarId) {
+              return jsonError(400, "INVALID_AVATAR", "缺少 avatarId");
+            }
+            const defaults = listDefaultAvatars(botIconsDir);
+            const updated = identityStore.setDefaultAvatar(member.memberId, body.avatarId, defaults);
+            return Response.json(buildMePayload(updated, session.csrfToken), {
+              headers: { "Cache-Control": "no-store" },
+            });
+          }
+          let bytes: Uint8Array;
+          if (ct.includes("multipart/form-data")) {
+            const form = await req.formData();
+            const file = form.get("file") ?? form.get("avatar");
+            if (!(file instanceof Blob)) {
+              return jsonError(400, "INVALID_AVATAR", "缺少上传文件");
+            }
+            if (file.size > MAX_AVATAR_BYTES) {
+              return jsonError(400, "INVALID_AVATAR", "头像大小不能超过 256 KB");
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
+          } else {
+            const cl = Number(req.headers.get("content-length") ?? "0");
+            if (cl > MAX_AVATAR_BYTES) {
+              return jsonError(400, "INVALID_AVATAR", "头像大小不能超过 256 KB");
+            }
+            bytes = new Uint8Array(await req.arrayBuffer());
+          }
+          const { member: updated } = identityStore.uploadCustomAvatar(member.memberId, bytes);
+          return Response.json(buildMePayload(updated, session.csrfToken), {
+            headers: { "Cache-Control": "no-store" },
+          });
+        } catch (err) {
+          if (err instanceof IdentityError && err.code === "INVALID_AVATAR") {
+            return jsonError(
+              400,
+              "INVALID_AVATAR",
+              err.message.replace(/^INVALID_AVATAR:\s*/, ""),
+            );
+          }
+          return jsonError(400, "INVALID_AVATAR", "头像处理失败");
+        }
+      }
+
+      // 8. POST /api/projects (#新项目#)
+      if (pathname === "/api/projects" && req.method === "POST") {
+        const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          return jsonError(400, "INVALID_PROJECT", "请求体须为 application/json");
+        }
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return jsonError(400, "INVALID_PROJECT", "JSON 解析失败");
+        }
+        let ownedBoard: Board | undefined;
+        try {
+          let targetBoard = options.auth.projectBoard;
+          if (!targetBoard) {
+            const all = refreshEntries();
+            if (all.length > 0) {
+              ownedBoard = new Board(all[0].file, all[0].project);
+              targetBoard = ownedBoard;
+            }
+          }
+          const { project, created } = identityStore.createOrGetNewProject(
+            member,
+            { topic: body?.topic, projectNumber: body?.projectNumber },
+            targetBoard,
+          );
+          return Response.json(
+            {
+              project: {
+                id: project.id,
+                projectNumber: project.projectNumber,
+                topic: project.topic,
+                createdAt: project.createdAt,
+                createdBy: project.createdBy,
+              },
+              created,
+            },
+            { status: created ? 201 : 200, headers: { "Cache-Control": "no-store" } },
+          );
+        } catch (err) {
+          if (err instanceof IdentityError) {
+            if (err.code === "INVALID_PROJECT") {
+              return jsonError(
+                400,
+                "INVALID_PROJECT",
+                err.message.replace(/^INVALID_PROJECT:\s*/, ""),
+              );
+            }
+            if (err.code === "PROJECT_NUMBER_CONFLICT") {
+              return jsonError(
+                409,
+                "PROJECT_NUMBER_CONFLICT",
+                err.message.replace(/^PROJECT_NUMBER_CONFLICT:\s*/, ""),
+                err.extra,
+              );
+            }
+            if (err.code === "FORBIDDEN") {
+              return jsonError(403, "FORBIDDEN", err.message.replace(/^FORBIDDEN:\s*/, ""));
+            }
+            if (err.code === "MEMBER_DISABLED") {
+              return jsonError(403, "MEMBER_DISABLED", "账号已停用");
+            }
+          }
+          throw err;
+        } finally {
+          ownedBoard?.close();
+        }
+      }
+
+      // 9. GET /api/board (scoped by authorized projects + human members)
+      if (pathname === "/api/board" && req.method === "GET") {
+        try {
+          const all = refreshEntries();
+          const visible = authorizedEntriesFor(member, all);
           const selected = searchParams.get("id");
-          const entry = selected ? entries.find((e) => e.id === selected) : entries[0];
-          const body = JSON.stringify({ sources, data: entry ? snapshot(entry) : null });
+          if (selected) {
+            const entry = visible.find((e) => e.id === selected);
+            if (!entry) {
+              return jsonError(403, "FORBIDDEN", "无权访问该项目");
+            }
+            const humanMembers = identityStore.listHumanMembersForProject(entry.id, entry.project);
+            const sources = visible.map(({ id, label, project }) => ({ id, label, project }));
+            const body = JSON.stringify({
+              sources,
+              data: snapshot(entry, { humanMembers }),
+            });
+            const etag = '"' + Bun.hash(body) + '"';
+            return req.headers.get("if-none-match") === etag
+              ? new Response(null, { status: 304 })
+              : new Response(body, {
+                  headers: {
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-cache",
+                    etag,
+                  },
+                });
+          }
+          if (!visible.length) {
+            return Response.json(
+              { sources: [], data: null },
+              { headers: { "Cache-Control": "no-cache" } },
+            );
+          }
+          const entry = visible[0];
+          const humanMembers = identityStore.listHumanMembersForProject(entry.id, entry.project);
+          const sources = visible.map(({ id, label, project }) => ({ id, label, project }));
+          const body = JSON.stringify({
+            sources,
+            data: snapshot(entry, { humanMembers }),
+          });
           const etag = '"' + Bun.hash(body) + '"';
           return req.headers.get("if-none-match") === etag
             ? new Response(null, { status: 304 })
             : new Response(body, {
-                headers: { "Content-Type": "application/json", "Cache-Control": "no-cache", etag },
+                headers: {
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-cache",
+                  etag,
+                },
               });
         } catch {
-          return new Response("读取白板失败", { status: 503 });
+          return jsonError(503, "BOARD_UNAVAILABLE", "读取白板失败");
         }
-      if (pathname !== "/" && !/^\/[\w.-]+\.(css|js|svg|html)$/.test(pathname))
-        return new Response(null, { status: 404 });
-      return new Response(
-        Bun.file(join(import.meta.dir, "dist", pathname === "/" ? "index.html" : pathname)),
-        {
-          headers: {
-            "Content-Security-Policy":
-              "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
-          },
-        },
-      );
+      }
+
+      // 10. SPA path routing fallback (/settings, /settings/avatar, etc.)
+      if (req.method === "GET" && isSpaRoute(pathname)) {
+        return serveIndexHtml();
+      }
+
+      return jsonError(404, "NOT_FOUND", "路径不存在");
     },
+  });
+
+  boundPort = server.port ?? boundPort;
+  return server;
+}
+
+if (import.meta.main) {
+  const port = Number(process.env.PORT || 4317);
+  let auth: AuthServerConfig | undefined;
+  if (process.env.LOGTO_ISSUER) {
+    const dataRoot = resolve(process.env.BLACKBOARD_DATA || join(import.meta.dir, "../mvp/.data"));
+    const entries = discover(dataRoot, process.env.NEO_PROJECTS_FILE);
+    const boardPaths = [...new Set(entries.map((e) => e.file))];
+    const identityPath = resolve(
+      process.env.BLACKBOARD_IDENTITY_DB || join(dataRoot, "identity.sqlite"),
+    );
+    const identityStore = IdentityStore.open(identityPath, {
+      boardPaths,
+      adminSubs: (process.env.BLACKBOARD_ADMIN_SUBS || "").split(",").filter(Boolean),
+      adminEmails: (process.env.BLACKBOARD_ADMIN_EMAILS || "").split(",").filter(Boolean),
+    });
+    const publicOrigin = process.env.PUBLIC_ORIGIN || `http://127.0.0.1:${port}`;
+    const oidcClient = new OidcClient({
+      issuer: process.env.LOGTO_ISSUER,
+      clientId: process.env.LOGTO_CLIENT_ID || "",
+      clientSecret: process.env.LOGTO_CLIENT_SECRET,
+      redirectUri: process.env.LOGTO_REDIRECT_URI || publicOrigin + "/auth/callback",
+      accountUrl: process.env.LOGTO_ACCOUNT_URL,
+    });
+    auth = { identityStore, oidcClient };
+  }
+  const server = createAppServer({
+    port,
+    publicOrigin: process.env.PUBLIC_ORIGIN,
+    allowedHosts: (process.env.ALLOWED_HOSTS || "").split(",").filter(Boolean),
+    auth,
   });
   console.log("Blackboard", server.url.href);
 }

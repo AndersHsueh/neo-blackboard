@@ -1,3 +1,18 @@
+import {
+  RESERVED_DISPLAY_SUFFIX_RE,
+  containsReservedIdentityMarker,
+  foldDisplayNameForMarkerCheck,
+  formatMemberDisplayName,
+  validateHumanDisplayName,
+  type DisplayMemberOrigin,
+} from "./member-labels";
+export {
+  containsReservedIdentityMarker,
+  foldDisplayNameForMarkerCheck,
+  formatMemberDisplayName,
+  validateHumanDisplayName,
+  type DisplayMemberOrigin,
+};
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
@@ -33,7 +48,6 @@ export const INVITE_DEFAULT_TTL_MS = 15 * 60 * 1000;
 export const CLIENT_PROTOCOL_VERSION = 1 as const;
 export const NETWORK_CREDENTIAL_DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const NETWORK_CREDENTIAL_MAX_TTL_MS = 90 * 24 * 60 * 60 * 1000;
-const RESERVED_DISPLAY_SUFFIX_RE = /\(ext\)|\(人类\)|（ext）|（人类）/;
 
 const TOKEN_RE = /^(nb[ic])_([0-9a-f]{24})_([A-Za-z0-9_-]{43,})$/;
 
@@ -411,41 +425,6 @@ function normalizeTopics(input: string[] | undefined, fallback: string[]): strin
   return [...new Set(list.map((t) => name(t)))];
 }
 
-const RESERVED_INVISIBLE_CODEPOINTS = new Set([
-  0x115f, // Hangul choseong filler
-  0x1160, // Hangul jungseong filler
-  0x3164, // Hangul filler
-  0xffa0, // halfwidth Hangul filler
-  0x13441, // Egyptian hieroglyph format control
-  0x13442,
-]);
-
-/**
- * Fold a display name for reserved-marker detection:
- * NFKC → drop Cf/M and listed fillers → drop whitespace → lower case → unify parens.
- */
-export function foldDisplayNameForMarkerCheck(text: string): string {
-  const nfkc = text.normalize("NFKC");
-  let stripped = "";
-  for (const ch of nfkc) {
-    const cp = ch.codePointAt(0)!;
-    if (RESERVED_INVISIBLE_CODEPOINTS.has(cp)) continue;
-    if (/\p{Cf}/u.test(ch) || /\p{M}/u.test(ch)) continue;
-    stripped += ch;
-  }
-  return stripped
-    .replace(/\s+/gu, "")
-    .replace(/\p{Zs}/gu, "")
-    .toLowerCase()
-    .replace(/（/g, "(")
-    .replace(/）/g, ")");
-}
-
-function containsReservedIdentityMarker(text: string): boolean {
-  const folded = foldDisplayNameForMarkerCheck(text);
-  return folded.includes("(ext)") || folded.includes("(人类)");
-}
-
 function normalizeDisplayName(text: string, label: string): string {
   if (typeof text !== "string" || !text.trim() || text.length > 120 || /[\0\r\n]/.test(text)) {
     throw new ContractError("INVALID_CONTRACT", "invalid " + label);
@@ -496,17 +475,6 @@ function toClientMemberRecord(row: ClientMemberRow): ClientMemberRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
-}
-
-/** Server-side display label for members. External members get "(ext) · labels". */
-export function formatMemberDisplayName(
-  nameText: string,
-  origin: MemberOrigin,
-  labels: string[] = [],
-): string {
-  if (origin !== "external") return nameText;
-  const tag = labels.length ? " · " + labels.join(" · ") : "";
-  return nameText + " (ext)" + tag;
 }
 
 function parseScope(raw: string): MemberScope {

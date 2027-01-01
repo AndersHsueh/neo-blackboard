@@ -1,0 +1,1003 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import {
+  BOARD_EXTERNAL_AGENT_SCHEMA_VERSION,
+  migrationCommand,
+} from "./storage";
+import { openReadOnlyDatabase } from "./sqlite-readonly";
+import {
+  containsReservedIdentityMarker,
+  formatMemberDisplayName,
+  validateHumanDisplayName,
+} from "./member-labels";
+import type { Board } from "./board";
+
+export const IDENTITY_MIN_BOARD_SCHEMA_VERSION = BOARD_EXTERNAL_AGENT_SCHEMA_VERSION;
+export const IDENTITY_SCHEMA_VERSION = 1;
+export const MAX_AVATAR_BYTES = 256 * 1024;
+export const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type HumanRole = "admin" | "member";
+export type HumanStatus = "active" | "disabled" | "deleted";
+export type AvatarMimeType = "image/png" | "image/jpeg" | "image/webp";
+
+export interface HumanMember {
+  memberId: string;
+  logtoSub: string;
+  displayName: string;
+  email: string | null;
+  role: HumanRole;
+  status: HumanStatus;
+  avatarKind: "default" | "custom";
+  avatarRef: string | null;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
+export interface SessionRecord {
+  sessionId: string;
+  memberId: string;
+  csrfToken: string;
+  createdAt: number;
+  expiresAt: number;
+  revokedAt: number | null;
+}
+
+export interface NewProjectRecord {
+  id: string;
+  projectNumber: string;
+  topic: string;
+  createdAt: number;
+  createdBy: string;
+  factId: string | null;
+  deliveryKey: string;
+}
+
+export interface IdentityAuditEntry {
+  id: number;
+  at: number;
+  actorId: string | null;
+  action: string;
+  target: string | null;
+  detail: string;
+}
+
+export type IdentityErrorCode =
+  | "SCHEMA_UPGRADE_REQUIRED"
+  | "BOARD_NOT_FOUND"
+  | "UNAUTHENTICATED"
+  | "MEMBER_DISABLED"
+  | "FORBIDDEN"
+  | "INVALID_DISPLAY_NAME"
+  | "INVALID_AVATAR"
+  | "INVALID_PROJECT"
+  | "PROJECT_NUMBER_CONFLICT"
+  | "LAST_ADMIN_PROTECTED"
+  | "SELF_ACTION_FORBIDDEN"
+  | "NOT_FOUND";
+
+export class IdentityError extends Error {
+  constructor(
+    public readonly code: IdentityErrorCode,
+    message: string,
+    public readonly extra?: Record<string, unknown>,
+  ) {
+    super(code + ": " + message);
+    this.name = "IdentityError";
+  }
+}
+
+export function identityStorePath(boardPath: string): string {
+  return join(dirname(resolve(boardPath)), "identity.sqlite");
+}
+
+/**
+ * Verify a board.sqlite meets the minimum schema version without creating or modifying any file.
+ */
+export function checkBoardSchemaForIdentity(boardPath: string): number {
+  const full = resolve(boardPath);
+  if (!existsSync(full)) {
+    throw new IdentityError("BOARD_NOT_FOUND", "白板数据库不存在: " + full);
+  }
+  if (lstatSync(full).isSymbolicLink()) {
+    throw new IdentityError("BOARD_NOT_FOUND", "拒绝读取符号链接白板数据库");
+  }
+  const db = openReadOnlyDatabase(full);
+  try {
+    db.exec("PRAGMA query_only=ON;PRAGMA busy_timeout=300");
+    const row = db.query("PRAGMA user_version").get() as { user_version: number } | null;
+    const version = row?.user_version ?? 0;
+    if (version < IDENTITY_MIN_BOARD_SCHEMA_VERSION) {
+      throw new IdentityError(
+        "SCHEMA_UPGRADE_REQUIRED",
+        "身份功能需要白板 schema v" +
+          IDENTITY_MIN_BOARD_SCHEMA_VERSION +
+          "（当前 v" +
+          version +
+          "）；请先显式迁移：" +
+          migrationCommand(full),
+      );
+    }
+    return version;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Sniff image type strictly by file magic bytes. Never trusts extension or Content-Type.
+ * Accepts ONLY PNG, JPEG, WebP. Explicitly rejects SVG and everything else.
+ */
+export function sniffAvatarMimeType(bytes: Uint8Array): AvatarMimeType | null {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+export function validateAvatarBytes(bytes: Uint8Array): AvatarMimeType {
+  if (!bytes || bytes.byteLength === 0) {
+    throw new IdentityError("INVALID_AVATAR", "头像文件为空");
+  }
+  if (bytes.byteLength > MAX_AVATAR_BYTES) {
+    throw new IdentityError("INVALID_AVATAR", "头像大小不能超过 256 KB");
+  }
+  const mime = sniffAvatarMimeType(bytes);
+  if (!mime) {
+    throw new IdentityError("INVALID_AVATAR", "仅支持 PNG、JPEG、WebP 格式图片，不接受 SVG 或其他格式");
+  }
+  return mime;
+}
+
+const SAFE_ICON_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(webp|png|jpe?g)$/i;
+
+export function listDefaultAvatars(botIconsDir: string): { id: string; url: string }[] {
+  if (!existsSync(botIconsDir)) return [];
+  const entries = readdirSync(botIconsDir)
+    .filter((name) => !name.startsWith(".") && SAFE_ICON_NAME_RE.test(name))
+    .filter((name) => {
+      try {
+        const st = lstatSync(join(botIconsDir, name));
+        return st.isFile() && !st.isSymbolicLink();
+      } catch {
+        return false;
+      }
+    })
+    .sort();
+  return entries.map((id) => ({ id, url: "/api/avatars/defaults/" + encodeURIComponent(id) }));
+}
+
+export function pickDefaultAvatarForMember(
+  memberId: string,
+  defaults: readonly { id: string; url: string }[],
+): { id: string; url: string } | null {
+  if (!defaults.length) return null;
+  const digest = createHash("sha256").update(memberId).digest();
+  const num = digest.readUInt32BE(0);
+  return defaults[num % defaults.length];
+}
+
+// --- #新项目# unified validation (Web, CLI, API) ---
+
+const PROJECT_NUMBER_RE = /^P\d{4}$/;
+export const NEW_PROJECT_TAG = "#新项目#";
+
+export interface ValidatedNewProjectInput {
+  topic: string;
+  projectNumber: string;
+}
+
+export function validateNewProjectInput(input: {
+  topic?: unknown;
+  projectNumber?: unknown;
+}): ValidatedNewProjectInput {
+  const missingTopic =
+    typeof input.topic !== "string" || input.topic.trim().length === 0;
+  const missingNumber =
+    typeof input.projectNumber !== "string" || input.projectNumber.trim().length === 0;
+
+  if (missingTopic && missingNumber) {
+    throw new IdentityError("INVALID_PROJECT", "缺少项目主题和项目编号");
+  }
+  if (missingTopic) {
+    throw new IdentityError("INVALID_PROJECT", "缺少项目主题");
+  }
+  if (missingNumber) {
+    throw new IdentityError("INVALID_PROJECT", "缺少项目编号");
+  }
+
+  const rawTopic = input.topic as string;
+  for (const ch of rawTopic) {
+    if (/\p{Cc}/u.test(ch)) {
+      throw new IdentityError("INVALID_PROJECT", "项目主题不能包含控制字符");
+    }
+  }
+  const topic = rawTopic.trim();
+  const topicLen = [...topic].length;
+  if (topicLen < 1 || topicLen > 40) {
+    throw new IdentityError("INVALID_PROJECT", "项目主题长度须为 1–40 个字符");
+  }
+  if (topic.includes("#")) {
+    throw new IdentityError("INVALID_PROJECT", "项目主题不能包含 #");
+  }
+
+  const projectNumber = (input.projectNumber as string).trim();
+  if (!PROJECT_NUMBER_RE.test(projectNumber)) {
+    throw new IdentityError("INVALID_PROJECT", "项目编号格式须为 P 加 4 位数字（例如 P0001）");
+  }
+
+  return { topic, projectNumber };
+}
+
+export function formatNewProjectSummary(topic: string, projectNumber: string): string {
+  return `${NEW_PROJECT_TAG} #${topic}# #项目编号:${projectNumber}#`;
+}
+
+export function isNewProjectPayload(topic: string | undefined, type: string | undefined, summary: string | undefined): boolean {
+  if (topic === NEW_PROJECT_TAG || topic === "new-project" || type === "project.new") return true;
+  if (typeof summary === "string" && summary.includes(NEW_PROJECT_TAG)) return true;
+  return false;
+}
+
+export function parseNewProjectText(text: string): ValidatedNewProjectInput {
+  if (typeof text !== "string" || !text.includes(NEW_PROJECT_TAG)) {
+    throw new IdentityError("INVALID_PROJECT", "缺少 #新项目# 标记");
+  }
+  const numMatch = /#项目编号:([^#]+)#/.exec(text);
+  const projectNumber = numMatch?.[1];
+  const rest = text
+    .replace(NEW_PROJECT_TAG, "")
+    .replace(/#项目编号:[^#]*#/, "");
+  const topicMatch = /#([^#]+)#/.exec(rest);
+  const topic = topicMatch?.[1];
+  return validateNewProjectInput({ topic, projectNumber });
+}
+
+// Internal symbol so only verified human identity flows can publish #新项目# to Board.
+export const HUMAN_NEW_PROJECT_SYMBOL = Symbol.for("neo.blackboard.humanNewProject");
+
+function hashToken(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function sanitizeInitialDisplayName(rawName: string | null | undefined, email: string | null | undefined): string {
+  const candidates = [rawName, email ? email.split("@")[0] : null, "成员"];
+  for (const c of candidates) {
+    if (!c || typeof c !== "string") continue;
+    let cleaned = c
+      .normalize("NFKC")
+      .replace(/[\p{Cc}\p{Cf}]/gu, "")
+      .replace(/\(ext\)|\(人类\)|（ext）|（人类）/gi, "")
+      .trim();
+    cleaned = [...cleaned].slice(0, 40).join("").trim();
+    if (cleaned && !containsReservedIdentityMarker(cleaned)) {
+      try {
+        return validateHumanDisplayName(cleaned);
+      } catch {
+        /* try next */
+      }
+    }
+  }
+  return "成员";
+}
+
+const IDENTITY_DDL = `
+  CREATE TABLE IF NOT EXISTS human_members (
+    member_id TEXT PRIMARY KEY,
+    logto_sub TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    email TEXT,
+    role TEXT NOT NULL CHECK(role IN ('admin','member')),
+    status TEXT NOT NULL CHECK(status IN ('active','disabled','deleted')),
+    avatar_kind TEXT NOT NULL DEFAULT 'default' CHECK(avatar_kind IN ('default','custom')),
+    avatar_ref TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS member_project_grants (
+    member_id TEXT NOT NULL REFERENCES human_members(member_id),
+    project_id TEXT NOT NULL,
+    granted_by TEXT NOT NULL,
+    granted_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, project_id)
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES human_members(member_id),
+    csrf_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_member ON sessions(member_id);
+  CREATE TABLE IF NOT EXISTS custom_avatars (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES human_members(member_id),
+    mime_type TEXT NOT NULL CHECK(mime_type IN ('image/png','image/jpeg','image/webp')),
+    data BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS new_projects (
+    project_number TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    topic TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    fact_id TEXT,
+    delivery_key TEXT NOT NULL UNIQUE
+  );
+  CREATE TABLE IF NOT EXISTS identity_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    actor_id TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT NOT NULL
+  );
+`;
+
+interface HumanMemberRow {
+  member_id: string;
+  logto_sub: string;
+  display_name: string;
+  email: string | null;
+  role: HumanRole;
+  status: HumanStatus;
+  avatar_kind: "default" | "custom";
+  avatar_ref: string | null;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+function toHumanMember(row: HumanMemberRow): HumanMember {
+  return {
+    memberId: row.member_id,
+    logtoSub: row.logto_sub,
+    displayName: row.display_name,
+    email: row.email,
+    role: row.role,
+    status: row.status,
+    avatarKind: row.avatar_kind,
+    avatarRef: row.avatar_ref,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    deletedAt: row.deleted_at,
+  };
+}
+
+export interface OpenIdentityOptions {
+  /** One or more board.sqlite paths to verify schema >= v11 before creating identity.sqlite. */
+  boardPath?: string;
+  boardPaths?: string[];
+  adminSubs?: string[];
+  adminEmails?: string[];
+  now?: () => number;
+}
+
+export class IdentityStore {
+  private readonly db: Database;
+  private readonly adminSubs: Set<string>;
+  private readonly adminEmails: Set<string>;
+  private readonly nowFn: () => number;
+  public readonly path: string;
+
+  private constructor(
+    db: Database,
+    path: string,
+    adminSubs: Set<string>,
+    adminEmails: Set<string>,
+    nowFn: () => number,
+  ) {
+    this.db = db;
+    this.path = path;
+    this.adminSubs = adminSubs;
+    this.adminEmails = adminEmails;
+    this.nowFn = nowFn;
+  }
+
+  /**
+   * Open or initialize identity.sqlite.
+   * Refuses to enable and DOES NOT create identity.sqlite if board schema < v11.
+   */
+  static open(identityPath: string, opts: OpenIdentityOptions): IdentityStore {
+    const paths = opts.boardPaths ?? (opts.boardPath ? [opts.boardPath] : []);
+    if (!paths.length) {
+      throw new IdentityError("BOARD_NOT_FOUND", "启用身份库前必须提供至少一个白板数据库路径以校验 schema 版本");
+    }
+    for (const bp of paths) {
+      checkBoardSchemaForIdentity(bp);
+    }
+
+    const fullPath = identityPath === ":memory:" ? ":memory:" : resolve(identityPath);
+    if (fullPath !== ":memory:") {
+      mkdirSync(dirname(fullPath), { recursive: true });
+    }
+    const db = new Database(fullPath);
+    db.exec("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000;");
+    const current = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (current === 0) {
+      db.exec(IDENTITY_DDL);
+      db.exec("PRAGMA user_version=" + IDENTITY_SCHEMA_VERSION);
+    } else if (current !== IDENTITY_SCHEMA_VERSION) {
+      db.close();
+      throw new IdentityError(
+        "SCHEMA_UPGRADE_REQUIRED",
+        "identity.sqlite schema 版本不匹配（期望 v" + IDENTITY_SCHEMA_VERSION + "，实际 v" + current + "）",
+      );
+    }
+    return new IdentityStore(
+      db,
+      fullPath,
+      new Set((opts.adminSubs ?? []).map((s) => s.trim()).filter(Boolean)),
+      new Set((opts.adminEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)),
+      opts.now ?? (() => Date.now()),
+    );
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  private recordAudit(actorId: string | null, action: string, target: string | null, detail: Record<string, unknown>) {
+    this.db
+      .query(
+        "INSERT INTO identity_audit(at, actor_id, action, target, detail) VALUES (?,?,?,?,?)",
+      )
+      .run(this.nowFn(), actorId, action, target, JSON.stringify(detail));
+  }
+
+  auditLog(limit = 100): IdentityAuditEntry[] {
+    return (
+      this.db
+        .query("SELECT id, at, actor_id, action, target, detail FROM identity_audit ORDER BY id DESC LIMIT ?")
+        .all(limit) as {
+        id: number;
+        at: number;
+        actor_id: string | null;
+        action: string;
+        target: string | null;
+        detail: string;
+      }[]
+    ).map((r) => ({
+      id: r.id,
+      at: r.at,
+      actorId: r.actor_id,
+      action: r.action,
+      target: r.target,
+      detail: r.detail,
+    }));
+  }
+
+  getMemberById(memberId: string): HumanMember | null {
+    const row = this.db
+      .query("SELECT * FROM human_members WHERE member_id=?")
+      .get(memberId) as HumanMemberRow | null;
+    return row ? toHumanMember(row) : null;
+  }
+
+  getMemberBySub(sub: string): HumanMember | null {
+    const row = this.db
+      .query("SELECT * FROM human_members WHERE logto_sub=?")
+      .get(sub) as HumanMemberRow | null;
+    return row ? toHumanMember(row) : null;
+  }
+
+  listActiveMembers(): HumanMember[] {
+    return (
+      this.db
+        .query("SELECT * FROM human_members WHERE status='active' ORDER BY created_at ASC")
+        .all() as HumanMemberRow[]
+    ).map(toHumanMember);
+  }
+
+  /**
+   * Bind or update a human member strictly from verified OIDC claims (sub).
+   */
+  upsertFromOidc(claims: { sub: string; email: string | null; name: string | null }): HumanMember {
+    const now = this.nowFn();
+    const existing = this.getMemberBySub(claims.sub);
+    if (existing) {
+      if (existing.status !== "active") {
+        this.recordAudit(existing.memberId, "auth.login_rejected", existing.memberId, {
+          status: existing.status,
+        });
+        throw new IdentityError("MEMBER_DISABLED", "账号已停用或已删除");
+      }
+      // Email is read-only from Logto; displayName is preserved as edited on blackboard.
+      if (existing.email !== claims.email) {
+        this.db
+          .query("UPDATE human_members SET email=?, updated_at=? WHERE member_id=?")
+          .run(claims.email, now, existing.memberId);
+      }
+      this.recordAudit(existing.memberId, "auth.login", existing.memberId, {
+        role: existing.role,
+      });
+      return this.getMemberById(existing.memberId)!;
+    }
+
+    const isInitialAdmin =
+      this.adminSubs.has(claims.sub) ||
+      (claims.email !== null && this.adminEmails.has(claims.email.toLowerCase()));
+    const role: HumanRole = isInitialAdmin ? "admin" : "member";
+    const memberId = "human-" + randomUUID().slice(0, 12);
+    const displayName = sanitizeInitialDisplayName(claims.name, claims.email);
+
+    this.db
+      .query(
+        `INSERT INTO human_members(
+          member_id, logto_sub, display_name, email, role, status,
+          avatar_kind, avatar_ref, created_at, updated_at, deleted_at
+        ) VALUES (?,?,?,?,?,'active','default',NULL,?,?,NULL)`,
+      )
+      .run(memberId, claims.sub, displayName, claims.email, role, now, now);
+
+    this.recordAudit(memberId, "member.registered", memberId, { role });
+    return this.getMemberById(memberId)!;
+  }
+
+  updateDisplayName(memberId: string, rawDisplayName: unknown): HumanMember {
+    const member = this.getMemberById(memberId);
+    if (!member || member.status !== "active") {
+      throw new IdentityError("MEMBER_DISABLED", "账号不可用");
+    }
+    let validated: string;
+    try {
+      validated = validateHumanDisplayName(rawDisplayName);
+    } catch (err) {
+      throw new IdentityError(
+        "INVALID_DISPLAY_NAME",
+        err instanceof Error ? err.message.replace(/^INVALID_CONTRACT:\s*/, "") : "显示名格式无效",
+      );
+    }
+    const now = this.nowFn();
+    this.db
+      .query("UPDATE human_members SET display_name=?, updated_at=? WHERE member_id=?")
+      .run(validated, now, memberId);
+    this.recordAudit(memberId, "member.display_name_updated", memberId, {
+      displayName: validated,
+    });
+    return this.getMemberById(memberId)!;
+  }
+
+  private activeAdminCount(): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM human_members WHERE role='admin' AND status='active'")
+      .get() as { n: number };
+    return row.n;
+  }
+
+  setRole(actorId: string, targetMemberId: string, newRole: HumanRole): HumanMember {
+    if (actorId === targetMemberId && newRole !== "admin") {
+      throw new IdentityError("SELF_ACTION_FORBIDDEN", "管理员不能降级自己");
+    }
+    const target = this.getMemberById(targetMemberId);
+    if (!target || target.status === "deleted") {
+      throw new IdentityError("NOT_FOUND", "成员不存在");
+    }
+    if (target.role === "admin" && newRole !== "admin" && target.status === "active" && this.activeAdminCount() <= 1) {
+      throw new IdentityError("LAST_ADMIN_PROTECTED", "不能降级最后一个管理员");
+    }
+    const now = this.nowFn();
+    this.db
+      .query("UPDATE human_members SET role=?, updated_at=? WHERE member_id=?")
+      .run(newRole, now, targetMemberId);
+    this.recordAudit(actorId, "member.role_changed", targetMemberId, {
+      from: target.role,
+      to: newRole,
+    });
+    return this.getMemberById(targetMemberId)!;
+  }
+
+  disableMember(actorId: string, targetMemberId: string): HumanMember {
+    if (actorId === targetMemberId) {
+      throw new IdentityError("SELF_ACTION_FORBIDDEN", "管理员不能停用或冻结自己");
+    }
+    const target = this.getMemberById(targetMemberId);
+    if (!target || target.status === "deleted") {
+      throw new IdentityError("NOT_FOUND", "成员不存在");
+    }
+    if (target.role === "admin" && target.status === "active" && this.activeAdminCount() <= 1) {
+      throw new IdentityError("LAST_ADMIN_PROTECTED", "不能停用或冻结最后一个管理员");
+    }
+    const now = this.nowFn();
+    this.db.transaction(() => {
+      this.db
+        .query("UPDATE human_members SET status='disabled', updated_at=? WHERE member_id=?")
+        .run(now, targetMemberId);
+      this.db
+        .query("UPDATE sessions SET revoked_at=? WHERE member_id=? AND revoked_at IS NULL")
+        .run(now, targetMemberId);
+      this.recordAudit(actorId, "member.disabled", targetMemberId, {});
+    })();
+    return this.getMemberById(targetMemberId)!;
+  }
+
+  enableMember(actorId: string, targetMemberId: string): HumanMember {
+    const target = this.getMemberById(targetMemberId);
+    if (!target || target.status === "deleted") {
+      throw new IdentityError("NOT_FOUND", "成员不存在或已删除");
+    }
+    const now = this.nowFn();
+    this.db
+      .query("UPDATE human_members SET status='active', updated_at=? WHERE member_id=?")
+      .run(now, targetMemberId);
+    this.recordAudit(actorId, "member.enabled", targetMemberId, {});
+    return this.getMemberById(targetMemberId)!;
+  }
+
+  /** Soft-delete: member cannot login, sessions revoked, project grants removed, record & audit preserved. */
+  softDeleteMember(actorId: string, targetMemberId: string): HumanMember {
+    if (actorId === targetMemberId) {
+      throw new IdentityError("SELF_ACTION_FORBIDDEN", "管理员不能删除自己");
+    }
+    const target = this.getMemberById(targetMemberId);
+    if (!target) {
+      throw new IdentityError("NOT_FOUND", "成员不存在");
+    }
+    if (target.role === "admin" && target.status === "active" && this.activeAdminCount() <= 1) {
+      throw new IdentityError("LAST_ADMIN_PROTECTED", "不能删除最后一个管理员");
+    }
+    const now = this.nowFn();
+    this.db.transaction(() => {
+      this.db
+        .query("UPDATE human_members SET status='deleted', deleted_at=?, updated_at=? WHERE member_id=?")
+        .run(now, now, targetMemberId);
+      this.db
+        .query("UPDATE sessions SET revoked_at=? WHERE member_id=? AND revoked_at IS NULL")
+        .run(now, targetMemberId);
+      this.db.query("DELETE FROM member_project_grants WHERE member_id=?").run(targetMemberId);
+      this.recordAudit(actorId, "member.deleted", targetMemberId, {});
+    })();
+    return this.getMemberById(targetMemberId)!;
+  }
+
+  // --- Project Grants ---
+
+  grantProject(actorId: string, memberId: string, projectId: string) {
+    const member = this.getMemberById(memberId);
+    if (!member || member.status === "deleted") {
+      throw new IdentityError("NOT_FOUND", "成员不存在");
+    }
+    const now = this.nowFn();
+    this.db
+      .query(
+        "INSERT OR REPLACE INTO member_project_grants(member_id, project_id, granted_by, granted_at) VALUES (?,?,?,?)",
+      )
+      .run(memberId, projectId, actorId, now);
+    this.recordAudit(actorId, "project.granted", memberId, { projectId });
+  }
+
+  revokeProject(actorId: string, memberId: string, projectId: string) {
+    this.db
+      .query("DELETE FROM member_project_grants WHERE member_id=? AND project_id=?")
+      .run(memberId, projectId);
+    this.recordAudit(actorId, "project.revoked", memberId, { projectId });
+  }
+
+  listGrantedProjectIds(memberId: string): string[] {
+    return (
+      this.db
+        .query("SELECT project_id FROM member_project_grants WHERE member_id=? ORDER BY project_id")
+        .all(memberId) as { project_id: string }[]
+    ).map((r) => r.project_id);
+  }
+
+  listHumanMembersForProject(projectId: string, projectName?: string): HumanMember[] {
+    const ids = projectName && projectName !== projectId ? [projectId, projectName] : [projectId];
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT DISTINCT hm.* FROM human_members hm
+         LEFT JOIN member_project_grants mpg ON mpg.member_id = hm.member_id
+         WHERE hm.status = 'active'
+           AND (hm.role = 'admin' OR mpg.project_id IN (${placeholders}))
+         ORDER BY hm.created_at ASC`,
+      )
+      .all(...ids) as HumanMemberRow[];
+    return rows.map(toHumanMember);
+  }
+
+  // --- Sessions ---
+
+  createSession(
+    memberId: string,
+    ttlMs = DEFAULT_SESSION_TTL_MS,
+  ): { rawToken: string; session: SessionRecord } {
+    const member = this.getMemberById(memberId);
+    if (!member || member.status !== "active") {
+      throw new IdentityError("MEMBER_DISABLED", "账号不可用");
+    }
+    const rawToken = randomBytes(32).toString("base64url");
+    const sessionId = hashToken(rawToken);
+    const csrfToken = randomBytes(32).toString("base64url");
+    const now = this.nowFn();
+    const expiresAt = now + ttlMs;
+    this.db
+      .query(
+        "INSERT INTO sessions(session_id, member_id, csrf_token, created_at, expires_at, revoked_at) VALUES (?,?,?,?,?,NULL)",
+      )
+      .run(sessionId, memberId, csrfToken, now, expiresAt);
+    return {
+      rawToken,
+      session: { sessionId, memberId, csrfToken, createdAt: now, expiresAt, revokedAt: null },
+    };
+  }
+
+  validateSession(
+    rawToken: string | null | undefined,
+  ):
+    | { ok: true; session: SessionRecord; member: HumanMember }
+    | { ok: false; code: "UNAUTHENTICATED" | "MEMBER_DISABLED" } {
+    if (!rawToken || typeof rawToken !== "string") {
+      return { ok: false, code: "UNAUTHENTICATED" };
+    }
+    const sessionId = hashToken(rawToken);
+    const row = this.db
+      .query("SELECT * FROM sessions WHERE session_id=?")
+      .get(sessionId) as {
+      session_id: string;
+      member_id: string;
+      csrf_token: string;
+      created_at: number;
+      expires_at: number;
+      revoked_at: number | null;
+    } | null;
+    if (!row) return { ok: false, code: "UNAUTHENTICATED" };
+    const member = this.getMemberById(row.member_id);
+    if (!member) return { ok: false, code: "UNAUTHENTICATED" };
+    // Check member status even if session was revoked due to disable/delete so frontend gets MEMBER_DISABLED!
+    if (member.status === "disabled" || member.status === "deleted") {
+      return { ok: false, code: "MEMBER_DISABLED" };
+    }
+    if (row.revoked_at !== null || row.expires_at <= this.nowFn()) {
+      return { ok: false, code: "UNAUTHENTICATED" };
+    }
+    return {
+      ok: true,
+      session: {
+        sessionId: row.session_id,
+        memberId: row.member_id,
+        csrfToken: row.csrf_token,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        revokedAt: row.revoked_at,
+      },
+      member,
+    };
+  }
+
+  revokeSession(rawToken: string) {
+    if (!rawToken) return;
+    const sessionId = hashToken(rawToken);
+    const row = this.db
+      .query("SELECT member_id FROM sessions WHERE session_id=?")
+      .get(sessionId) as { member_id: string } | null;
+    const now = this.nowFn();
+    this.db
+      .query("UPDATE sessions SET revoked_at=? WHERE session_id=? AND revoked_at IS NULL")
+      .run(now, sessionId);
+    if (row) {
+      this.recordAudit(row.member_id, "auth.logout", row.member_id, {});
+    }
+  }
+
+  // --- Avatars ---
+
+  resolveAvatarUrl(member: HumanMember, defaults: readonly { id: string; url: string }[]): string {
+    if (member.avatarKind === "custom" && member.avatarRef) {
+      return "/api/avatars/custom/" + encodeURIComponent(member.avatarRef);
+    }
+    if (member.avatarKind === "default" && member.avatarRef) {
+      const found = defaults.find((d) => d.id === member.avatarRef);
+      if (found) return found.url;
+    }
+    const picked = pickDefaultAvatarForMember(member.memberId, defaults);
+    return picked ? picked.url : "";
+  }
+
+  setDefaultAvatar(memberId: string, avatarId: string, defaults: readonly { id: string; url: string }[]): HumanMember {
+    const member = this.getMemberById(memberId);
+    if (!member || member.status !== "active") {
+      throw new IdentityError("MEMBER_DISABLED", "账号不可用");
+    }
+    if (!defaults.some((d) => d.id === avatarId)) {
+      throw new IdentityError("INVALID_AVATAR", "无效的默认头像");
+    }
+    const now = this.nowFn();
+    this.db
+      .query("UPDATE human_members SET avatar_kind='default', avatar_ref=?, updated_at=? WHERE member_id=?")
+      .run(avatarId, now, memberId);
+    this.recordAudit(memberId, "member.avatar_default_selected", memberId, { avatarId });
+    return this.getMemberById(memberId)!;
+  }
+
+  uploadCustomAvatar(memberId: string, bytes: Uint8Array): { member: HumanMember; avatarId: string; mimeType: AvatarMimeType } {
+    const member = this.getMemberById(memberId);
+    if (!member || member.status !== "active") {
+      throw new IdentityError("MEMBER_DISABLED", "账号不可用");
+    }
+    const mimeType = validateAvatarBytes(bytes);
+    const avatarId = "av-" + randomUUID().replace(/-/g, "").slice(0, 16);
+    const now = this.nowFn();
+    this.db.transaction(() => {
+      this.db
+        .query("INSERT INTO custom_avatars(id, member_id, mime_type, data, size, created_at) VALUES (?,?,?,?,?,?)")
+        .run(avatarId, memberId, mimeType, bytes, bytes.byteLength, now);
+      this.db
+        .query("UPDATE human_members SET avatar_kind='custom', avatar_ref=?, updated_at=? WHERE member_id=?")
+        .run(avatarId, now, memberId);
+      this.recordAudit(memberId, "member.avatar_uploaded", memberId, {
+        avatarId,
+        mimeType,
+        size: bytes.byteLength,
+      });
+    })();
+    return { member: this.getMemberById(memberId)!, avatarId, mimeType };
+  }
+
+  getCustomAvatar(avatarId: string): { mimeType: AvatarMimeType; data: Uint8Array } | null {
+    const row = this.db
+      .query("SELECT mime_type, data FROM custom_avatars WHERE id=?")
+      .get(avatarId) as { mime_type: AvatarMimeType; data: Uint8Array } | null;
+    if (!row) return null;
+    return { mimeType: row.mime_type, data: new Uint8Array(row.data) };
+  }
+
+  // --- #新项目# ---
+
+  createOrGetNewProject(
+    member: HumanMember,
+    input: { topic?: unknown; projectNumber?: unknown },
+    board?: Board,
+  ): { project: NewProjectRecord; created: boolean } {
+    if (member.status !== "active") {
+      throw new IdentityError("MEMBER_DISABLED", "账号已停用");
+    }
+    const { topic, projectNumber } = validateNewProjectInput(input);
+    const existing = this.db
+      .query("SELECT * FROM new_projects WHERE project_number=?")
+      .get(projectNumber) as {
+      project_number: string;
+      id: string;
+      topic: string;
+      created_by: string;
+      created_at: number;
+      fact_id: string | null;
+      delivery_key: string;
+    } | null;
+
+    if (existing) {
+      if (existing.topic === topic) {
+        return {
+          created: false,
+          project: {
+            id: existing.id,
+            projectNumber: existing.project_number,
+            topic: existing.topic,
+            createdAt: existing.created_at,
+            createdBy: existing.created_by,
+            factId: existing.fact_id,
+            deliveryKey: existing.delivery_key,
+          },
+        };
+      }
+      throw new IdentityError(
+        "PROJECT_NUMBER_CONFLICT",
+        `项目编号 ${projectNumber} 已被项目「${existing.topic}」占用`,
+        {
+          existing: {
+            projectNumber: existing.project_number,
+            topic: existing.topic,
+          },
+        },
+      );
+    }
+
+    const now = this.nowFn();
+    const id = "proj-" + projectNumber;
+    const deliveryKey = "new-project:" + projectNumber;
+    let factId: string | null = null;
+
+    if (board) {
+      const summary = formatNewProjectSummary(topic, projectNumber);
+      const fact = board.publishNewProjectAsHuman(
+        member.memberId,
+        { topic: "room", type: "project.new", summary },
+        deliveryKey,
+        HUMAN_NEW_PROJECT_SYMBOL,
+      );
+      factId = fact.id;
+    }
+
+    this.db.transaction(() => {
+      this.db
+        .query(
+          "INSERT INTO new_projects(project_number, id, topic, created_by, created_at, fact_id, delivery_key) VALUES (?,?,?,?,?,?,?)",
+        )
+        .run(projectNumber, id, topic, member.memberId, now, factId, deliveryKey);
+      this.recordAudit(member.memberId, "project.created", projectNumber, {
+        id,
+        topic,
+        projectNumber,
+        factId,
+        deliveryKey,
+      });
+    })();
+
+    return {
+      created: true,
+      project: {
+        id,
+        projectNumber,
+        topic,
+        createdAt: now,
+        createdBy: member.memberId,
+        factId,
+        deliveryKey,
+      },
+    };
+  }
+
+  listNewProjects(): NewProjectRecord[] {
+    return (
+      this.db
+        .query("SELECT * FROM new_projects ORDER BY created_at DESC")
+        .all() as {
+        project_number: string;
+        id: string;
+        topic: string;
+        created_by: string;
+        created_at: number;
+        fact_id: string | null;
+        delivery_key: string;
+      }[]
+    ).map((r) => ({
+      id: r.id,
+      projectNumber: r.project_number,
+      topic: r.topic,
+      createdAt: r.created_at,
+      createdBy: r.created_by,
+      factId: r.fact_id,
+      deliveryKey: r.delivery_key,
+    }));
+  }
+
+  /** Format human member display label using the shared #21/#25 server-side helper. */
+  static displayLabel(member: Pick<HumanMember, "displayName">): string {
+    return formatMemberDisplayName(member.displayName, "human");
+  }
+}
