@@ -327,6 +327,20 @@ export const messages = {
   "例如：P0001": ["e.g. P0001", "例: P0001"],
   提交: ["Submit", "送信"],
   "提交中…": ["Submitting…", "送信中…"],
+  该项目已存在: ["This project already exists.", "このプロジェクトはすでに存在します。"],
+  "已创建 {0} · {1}（已登记到当前白板）": [
+    "Created {0} · {1} (registered on the current board)",
+    "{0} · {1} を作成しました（現在のボードに登録済み）",
+  ],
+  "将登记为：{0}": ["Will be registered as: {0}", "登録される番号：{0}"],
+  "提示：P 加至少 4 位数字，例如 P0001；小写 p 和多余的前导零会自动规范化": [
+    "Hint: P followed by at least 4 digits, e.g. P0001; lowercase p and extra leading zeros are normalized automatically.",
+    "ヒント：P と 4 桁以上の数字（例：P0001）。小文字の p や余分な先頭のゼロは自動的に正規化されます。",
+  ],
+  "编号格式不对：须为 P 加至少 4 位数字（仅 ASCII 或全角数字），例如 P0001。": [
+    "Invalid number: use P followed by at least 4 digits (ASCII or full-width digits only), e.g. P0001.",
+    "番号の形式が正しくありません：P と 4 桁以上の数字（ASCII または全角数字のみ）、例：P0001。",
+  ],
   "已存在，返回已有项目": [
     "Already exists; returned the existing project.",
     "すでに存在するため、既存のプロジェクトを返しました。",

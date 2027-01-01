@@ -26,7 +26,14 @@ import type { Data, Source, Usage, Goal, Revision, Agent } from "./src/types";
 
 export type Entry = Source & { file: string; last: number; solo: boolean };
 export type MemberKind = "human" | "agent" | "external" | "system";
-export type ServerAgent = Agent & { kind: MemberKind; displayLabel: string };
+export type ServerAgent = Agent & {
+  kind: MemberKind;
+  displayLabel: string;
+  /** kind=human only, when an identity store is configured: current identity display name. */
+  displayName?: string;
+  /** kind=human only, when an identity store is configured: avatar served by GET /api/members/:memberId/avatar. */
+  avatarUrl?: string;
+};
 export type ServerData = Omit<Data, "agents"> & { agents: ServerAgent[] };
 
 const SESSION_COOKIE = "nb_session";
@@ -147,6 +154,8 @@ function goalView({ id, objective, state, progressAt, deadline, block, result, t
 
 export interface SnapshotOptions {
   humanMembers?: HumanMember[];
+  /** Resolves the avatar URL of a human member from the identity store (read fresh on every snapshot). */
+  avatarUrlFor?: (member: HumanMember) => string;
 }
 
 export function snapshot(
@@ -305,6 +314,11 @@ export function snapshot(
       /* older schemas or missing tables */
     }
 
+    const humanIdentityFields = (human: HumanMember): { displayName?: string; avatarUrl?: string } =>
+      options?.avatarUrlFor
+        ? { displayName: human.displayName, avatarUrl: options.avatarUrlFor(human) }
+        : {};
+
     const seenHumans = new Set<string>();
     const agents: ServerAgent[] = all(
       "select agent,mode from agents where project=? order by rowid",
@@ -320,6 +334,7 @@ export function snapshot(
           capabilityLabels: [],
           kind: "human" as const,
           displayLabel: formatMemberDisplayName(human.displayName, "human"),
+          ...humanIdentityFields(human),
         };
       }
       const meta = memberMeta.get(a.agent);
@@ -358,6 +373,7 @@ export function snapshot(
         capabilityLabels: [],
         kind: "human",
         displayLabel: formatMemberDisplayName(human.displayName, "human"),
+        ...humanIdentityFields(human),
       });
     }
 
@@ -628,10 +644,75 @@ export function createAppServer(options: CreateServerOptions = {}) {
     };
   }
 
+  /** Avatar URL for a human member on the board; versioned by updatedAt so a changed avatar bypasses caches. */
+  function memberAvatarUrl(target: HumanMember): string {
+    return (
+      "/api/members/" +
+      encodeURIComponent(target.memberId) +
+      "/avatar?v=" +
+      encodeURIComponent(String(target.updatedAt))
+    );
+  }
+
+  /** Projects (entry ids and project names) a member can see. */
+  function projectKeysFor(target: HumanMember, all: Entry[]): Set<string> {
+    const keys = new Set<string>();
+    for (const e of authorizedEntriesFor(target, all)) {
+      keys.add(e.id);
+      keys.add(e.project);
+    }
+    return keys;
+  }
+
+  /** Viewer may see target's avatar when it is themself, or both can see at least one common project. */
+  function sharesProject(viewer: HumanMember, target: HumanMember): boolean {
+    if (viewer.memberId === target.memberId) return true;
+    const all = refreshEntries();
+    const mine = projectKeysFor(viewer, all);
+    for (const k of projectKeysFor(target, all)) if (mine.has(k)) return true;
+    return false;
+  }
+
+  function serveMemberAvatar(targetId: string): Response {
+    const identityStore = options.auth!.identityStore;
+    const target = identityStore.getMemberById(targetId);
+    if (!target || target.status !== "active") return jsonError(404, "NOT_FOUND", "成员不存在");
+    if (target.avatarKind === "custom" && target.avatarRef) {
+      const avatar = identityStore.getCustomAvatar(target.avatarRef);
+      if (avatar) {
+        return new Response(Buffer.from(avatar.data), {
+          headers: {
+            "Content-Type": avatar.mimeType,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+          },
+        });
+      }
+    }
+    const defaults = listDefaultAvatars(botIconsDir);
+    const url = identityStore.resolveAvatarUrl(target, defaults);
+    const id = url.startsWith("/api/avatars/defaults/")
+      ? decodeURIComponent(url.slice("/api/avatars/defaults/".length))
+      : "";
+    if (!id || !defaults.some((d) => d.id === id)) return jsonError(404, "NOT_FOUND", "头像不存在");
+    const filePath = join(botIconsDir, id);
+    if (!existsSync(filePath) || lstatSync(filePath).isSymbolicLink()) {
+      return jsonError(404, "NOT_FOUND", "头像不存在");
+    }
+    const bytes = new Uint8Array(readFileSync(filePath));
+    return new Response(bytes, {
+      headers: {
+        "Content-Type": sniffAvatarMimeType(bytes) ?? "application/octet-stream",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  }
+
   function serveIndexHtml(): Response {
     const file = join(distDir, "index.html");
     if (!existsSync(file)) {
-      return new Response("<!doctype html><html><body>Blackboard</body></html>", {
+      return new Response("<!doctype html><html lang=\"zh-CN\"><body>Blackboard</body></html>", {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": CSP_HEADER,
@@ -1055,6 +1136,22 @@ export function createAppServer(options: CreateServerOptions = {}) {
         }
       }
 
+      // 8b. GET /api/members/:memberId/avatar (read-only, same-project members only)
+      const memberAvatarMatch = pathname.match(/^\/api\/members\/([^/]+)\/avatar$/);
+      if (memberAvatarMatch) {
+        if (req.method !== "GET") return jsonError(403, "FORBIDDEN", "方法不允许");
+        let targetId: string;
+        try {
+          targetId = decodeURIComponent(memberAvatarMatch[1]);
+        } catch {
+          return jsonError(404, "NOT_FOUND", "成员不存在");
+        }
+        const target = identityStore.getMemberById(targetId);
+        if (!target || target.status !== "active") return jsonError(404, "NOT_FOUND", "成员不存在");
+        if (!sharesProject(member, target)) return jsonError(403, "FORBIDDEN", "无权查看该成员头像");
+        return serveMemberAvatar(targetId);
+      }
+
       // 9. GET /api/board (scoped by authorized projects + human members)
       if (pathname === "/api/board" && req.method === "GET") {
         try {
@@ -1070,7 +1167,7 @@ export function createAppServer(options: CreateServerOptions = {}) {
             const sources = visible.map(({ id, label, project }) => ({ id, label, project }));
             const body = JSON.stringify({
               sources,
-              data: snapshot(entry, { humanMembers }),
+              data: snapshot(entry, { humanMembers, avatarUrlFor: memberAvatarUrl }),
             });
             const etag = '"' + Bun.hash(body) + '"';
             return req.headers.get("if-none-match") === etag
@@ -1094,7 +1191,7 @@ export function createAppServer(options: CreateServerOptions = {}) {
           const sources = visible.map(({ id, label, project }) => ({ id, label, project }));
           const body = JSON.stringify({
             sources,
-            data: snapshot(entry, { humanMembers }),
+            data: snapshot(entry, { humanMembers, avatarUrlFor: memberAvatarUrl }),
           });
           const etag = '"' + Bun.hash(body) + '"';
           return req.headers.get("if-none-match") === etag

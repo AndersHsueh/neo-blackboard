@@ -1,10 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
 import { tr } from "./i18n";
 import { createProject, type CreatedProject, type ExistingProject, type FetchFailure } from "./api";
+import { canSubmitNewProject, canonicalProjectNumber } from "./project-number";
+import { createSubmitGate } from "./submit-gate";
 
 type SubmitFeedback =
-  | { kind: "created"; project: CreatedProject }
   | { kind: "duplicate"; project: CreatedProject }
   | { kind: "conflict"; existing: ExistingProject | null }
   | { kind: "invalid"; message: string | null }
@@ -20,6 +21,7 @@ export function NewProjectDialog({
 }: {
   csrfToken: string;
   onClose: () => void;
+  /** Called only when a new project was created (created:true); the parent closes the dialog, shows a toast and refreshes. */
   onCreated?: (project: CreatedProject) => void;
   onAuthFailure: (failure: FetchFailure) => void;
 }) {
@@ -27,6 +29,8 @@ export function NewProjectDialog({
   const [projectNumber, setProjectNumber] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<SubmitFeedback | null>(null);
+  // Disables submit synchronously from the first click until the request returns.
+  const gate = useRef(createSubmitGate()).current;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -39,18 +43,24 @@ export function NewProjectDialog({
   const trimmedTopic = topic.trim();
   const topicHint =
     topic.length > 0 && (trimmedTopic.length === 0 || trimmedTopic.length > 40 || trimmedTopic.includes("#"));
-  const numberHint = projectNumber.length > 0 && !/^P\d{4}$/.test(projectNumber.trim());
+  const numberEntered = projectNumber.trim().length > 0;
+  const canonical = canonicalProjectNumber(projectNumber);
+  const numberInvalid = numberEntered && canonical === null;
+  const numberChanged = canonical !== null && canonical !== projectNumber;
+  const canSubmit = canSubmitNewProject(topic, projectNumber) && !topicHint;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!canSubmit || submitting || gate.busy) return;
     setSubmitting(true);
     setFeedback(null);
-    const result = await createProject({ topic, projectNumber }, csrfToken);
+    const result = await gate.run(() => createProject({ topic, projectNumber }, csrfToken));
     setSubmitting(false);
+    if (result === undefined) return;
     if (result.ok) {
       if (result.created) {
-        setFeedback({ kind: "created", project: result.project });
         onCreated?.(result.project);
+        onClose();
       } else {
         setFeedback({ kind: "duplicate", project: result.project });
       }
@@ -114,28 +124,36 @@ export function NewProjectDialog({
               type="text"
               placeholder={tr("例如：P0001")}
               value={projectNumber}
+              aria-invalid={numberInvalid || undefined}
               onChange={(e) => setProjectNumber(e.target.value)}
             />
-            {numberHint && <p className="field-hint">{tr("提示：编号格式为 P 加 4 位数字（如 P0001）。")}</p>}
+            <p className="field-hint">
+              {tr("提示：P 加至少 4 位数字，例如 P0001；小写 p 和多余的前导零会自动规范化")}
+            </p>
+            {canonical !== null && (
+              <p
+                className={"number-canonical" + (numberChanged ? " changed" : "")}
+                data-changed={numberChanged ? "true" : "false"}
+                aria-live="polite"
+              >
+                {tr("将登记为：{0}", canonical)}
+              </p>
+            )}
+            {numberInvalid && (
+              <p className="field-hint number-invalid" role="alert">
+                {tr("编号格式不对：须为 P 加至少 4 位数字（仅 ASCII 或全角数字），例如 P0001。")}
+              </p>
+            )}
           </div>
 
           {feedback && (
             <div
-              className={
-                "dialog-feedback " +
-                (feedback.kind === "created" || feedback.kind === "duplicate" ? "ok" : "err")
-              }
+              className={"dialog-feedback " + (feedback.kind === "duplicate" ? "ok" : "err")}
               role="status"
             >
-              {feedback.kind === "created" && (
-                <>
-                  <strong>{tr("已创建")}</strong>
-                  <span>{tr("项目 {0} · {1}", feedback.project.projectNumber, feedback.project.topic)}</span>
-                </>
-              )}
               {feedback.kind === "duplicate" && (
                 <>
-                  <strong>{tr("已存在，返回已有项目")}</strong>
+                  <strong>{tr("该项目已存在")}</strong>
                   <span>{tr("项目 {0} · {1}", feedback.project.projectNumber, feedback.project.topic)}</span>
                 </>
               )}
@@ -162,7 +180,7 @@ export function NewProjectDialog({
             <button type="button" className="btn-secondary" onClick={onClose}>
               {tr("取消")}
             </button>
-            <button type="submit" className="btn-primary" disabled={submitting}>
+            <button type="submit" className="btn-primary" disabled={submitting || !canSubmit}>
               {submitting ? tr("提交中…") : tr("提交")}
             </button>
           </div>

@@ -27,10 +27,11 @@ import {
   Radio,
   CornerDownRight,
   Plus,
+  ShieldCheck,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
-import { Mark, Art, Avatar } from "./Art";
+import { Mark, Art, MemberAvatar } from "./Art";
 import { Trend } from "./Trend";
 import Analytics from "./Analytics";
 import Workflow from "./Workflow";
@@ -164,8 +165,14 @@ function App() {
     [authState, setAuthState] = useState<AuthState>({ kind: "ok" }),
     [newProjectOpen, setNewProjectOpen] = useState(false),
     [logoutBusy, setLogoutBusy] = useState(false),
-    [logoutError, setLogoutError] = useState("");
+    [logoutError, setLogoutError] = useState(""),
+    [toast, setToast] = useState("");
   const version = useDeployedVersion();
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const handleAuthFailure = (failure: FetchFailure) => {
     if (failure.kind === "unauthenticated" || failure.kind === "disabled") {
@@ -356,12 +363,20 @@ function App() {
           <LanguagePicker /> {err ? tr(err) : tr("正在读取白板…")}
         </center>
       )}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
       {newProjectOpen && me && (
         <NewProjectDialog
           csrfToken={me.csrfToken}
           onClose={() => setNewProjectOpen(false)}
-          onCreated={() => {
+          onCreated={(project) => {
+            // created:true -> the dialog closes itself; show a ~3s toast and refresh projects/sources now.
+            setToast(tr("已创建 {0} · {1}（已登记到当前白板）", project.projectNumber, project.topic));
             void loadMe();
+            setReload((n) => n + 1);
           }}
           onAuthFailure={handleAuthFailure}
         />
@@ -369,6 +384,40 @@ function App() {
     </>
   );
 }
+/**
+ * Top-bar right side: prominent "+ 新项目" button next to the signed-in user area.
+ * Rendered only for a signed-in human (me from /api/me); hidden when signed out or in
+ * legacy read-only observer mode (me === null). Not hidden by any media query.
+ * The admin badge is display-only and never used for permission checks.
+ */
+export function HeaderUserArea({
+  me,
+  onOpenNewProject,
+}: {
+  me: Me | null;
+  onOpenNewProject: () => void;
+}) {
+  if (!me) return null;
+  return (
+    <>
+      <button type="button" className="header-new-project-btn" onClick={onOpenNewProject}>
+        <Plus size={15} />
+        <span>{tr("新项目")}</span>
+      </button>
+      <span className="header-user" title={me.displayName}>
+        <img className="header-user-avatar" src={me.avatarUrl} alt="" />
+        <span className="header-user-name">{me.displayName}</span>
+        {me.role === "admin" && (
+          <span className="admin-badge header-admin-badge" title={tr("管理员")} aria-label={tr("管理员")} role="img">
+            <span className="admin-badge-text">{tr("管理员")}</span>
+            <ShieldCheck className="admin-badge-icon" size={15} aria-hidden />
+          </span>
+        )}
+      </span>
+    </>
+  );
+}
+
 function Shell({
   d,
   sources,
@@ -457,7 +506,15 @@ function Shell({
     const found = agents.find((a) => a.agent === id);
     return found ? agentLabel(found) : id;
   };
-  const avatar = (id: string) => <Avatar index={members.findIndex((a) => a.agent === id) + 1} />;
+  const avatar = (id: string) => {
+    const found = agents.find((a) => a.agent === id);
+    return (
+      <MemberAvatar
+        index={members.findIndex((a) => a.agent === id) + 1}
+        src={found?.kind === "human" ? found.avatarUrl : undefined}
+      />
+    );
+  };
   const go = (p: number, t = "", a = "", b = false) => {
     if (route !== "board") navigate("/");
     G(p);
@@ -690,6 +747,7 @@ function Shell({
               >
                 {pause ? <Play /> : <Pause />}
               </button>
+              <HeaderUserArea me={me} onOpenNewProject={onOpenNewProject} />
             </div>
           </header>
           {route === "board" && unavailable && (
@@ -1098,4 +1156,6 @@ function Body({ f }: { f: Fact }) {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+// Guarded so the module can be imported by unit tests without a DOM root.
+const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;
+if (rootElement) createRoot(rootElement).render(<App />);

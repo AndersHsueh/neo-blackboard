@@ -42,6 +42,10 @@ export type Agent = {
   capabilityLabels?: string[];
   kind?: "human" | "agent" | "external" | "system";
   displayLabel?: string;
+  /** kind=human with identity configured: current identity display name (server-provided). */
+  displayName?: string;
+  /** kind=human with identity configured: avatar URL from the server (GET /api/members/:memberId/avatar). */
+  avatarUrl?: string;
 };
 export type Goal = {
   id: string;
