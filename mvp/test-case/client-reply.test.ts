@@ -1,0 +1,166 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Board } from "../src/board";
+import { ClientRegistry } from "../src/client-auth";
+import { ClientGateway } from "../src/client-gateway";
+import { Membership } from "../src/neo/membership";
+import { defaultTier } from "../src/notify";
+
+const dirs: string[] = [];
+const closers: (() => unknown)[] = [];
+afterEach(async () => {
+  while (closers.length) {
+    try {
+      await closers.pop()!();
+    } catch {}
+  }
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+async function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "nb33-reply-"));
+  dirs.push(dir);
+  const path = join(dir, "board.sqlite");
+  const init = new Board(path, "shop");
+  init.close();
+  Board.migrate(path, { to: 11 });
+  const board = new Board(path, "shop");
+  closers.push(() => board.close());
+  board.contracts.createOrganization({
+    v: 2,
+    project: "shop",
+    org: "studio",
+    by: "bridge",
+    roles: { manager: ["dispatch", "submit"], maker: ["submit"] },
+  });
+  const membership = new Membership(board, "studio", "bridge");
+  const registry = new ClientRegistry(board, membership);
+  const gateway = new ClientGateway({ board, membership, registry, port: 0, manualWebhook: true });
+  const addr = await gateway.start();
+  closers.push(() => gateway.close());
+  board.register({ agent: "host", read: ["room"], publish: ["room"] });
+  board.register({ agent: "listener", read: ["room"], publish: ["room"] });
+  for (const type of ["task", "discussion", "note", "result"]) {
+    board.subscribe({ agent: "listener", name: "listen-" + type, all: [{ topic: "room", type }] });
+  }
+
+  async function call(body: Record<string, unknown>, token?: string) {
+    const res = await fetch("http://127.0.0.1:" + addr.port + "/v1/client", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { authorization: "Bearer " + token } : {}),
+      },
+      body: JSON.stringify({ v: 1, id: crypto.randomUUID(), ...body }),
+    });
+    return { status: res.status, json: (await res.json()) as any };
+  }
+  async function joinAs(employee: string, role: string, external: boolean) {
+    if (external) {
+      await registry.registerExternalMember("bridge", {
+        employee,
+        labels: ["决策"],
+        read: ["room"],
+        publish: ["room"],
+      });
+    }
+    const { token } = registry.createInvite("bridge", {
+      employee,
+      role,
+      name: employee,
+      read: ["room"],
+      publish: ["room"],
+    });
+    const joined = await call({ op: "join", invite: token });
+    expect(joined.status).toBe(200);
+    return joined.json.data.token as string;
+  }
+  const ext = await joinAs("steve", "manager", true);
+  const internal = await joinAs("worker", "maker", false);
+  const task = board.publish("host", { topic: "room", type: "task", summary: "做一个页面" }, "task-1");
+  board.dispatch();
+  return { board, call, ext, internal, task };
+}
+
+test("external member replies reject work and critical types and allow discussion", async () => {
+  const { board, call, ext, task } = await setup();
+  const before = board.history().length;
+  for (const [i, type] of ["task", "result", "deliverable", "review", "goal.done"].entries()) {
+    const res = await call({ op: "reply", parent: task.id, summary: "外部回复", key: "ext-w-" + i, type }, ext);
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("FORBIDDEN");
+    expect(res.json.error.message).toContain("reply_external_work_forbidden");
+  }
+  for (const [i, type] of ["approval", "urgent", "urgent.cost", "decision", "final"].entries()) {
+    const res = await call({ op: "reply", parent: task.id, summary: "外部回复", key: "ext-c-" + i, type }, ext);
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("FORBIDDEN");
+    expect(res.json.error.message).toContain("reply_critical_forbidden");
+  }
+  expect(board.history().length).toBe(before);
+  for (const [i, type] of ["discussion", "note"].entries()) {
+    const res = await call({ op: "reply", parent: task.id, summary: "外部讨论 " + i, key: "ext-d-" + i, type }, ext);
+    expect(res.status).toBe(200);
+    expect(res.json.data.fact.type).toBe(type);
+    expect(res.json.data.fact.parents).toEqual([task.id]);
+  }
+});
+
+test("internal member replies allow discussion and work types but reject critical types", async () => {
+  const { board, call, internal, task } = await setup();
+  for (const [i, type] of ["discussion", "result", "deliverable", "review"].entries()) {
+    const res = await call({ op: "reply", parent: task.id, summary: "内部回复 " + i, key: "in-" + i, type }, internal);
+    expect(res.status).toBe(200);
+    expect(res.json.data.fact.type).toBe(type);
+    expect(res.json.data.fact.parents).toEqual([task.id]);
+  }
+  const before = board.history().length;
+  const cases = [
+    { type: "approval", summary: "同意" },
+    { type: "urgent", summary: "紧急" },
+    { type: "verification", summary: "终验" },
+    { type: "goal.finish", summary: "goal SUCCEEDED" },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const res = await call({ op: "reply", parent: task.id, key: "in-c-" + i, ...c }, internal);
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("FORBIDDEN");
+    expect(res.json.error.message).toContain("reply_critical_forbidden");
+  }
+  expect(board.history().length).toBe(before);
+});
+
+test("legacy untyped replies to a task default to discussion, keep parents, and do not wake work", async () => {
+  const { board, call, ext, internal, task } = await setup();
+  const jobs = () =>
+    board
+      .storeHandle()
+      .all<{ id: string; agent: string; dedup: string; inputs: string }>(
+        "SELECT id,agent,dedup,inputs FROM jobs WHERE project=? ORDER BY rowid",
+        "shop",
+      );
+  const jobsBefore = jobs();
+  for (const [i, token] of [ext, internal].entries()) {
+    const request = { op: "reply", parent: task.id, summary: "收到，补充说明 " + i, key: "legacy-" + i };
+    const res = await call(request, token);
+    expect(res.status).toBe(200);
+    const fact = res.json.data.fact;
+    expect(fact.type).toBe("discussion");
+    expect(fact.parents).toEqual([task.id]);
+    expect(fact.workflow).toBe(task.workflow);
+    expect(defaultTier(fact)).toBe("discussion");
+
+    const replay = await call(request, token);
+    expect(replay.status).toBe(200);
+    expect(replay.json.data.fact.id).toBe(fact.id);
+
+    board.dispatch();
+    const replyJobs = jobs().filter((j) => j.inputs.includes(fact.id));
+    expect(replyJobs.filter((j) => !j.dedup.startsWith("digest:"))).toEqual([]);
+  }
+  expect(board.history().filter((f) => f.type === "task").map((f) => f.id)).toEqual([task.id]);
+  const beforeIds = new Set(jobsBefore.map((j) => j.id));
+  expect(jobs().filter((j) => !beforeIds.has(j.id) && !j.dedup.startsWith("digest:"))).toEqual([]);
+});

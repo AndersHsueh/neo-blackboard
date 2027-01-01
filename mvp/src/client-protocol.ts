@@ -5,6 +5,7 @@ import type { Goals } from "./goals";
 import type { Membership } from "./neo/membership";
 import * as router from "./router";
 import { isNewProjectPayload } from "./identity";
+import { defaultTier } from "./notify";
 import { Recruitment, type PostDemandInput, type RequestSpawnInput } from "./recruitment";
 import type { Filter, Result } from "./types";
 import {
@@ -573,7 +574,7 @@ export class ClientProtocol {
         const topic =
           req.topic !== undefined ? name(requireString(req.topic, "topic", 120)) : parent.topic;
         const type =
-          req.type !== undefined ? name(requireString(req.type, "type", 120)) : parent.type;
+          req.type !== undefined ? name(requireString(req.type, "type", 120)) : "discussion";
         const summary = requireString(req.summary, "summary", 16384);
         const key = requireKey(req.key);
         const artifacts = parseArtifacts(req.artifacts);
@@ -581,6 +582,35 @@ export class ClientProtocol {
           throw new ContractError("FORBIDDEN", "只有已认证的人类成员可以发布 #新项目#");
         }
         this.membership.assertPublish(auth.peer, topic);
+        const tier = defaultTier({ topic, type, summary });
+        if (tier === "critical") {
+          throw new ContractError(
+            "FORBIDDEN",
+            "reply_critical_forbidden: critical type " + type +
+              " cannot be sent as a reply; publish approval and decision events as top-level events",
+          );
+        }
+        if (tier === "work") {
+          const store = this.board.storeHandle();
+          const hasClientMembers = !!store.one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_members'",
+          );
+          const external =
+            hasClientMembers &&
+            !!store.one(
+              "SELECT 1 FROM client_members WHERE project=? AND org=? AND employee=? AND origin='external' LIMIT 1",
+              auth.project,
+              auth.org,
+              auth.employee,
+            );
+          if (external) {
+            throw new ContractError(
+              "FORBIDDEN",
+              "reply_external_work_forbidden: external members can only reply with discussion-level types; " +
+                type + " is work-level",
+            );
+          }
+        }
         const fact = this.board.reply(
           auth.employee,
           parent.id,
