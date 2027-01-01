@@ -5,9 +5,7 @@ import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { CostLedger, costLedgerPath } from "./cost";
-import { Goals } from "./goals";
 import { OwnerControl } from "./owner-control";
-import { ProactiveReview } from "./proactive-review";
 import { localToUtc, zonedParts } from "./schedule";
 import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { BOARD_RECRUITMENT_SCHEMA_VERSION, migrationCommand } from "./storage";
@@ -71,6 +69,8 @@ export interface OpenItemRecord {
   resolvedBy: string | null;
   resolvedAt: number | null;
   evidence: EvidenceRef[];
+  /** Source-side start time used as the activity-window origin (not open_items.created_at). */
+  sourceStartedAt: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS open_items (
   resolved_by TEXT,
   resolved_at INTEGER,
   evidence TEXT NOT NULL,
+  source_started_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -238,6 +239,11 @@ CREATE TABLE IF NOT EXISTS processed_report_fires (
   at INTEGER NOT NULL,
   PRIMARY KEY(project, schedule_id, slot)
 );
+CREATE TABLE IF NOT EXISTS tick_rotation (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  next_project TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
 
 function nonEmpty(v: string, label: string, max = 2000): string {
@@ -293,6 +299,7 @@ function toOpenItem(row: Record<string, unknown>): OpenItemRecord {
     resolvedBy: (row.resolved_by as string | null) ?? null,
     resolvedAt: (row.resolved_at as number | null) ?? null,
     evidence: JSON.parse(row.evidence as string) as EvidenceRef[],
+    sourceStartedAt: (row.source_started_at as number | null) ?? (row.created_at as number),
     createdAt: row.created_at as number,
     updatedAt: row.updated_at as number,
   };
@@ -355,6 +362,7 @@ export class DailyReview {
     this.db.exec("PRAGMA busy_timeout=" + this.busyTimeoutMs);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
     this.db.exec(SCHEMA);
+    this.ensureOpenItemSourceStartedColumn();
     this.clock = options.now ?? (() => Date.now());
     const boardPath = board.storeHandle().path;
     const dir = boardPath === ":memory:" || boardPath === "" ? "." : dirname(resolve(boardPath));
@@ -475,7 +483,8 @@ export class DailyReview {
     // If the deadline is still in the future, the window ends at now.
     const now = this.clock();
     const windowEnd = Math.min(item.deadline, now);
-    const windowStart = Math.min(item.createdAt, windowEnd);
+    // Window starts at the source event time (goal GOPEN / source created_at), not open_items write time.
+    const windowStart = Math.min(item.sourceStartedAt, windowEnd);
     const active = managers.some((m) => this.agentHadActivity(m.agent, windowStart, windowEnd));
     if (!active) return { absent: true, reason: "manager_inactive_in_window" };
     return { absent: false, reason: "" };
@@ -493,6 +502,8 @@ export class DailyReview {
     evidence?: EvidenceRef[];
     /** Sync path: never move an unresolved item's next_check_at earlier. */
     keepLaterNextCheck?: boolean;
+    /** Origin time from the source record (goal GOPEN, approval created_at, ...). */
+    sourceStartedAt?: number;
   }): OpenItemRecord {
     const now = this.clock();
     const sourceRef = nonEmpty(input.sourceRef, "sourceRef", 512);
@@ -510,7 +521,7 @@ export class DailyReview {
       this.db
         .query(
           `UPDATE open_items SET subject=?, responsible_role=?, responsible_agent=?,
-            deadline=?, next_check_at=?, escalate_to=?, evidence=?, updated_at=?
+            deadline=?, next_check_at=?, escalate_to=?, evidence=?, source_started_at=?, updated_at=?
            WHERE id=?`,
         )
         .run(
@@ -521,6 +532,7 @@ export class DailyReview {
           nextCheckAt,
           input.escalateTo ?? (existing.escalate_to as string),
           JSON.stringify((input.evidence ?? JSON.parse(existing.evidence as string)) as EvidenceRef[]),
+          input.sourceStartedAt ?? (existing.source_started_at as number) ?? (existing.created_at as number),
           now,
           existing.id as string,
         );
@@ -533,8 +545,8 @@ export class DailyReview {
         `INSERT INTO open_items(
           id,project,kind,subject,source_ref,responsible_role,responsible_agent,
           deadline,next_check_at,escalate_to,state,acknowledged_by,acknowledged_at,
-          resolved_by,resolved_at,evidence,created_at,updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?, 'open', NULL, NULL, NULL, NULL, ?,?,?)`,
+          resolved_by,resolved_at,evidence,source_started_at,created_at,updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?, 'open', NULL, NULL, NULL, NULL, ?,?,?,?)`,
       )
       .run(
         id,
@@ -548,6 +560,7 @@ export class DailyReview {
         input.nextCheckAt ?? input.deadline,
         input.escalateTo ?? boss ?? "unresolved",
         JSON.stringify(input.evidence ?? []),
+        input.sourceStartedAt ?? now,
         now,
         now,
       );
@@ -636,6 +649,34 @@ export class DailyReview {
       acknowledgedPending: !!(r.acknowledged_pending as number),
       at: r.at as number,
     }));
+  }
+
+  private ensureOpenItemSourceStartedColumn(): void {
+    const cols = this.db.query<{ name: string }, []>("PRAGMA table_info(open_items)").all();
+    if (!cols.some((c) => c.name === "source_started_at")) {
+      this.db.exec(
+        "ALTER TABLE open_items ADD COLUMN source_started_at INTEGER NOT NULL DEFAULT 0",
+      );
+      this.db.exec("UPDATE open_items SET source_started_at = created_at WHERE source_started_at = 0");
+    }
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS tick_rotation (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_project TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    );
+  }
+
+  private markItemResolvedFromSource(itemId: string, reason: string): void {
+    const now = this.clock();
+    this.db
+      .query(
+        `UPDATE open_items SET state='resolved', resolved_by=?, resolved_at=?, updated_at=?
+         WHERE id=? AND project=? AND state!='resolved'`,
+      )
+      .run("daily-review", now, now, itemId, this.board.project);
+    this.audit("supervision.resolved", "daily-review", itemId, { reason, via: "source" });
   }
 
   /**
@@ -727,8 +768,8 @@ export class DailyReview {
 
     // Dead jobs
     if (withinBudget()) {
-      for (const job of store.all<{ id: string; agent: string; reason: string }>(
-        "SELECT id,agent,reason FROM jobs WHERE project=? AND state='dead'",
+      for (const job of store.all<{ id: string; agent: string; reason: string; due: number }>(
+        "SELECT id,agent,reason,due FROM jobs WHERE project=? AND state='dead'",
         this.board.project,
       )) {
         if (!withinBudget()) break;
@@ -744,6 +785,7 @@ export class DailyReview {
             nextCheckAt: now,
             escalateTo: boss ?? "unresolved",
             evidence: [{ store: "board", table: "jobs", id: job.id }],
+            sourceStartedAt: job.due,
             keepLaterNextCheck: true,
           }),
         );
@@ -787,41 +829,62 @@ export class DailyReview {
             evidence: [
               { store: "board", table: "arrivals", id: String(j.id), note: j.workflow },
             ],
+            sourceStartedAt: now - waitMs,
             keepLaterNextCheck: true,
           }),
         );
       }
     }
 
-    // Goals: overdue unfinished goals. A goal whose span from creation to deadline
-    // crosses a project-timezone natural-day boundary is a commitment; otherwise it is
-    // an overdue short goal. Each goal is registered once, under exactly one kind.
+    // Goals: overdue unfinished goals (ACTIVE/BLOCKED/BUDGET_EXHAUSTED).
+    // BUDGET_EXHAUSTED means deadline/budget ended without completion — still unfinished.
+    // SUCCEEDED/CANCELLED/FAILED are finished end-states and are not registered;
+    // SUCCEEDED/CANCELLED also resolve any previously registered open item.
+    // A goal whose span from creation to deadline crosses a project-timezone natural-day
+    // boundary is a commitment; otherwise it is an overdue short goal.
     if (withinBudget() && existsSync(this.goalsDbPath)) {
       try {
         const loaded = this.readGoalsReadOnly();
+        const byId = new Map(loaded.map((g) => [g.id, g]));
         const tz = this.projectTimezone();
+        for (const item of this.listOpenItems()) {
+          if (item.kind !== "short_goal" && item.kind !== "commitment") continue;
+          if (item.state === "resolved") continue;
+          if (!item.sourceRef.startsWith("goal:")) continue;
+          const gid = item.sourceRef.slice("goal:".length);
+          const g = byId.get(gid);
+          if (!g) continue;
+          if (g.state === "SUCCEEDED" || g.state === "CANCELLED") {
+            this.markItemResolvedFromSource(item.id, "goal_" + g.state.toLowerCase());
+          }
+        }
         const registered = this.db
-          .query<{ kind: string; source_ref: string }, [string]>(
-            "SELECT kind,source_ref FROM open_items WHERE project=? AND kind IN ('short_goal','commitment')",
+          .query<{ kind: string; source_ref: string; state: string }, [string]>(
+            "SELECT kind,source_ref,state FROM open_items WHERE project=? AND kind IN ('short_goal','commitment')",
           )
           .all(this.board.project);
         const shortRefs = new Set(
-          registered.filter((r) => r.kind === "short_goal").map((r) => r.source_ref),
+          registered
+            .filter((r) => r.kind === "short_goal" && r.state !== "resolved")
+            .map((r) => r.source_ref),
         );
         const commitRefs = new Set(
-          registered.filter((r) => r.kind === "commitment").map((r) => r.source_ref),
+          registered
+            .filter((r) => r.kind === "commitment" && r.state !== "resolved")
+            .map((r) => r.source_ref),
         );
         for (const g of loaded) {
           if (!withinBudget()) break;
-          if (g.state !== "ACTIVE" && g.state !== "BLOCKED") continue;
+          if (g.state === "SUCCEEDED" || g.state === "CANCELLED" || g.state === "FAILED") continue;
+          if (g.state !== "ACTIVE" && g.state !== "BLOCKED" && g.state !== "BUDGET_EXHAUSTED") continue;
           if (g.deadline > now) continue;
           const sourceRef = "goal:" + g.id;
+          const sourceStartedAt = g.createdAt ?? g.deadline;
           const crossDay =
             g.createdAt !== null &&
             businessDateOf(g.createdAt, tz) !== businessDateOf(g.deadline, tz);
           const alreadyShort = shortRefs.has(sourceRef);
           const alreadyCommit = commitRefs.has(sourceRef);
-          // Already registered as an overdue short goal: never also register as a commitment.
           const asCommitment = !alreadyShort && (alreadyCommit || crossDay);
           budget?.consume();
           if (asCommitment) {
@@ -835,6 +898,7 @@ export class DailyReview {
                 deadline: g.deadline,
                 nextCheckAt: g.deadline,
                 escalateTo: boss ?? "unresolved",
+                sourceStartedAt,
                 evidence: [
                   { store: "goals.sqlite", table: "goals", id: g.id },
                   {
@@ -844,8 +908,8 @@ export class DailyReview {
                     note: "createdAt=" + g.createdAt + ";timezone=" + tz,
                   },
                 ],
-            keepLaterNextCheck: true,
-          }),
+                keepLaterNextCheck: true,
+              }),
             );
             commitRefs.add(sourceRef);
           } else {
@@ -859,9 +923,10 @@ export class DailyReview {
                 deadline: g.deadline,
                 nextCheckAt: g.deadline,
                 escalateTo: boss ?? "unresolved",
+                sourceStartedAt,
                 evidence: [{ store: "goals.sqlite", table: "goals", id: g.id }],
-            keepLaterNextCheck: true,
-          }),
+                keepLaterNextCheck: true,
+              }),
             );
             shortRefs.add(sourceRef);
           }
@@ -870,10 +935,15 @@ export class DailyReview {
         // goals unreadable
       }
     }
-
     // Pending purchase approvals
     if (withinBudget()) {
-      for (const auth of OwnerControl.readPending(this.ownerControlDbPath, this.board.project)) {
+      let pendingAuths: ReturnType<typeof OwnerControl.readPending> = [];
+      try {
+        pendingAuths = OwnerControl.readPending(this.ownerControlDbPath, this.board.project);
+      } catch {
+        pendingAuths = [];
+      }
+      for (const auth of pendingAuths) {
         if (!withinBudget()) break;
         budget?.consume();
         push(
@@ -886,6 +956,7 @@ export class DailyReview {
             deadline: auth.expiresAt,
             nextCheckAt: Math.min(auth.expiresAt, now),
             escalateTo: boss ?? "unresolved",
+            sourceStartedAt: auth.createdAt,
             evidence: [
               { store: "owner-control.sqlite", table: "purchase_authorizations", id: auth.id },
             ],
@@ -907,10 +978,10 @@ export class DailyReview {
           if (has) {
             const rows = db
               .query<
-                { issue_key: string; metric: string; subject: string; long_goal_id: string },
+                { issue_key: string; metric: string; subject: string; long_goal_id: string; last_seen_at: number },
                 [string]
               >(
-                `SELECT issue_key,metric,subject,long_goal_id FROM issue_trackers
+                `SELECT issue_key,metric,subject,long_goal_id,last_seen_at FROM issue_trackers
                  WHERE project=? AND state='open'`,
               )
               .all(this.board.project);
@@ -935,7 +1006,8 @@ export class DailyReview {
                       note: row.long_goal_id,
                     },
                   ],
-            keepLaterNextCheck: true,
+                  sourceStartedAt: row.last_seen_at,
+                  keepLaterNextCheck: true,
           }),
               );
             }
@@ -1290,26 +1362,37 @@ export class DailyReview {
   }
 
   private sectionPending(): ReportSection {
-    const pending = OwnerControl.readPending(this.ownerControlDbPath, this.board.project);
-    if (!pending.length && !existsSync(this.ownerControlDbPath)) {
-      return unverified("owner_control_not_enabled", [
+    try {
+      if (!existsSync(this.ownerControlDbPath)) {
+        return unverified("owner_control_not_enabled", [
+          { store: "owner-control.sqlite", table: "purchase_authorizations" },
+        ]);
+      }
+      const pending = OwnerControl.readPending(this.ownerControlDbPath, this.board.project);
+      if (!pending.length) {
+        return okSection([], [
+          { store: "owner-control.sqlite", table: "purchase_authorizations", note: "none" },
+        ]);
+      }
+      return okSection(
+        pending.map((p) => ({
+          id: p.id,
+          item: p.item,
+          amount: p.amount,
+          status: p.status,
+          expiresAt: p.expiresAt,
+        })),
+        pending.map((p) => ({
+          store: "owner-control.sqlite",
+          table: "purchase_authorizations",
+          id: p.id,
+        })),
+      );
+    } catch (error) {
+      return unverified("owner_control_unreadable:" + messageOf(error), [
         { store: "owner-control.sqlite", table: "purchase_authorizations" },
       ]);
     }
-    return okSection(
-      pending.map((p) => ({
-        id: p.id,
-        item: p.item,
-        amount: p.amount,
-        status: p.status,
-        expiresAt: p.expiresAt,
-      })),
-      pending.map((p) => ({
-        store: "owner-control.sqlite",
-        table: "purchase_authorizations",
-        id: p.id,
-      })),
-    );
   }
 
   private insertReport(input: {
@@ -1568,7 +1651,6 @@ export class DailyReview {
       review: { status: "unverified", data: null, evidence: [], reason: "missing" },
     };
 
-    // Execution
     try {
       const report = this.board.contracts.report(this.board.project, org, action);
       trail.execution = {
@@ -1580,7 +1662,7 @@ export class DailyReview {
           outcome: report.outcome,
           task: report.task,
         },
-        evidence: [{ store: "board", table: "contract_actions", id: action }],
+        evidence: [{ store: "board", table: "contract_actions", id: action, note: org }],
       };
     } catch (error) {
       trail.execution = {
@@ -1591,56 +1673,88 @@ export class DailyReview {
       };
     }
 
-    // Review + valuation from loss_review
-    if (existsSync(this.reviewsDbPath)) {
+    if (!existsSync(this.reviewsDbPath)) {
+      trail.review = {
+        status: "unverified",
+        data: null,
+        evidence: [{ store: "reviews.sqlite", table: "review_records" }],
+        reason: "reviews_not_enabled",
+      };
+      trail.valuation = { ...trail.review };
+    } else {
       try {
-        const goals = new Goals(this.goalsDbPath, {
-          now: this.clock,
-          busyTimeoutMs: this.busyTimeoutMs,
-          contracts: { ledger: this.board.contracts, project: this.board.project, org },
-        });
-        const pr = new ProactiveReview(this.board, goals, this.reviewsDbPath, {
-          now: this.clock,
-          busyTimeoutMs: this.busyTimeoutMs,
-        });
+        const db = openReadOnlyDatabase(this.reviewsDbPath, { strict: true });
         try {
-          const reviews = pr.listReviews().filter((r) => r.kind === "loss_review");
-          const match = reviews.find((r) => r.pnlRef?.action === action) ?? null;
-          if (match) {
+          db.exec("PRAGMA busy_timeout=" + this.busyTimeoutMs);
+          const has = db
+            .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_records'")
+            .get();
+          if (!has) {
             trail.review = {
-              status: "ok",
-              data: match,
-              evidence: [{ store: "reviews.sqlite", table: "review_records", id: match.id }],
+              status: "unverified",
+              data: null,
+              evidence: [{ store: "reviews.sqlite", table: "review_records" }],
+              reason: "no_review_records_table",
             };
-            trail.valuation = {
-              status: "ok",
-              data: match.decisionBasis,
-              evidence: [
-                {
-                  store: "reviews.sqlite",
-                  table: "review_records",
-                  id: match.id,
-                  hash: match.decisionBasis.snapshotHash,
-                },
-              ],
-            };
+            trail.valuation = { ...trail.review };
           } else {
-            trail.review = {
-              status: "unverified",
-              data: null,
-              evidence: [{ store: "reviews.sqlite", table: "review_records" }],
-              reason: "no_loss_review_for_action",
+            const rows = db
+              .query<Record<string, unknown>, [string, string]>(
+                `SELECT * FROM review_records WHERE project=? AND kind='loss_review' AND org=? ORDER BY at ASC, rowid ASC`,
+              )
+              .all(this.board.project, org);
+            type LossRow = {
+              id: string;
+              org: string;
+              decisionBasis: { snapshotHash?: string; [k: string]: unknown };
+              pnlRef: { action?: string } | null;
+              duty: unknown;
+              createdBy: string;
+              at: number;
+              longGoalId: string;
             };
-            trail.valuation = {
-              status: "unverified",
-              data: null,
-              evidence: [{ store: "reviews.sqlite", table: "review_records" }],
-              reason: "no_loss_review_for_action",
-            };
+            const parsed: LossRow[] = rows.map((r) => ({
+              id: r.id as string,
+              org: r.org as string,
+              decisionBasis: JSON.parse(r.decision_basis as string),
+              pnlRef: r.pnl_ref ? (JSON.parse(r.pnl_ref as string) as { action?: string }) : null,
+              duty: JSON.parse(r.duty as string),
+              createdBy: r.created_by as string,
+              at: r.at as number,
+              longGoalId: r.long_goal_id as string,
+            }));
+            const match = parsed.find((r) => r.pnlRef?.action === action) ?? null;
+            if (match) {
+              trail.review = {
+                status: "ok",
+                data: match,
+                evidence: [{ store: "reviews.sqlite", table: "review_records", id: match.id, note: org }],
+              };
+              trail.valuation = {
+                status: "ok",
+                data: match.decisionBasis,
+                evidence: [
+                  {
+                    store: "reviews.sqlite",
+                    table: "review_records",
+                    id: match.id,
+                    hash: match.decisionBasis.snapshotHash,
+                    note: org,
+                  },
+                ],
+              };
+            } else {
+              trail.review = {
+                status: "unverified",
+                data: null,
+                evidence: [{ store: "reviews.sqlite", table: "review_records", note: org }],
+                reason: "no_loss_review_for_action_org",
+              };
+              trail.valuation = { ...trail.review };
+            }
           }
         } finally {
-          pr.close();
-          goals.close();
+          db.close();
         }
       } catch (error) {
         trail.review = {
@@ -1649,16 +1763,10 @@ export class DailyReview {
           evidence: [],
           reason: messageOf(error),
         };
-        trail.valuation = {
-          status: "unverified",
-          data: null,
-          evidence: [],
-          reason: messageOf(error),
-        };
+        trail.valuation = { ...trail.review };
       }
     }
 
-    // Approval via owner-control contractAction link
     if (!existsSync(this.ownerControlDbPath)) {
       trail.approval = {
         status: "unverified",
@@ -1668,37 +1776,53 @@ export class DailyReview {
       };
     } else {
       try {
-        const oc = new OwnerControl(this.board, this.ownerControlDbPath, { now: this.clock });
+        const db = openReadOnlyDatabase(this.ownerControlDbPath, { strict: true });
         try {
-          const all = oc.listAuthorizations({ org });
-          const match =
-            all.find((a) => a.contractAction === action) ??
-            all.find((a) => a.id === action) ??
-            null;
-          if (match) {
-            trail.approval = {
-              status: "ok",
-              data: match,
-              evidence: [
-                {
-                  store: "owner-control.sqlite",
-                  table: "purchase_authorizations",
-                  id: match.id,
-                },
-              ],
-            };
-          } else {
+          db.exec("PRAGMA busy_timeout=" + this.busyTimeoutMs);
+          const has = db
+            .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='purchase_authorizations'")
+            .get();
+          if (!has) {
             trail.approval = {
               status: "unverified",
               data: null,
-              evidence: [
-                { store: "owner-control.sqlite", table: "purchase_authorizations" },
-              ],
-              reason: "no_authorization_for_action",
+              evidence: [{ store: "owner-control.sqlite", table: "purchase_authorizations" }],
+              reason: "no_purchase_authorizations_table",
             };
+          } else {
+            const rows = db
+              .query<Record<string, unknown>, [string, string]>(
+                `SELECT * FROM purchase_authorizations WHERE project=? AND org=? ORDER BY created_at ASC, id ASC`,
+              )
+              .all(this.board.project, org);
+            const match =
+              rows.find((a) => (a.contract_action as string | null) === action) ??
+              rows.find((a) => (a.id as string) === action) ??
+              null;
+            if (match) {
+              trail.approval = {
+                status: "ok",
+                data: match,
+                evidence: [
+                  {
+                    store: "owner-control.sqlite",
+                    table: "purchase_authorizations",
+                    id: match.id as string,
+                    note: org,
+                  },
+                ],
+              };
+            } else {
+              trail.approval = {
+                status: "unverified",
+                data: null,
+                evidence: [{ store: "owner-control.sqlite", table: "purchase_authorizations", note: org }],
+                reason: "no_authorization_for_action_org",
+              };
+            }
           }
         } finally {
-          oc.close();
+          db.close();
         }
       } catch (error) {
         trail.approval = {
@@ -1732,8 +1856,90 @@ export interface SupervisionTickState {
   projects: number;
   budgetMs: number;
   maxProjects: number;
+  /** First project skipped this tick due to max_projects or wall budget. */
+  skippedForMax?: string;
 }
 
+function openSupervisionMetaDb(boardPath: string): Database | null {
+  if (boardPath === ":memory:" || boardPath === "") return null;
+  const dbPath = supervisionDbPath(boardPath);
+  if (!existsSync(dbPath)) return null;
+  const db = new Database(dbPath, { create: false, strict: true });
+  db.exec("PRAGMA busy_timeout=200");
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS tick_rotation (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      next_project TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+  );
+  return db;
+}
+
+/** Read shared rotation cursor from supervision.sqlite next to the board database. */
+export function readProjectRotationCursor(boardPath: string): string {
+  try {
+    const db = openSupervisionMetaDb(boardPath);
+    if (!db) return "";
+    try {
+      const row = db
+        .query<{ next_project: string }, []>("SELECT next_project FROM tick_rotation WHERE id=1")
+        .get();
+      return row?.next_project ?? "";
+    } finally {
+      db.close();
+    }
+  } catch {
+    return "";
+  }
+}
+
+export function writeProjectRotationCursor(boardPath: string, nextProject: string, now = Date.now()): void {
+  try {
+    const dbPath = supervisionDbPath(boardPath);
+    if (dbPath === ":memory:" || !existsSync(dbPath)) return;
+    const db = new Database(dbPath, { create: false, strict: true });
+    try {
+      db.exec("PRAGMA busy_timeout=200");
+      db.exec(
+        `CREATE TABLE IF NOT EXISTS tick_rotation (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          next_project TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`,
+      );
+      db.query(
+        `INSERT INTO tick_rotation(id,next_project,updated_at) VALUES (1,?,?)
+         ON CONFLICT(id) DO UPDATE SET next_project=excluded.next_project, updated_at=excluded.updated_at`,
+      ).run(nextProject, now);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // rotation persistence must not break schedule-host
+  }
+}
+
+/**
+ * Rotate project order so the shared supervision.sqlite cursor is first.
+ * Cursor lives in the board database directory (shared by all projects in that db).
+ */
+export function rotateProjectsForTick(boardPath: string, projects: string[]): string[] {
+  const start = readProjectRotationCursor(boardPath);
+  if (!start) return projects.slice();
+  const idx = projects.indexOf(start);
+  if (idx <= 0) return projects.slice();
+  return projects.slice(idx).concat(projects.slice(0, idx));
+}
+
+/** Persist the next starting project after a host tick. */
+export function commitProjectRotation(boardPath: string, tick: SupervisionTickState): void {
+  if (tick.skippedForMax) {
+    writeProjectRotationCursor(boardPath, tick.skippedForMax);
+    return;
+  }
+  if (tick.projects > 0) writeProjectRotationCursor(boardPath, "");
+}
 export function createSupervisionTickState(
   options: TickOptions = {},
 ): SupervisionTickState {
@@ -1759,8 +1965,12 @@ export function runDailySupervision(
 ): { ran: boolean; skippedReason?: string } {
   const wallNow = options.wallNow ?? (() => performance.now());
   const tick = state ?? createSupervisionTickState(options);
-  if (tick.projects >= tick.maxProjects) return { ran: false, skippedReason: "max_projects" };
+  if (tick.projects >= tick.maxProjects) {
+    if (!tick.skippedForMax) tick.skippedForMax = board.project;
+    return { ran: false, skippedReason: "max_projects" };
+  }
   if (wallNow() - tick.startedAt >= tick.budgetMs) {
+    if (!tick.skippedForMax) tick.skippedForMax = board.project;
     return { ran: false, skippedReason: "budget" };
   }
   const boardPath = board.storeHandle().path;

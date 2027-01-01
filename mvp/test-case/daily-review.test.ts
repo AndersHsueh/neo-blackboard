@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
@@ -9,7 +9,9 @@ import {
   DailyReview,
   DAILY_REVIEW_MIN_SCHEMA_VERSION,
   TickBudget,
+  commitProjectRotation,
   createSupervisionTickState,
+  rotateProjectsForTick,
   runDailySupervision,
 } from "../src/daily-review";
 import { Goals } from "../src/goals";
@@ -811,6 +813,195 @@ test("next-day actions only include next business day checks and overdue unresol
     expect(ids).toContain(overdue.id);
     expect(ids).toContain(nextDay.id);
     expect(ids).not.toContain(later.id);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+test("auto-registered overdue goal with in-window manager activity escalates to manager", () => {
+  const dir = mkDir("nb16-present-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  // Board publish stamps fact.createdAt with wall clock; align the goal window to Date.now().
+  const created = Date.now();
+  let now = created;
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    openGoal(dir, "present-1", "经理期限内处理", created, 600_000);
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "处理中" }, "mgr-in-window");
+    const publishedAt = Date.now();
+    expect(publishedAt).toBeLessThan(created + 600_000);
+    now = created + 601_000;
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.sourceRef === "goal:present-1");
+    expect(item).toBeTruthy();
+    expect(item!.sourceStartedAt).toBe(created);
+    expect(item!.deadline).toBe(created + 600_000);
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item!.id);
+    expect(esc).toHaveLength(1);
+    expect(esc[0].target).toBe("mgr1");
+    expect(esc[0].level).toBe(1);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+test("BUDGET_EXHAUSTED goals from pendingNotices still register as open items", () => {
+  const dir = mkDir("nb16-exhausted-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const createdCross = bj(2027, 1, 5, 10, 0);
+  let now = createdCross;
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now, { reportTimezone: "Asia/Shanghai" });
+  const goals = new Goals(join(dir, "goals.sqlite"), { now: () => now });
+  try {
+    setupOrgOn(board);
+    goals.command("boss", "GOPEN cross-ex 跨天耗尽", "gopen:cross-ex", { durationMs: 24 * 3_600_000 });
+    goals.command("boss", "GOPEN short-ex 当天耗尽", "gopen:short-ex", { durationMs: 3_600_000 });
+    now = bj(2027, 1, 6, 12, 0);
+    const notices = goals.pendingNotices();
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.parse(goals.status("cross-ex")).state).toBe("BUDGET_EXHAUSTED");
+    expect(JSON.parse(goals.status("short-ex")).state).toBe("BUDGET_EXHAUSTED");
+    review.syncOpenItemsFromSources();
+    const cross = review.listOpenItems().find((i) => i.sourceRef === "goal:cross-ex");
+    const short = review.listOpenItems().find((i) => i.sourceRef === "goal:short-ex");
+    expect(cross?.kind).toBe("commitment");
+    expect(short?.kind).toBe("short_goal");
+  } finally {
+    goals.close();
+    review.close();
+    board.close();
+  }
+});
+
+test("corrupt owner-control still generates daily report with unverified pending approvals", () => {
+  const dir = mkDir("nb16-oc-bad-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = bj(2027, 1, 5, 23, 0);
+  const board = new Board(dbPath, "shop");
+  writeFileSync(join(dir, "owner-control.sqlite"), "this is not a sqlite database");
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    const report = review.generateManualReport("boss", "2027-01-05");
+    expect(report.businessDate).toBe("2027-01-05");
+    expect(report.content.pendingApprovals.status).toBe("unverified");
+    expect(String(report.content.pendingApprovals.reason ?? "")).toContain("owner_control");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("project rotation across ticks reaches all projects beyond maxProjects", () => {
+  const dir = mkDir("nb16-rot-");
+  const names = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+  const dbPath = makeMigratedDb(dir, 10, names[0]!);
+  for (const name of names.slice(1)) {
+    const b = new Board(dbPath, name);
+    b.close();
+  }
+  const now = bj(2027, 1, 5, 12, 0);
+  const seen = new Set<string>();
+  for (let round = 0; round < 3; round++) {
+    const tick = createSupervisionTickState({ maxProjects: 5, budgetMs: 60_000 });
+    const ordered = rotateProjectsForTick(dbPath, names);
+    for (const project of ordered) {
+      const board = new Board(dbPath, project);
+      try {
+        const result = runDailySupervision(board, now, tick, {
+          ownerControlDbPath: join(dir, "owner-control.sqlite"),
+          goalsDbPath: join(dir, "goals.sqlite"),
+          reviewsDbPath: join(dir, "reviews.sqlite"),
+        });
+        if (result.ran) seen.add(project);
+      } finally {
+        board.close();
+      }
+    }
+    commitProjectRotation(dbPath, tick);
+  }
+  expect([...seen].sort()).toEqual(names.slice().sort());
+});
+
+test("A3 loss trail does not leak another org valuation or review", () => {
+  const dir = mkDir("nb16-a3-org-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = bj(2027, 1, 2, 10, 0);
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    board.contracts.createOrganization({
+      v: 2,
+      project: "shop",
+      org: "other",
+      by: "boss",
+      roles: { manager: ["dispatch", "submit"] },
+    });
+    const db = new Database(reviewsPath, { create: true, strict: true });
+    try {
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS review_records (" +
+          "id TEXT PRIMARY KEY, project TEXT NOT NULL, org TEXT NOT NULL, long_goal_id TEXT NOT NULL," +
+          "kind TEXT NOT NULL, duty TEXT NOT NULL, decision_basis TEXT NOT NULL, pnl_ref TEXT," +
+          "created_by TEXT NOT NULL, at INTEGER NOT NULL)"
+      );
+      db.query(
+        "INSERT INTO review_records(id,project,org,long_goal_id,kind,duty,decision_basis,pnl_ref,created_by,at) VALUES (?,?,?,?,?,?,?,?,?,?)"
+      ).run(
+        "rev-store-1",
+        "shop",
+        "store",
+        "margin-guard-org",
+        "loss_review",
+        JSON.stringify({ role: "manager", agent: "mgr1", summary: "亏损复盘" }),
+        JSON.stringify({
+          snapshotSource: "feed",
+          snapshotAt: now - 1000,
+          snapshotHash: "org-leak",
+          constraintsApplied: ["no-below-cost"],
+          decision: "accept_loss",
+          rationale: "清仓止损",
+        }),
+        JSON.stringify({ action: "act-org-1", org: "store" }),
+        "boss",
+        now,
+      );
+    } finally {
+      db.close();
+    }
+    const leaked = review.queryLossTrail("other", "act-org-1");
+    expect(leaked.valuation.status).toBe("unverified");
+    expect(leaked.review.status).toBe("unverified");
+    expect(leaked.valuation.data).toBeNull();
+    expect(leaked.review.data).toBeNull();
+    const ok = review.queryLossTrail("store", "act-org-1");
+    expect(ok.valuation.status).toBe("ok");
+    expect(ok.review.status).toBe("ok");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+test("queryLossTrail does not create goals.sqlite when missing", () => {
+  const dir = mkDir("nb16-nogoals-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const now = bj(2027, 1, 2, 10, 0);
+  const board = new Board(dbPath, "shop");
+  const goalsPath = join(dir, "goals.sqlite");
+  expect(existsSync(goalsPath)).toBe(false);
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    const trail = review.queryLossTrail("store", "missing-action");
+    expect(existsSync(goalsPath)).toBe(false);
+    expect(trail.review.status).toBe("unverified");
+    expect(trail.valuation.status).toBe("unverified");
   } finally {
     review.close();
     board.close();

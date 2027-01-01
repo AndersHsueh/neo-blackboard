@@ -23,7 +23,9 @@ import {
 } from "./src/host-liveness";
 import { runScheduledReviews } from "./src/scheduled-review";
 import {
+  commitProjectRotation,
   createSupervisionTickState,
+  rotateProjectsForTick,
   runDailySupervision,
 } from "./src/daily-review";
 import { BOARD_SCHEMA_VERSION, BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand } from "./src/storage";
@@ -185,7 +187,8 @@ async function main(args: string[]) {
         (project) => values.project === undefined || project === values.project,
       );
       const supervisionTick = createSupervisionTickState();
-      for (const project of selected) {
+      const ordered = rotateProjectsForTick(path, selected);
+      for (const project of ordered) {
         let board = boards.get(project);
         try {
           if (!board) {
@@ -225,6 +228,7 @@ async function main(args: string[]) {
           }
         }
       }
+      commitProjectRotation(path, supervisionTick);
       count++;
       writeHostHeartbeat(lockDir, SCHEDULE_HEARTBEAT_FILENAME, {
         service: "schedule-host",
