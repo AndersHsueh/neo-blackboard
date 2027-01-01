@@ -25,7 +25,10 @@ export default function Workflow({ data, open }: { data: Data; open: (f: Fact) =
   const [id, set] = useState(""),
     [q, Q] = useState(""),
     [graph, G] = useState(false);
-  const name = (s: string) => data.agents.find((a) => a.agent === s)?.name ?? s;
+  const name = (s: string) => {
+    const found = data.agents.find((a) => a.agent === s);
+    return found ? (found.displayLabel ?? found.name) : s;
+  };
   const groups = new Map<string, Fact[]>();
   for (const f of data.facts) {
     if (!groups.has(f.workflow)) groups.set(f.workflow, []);

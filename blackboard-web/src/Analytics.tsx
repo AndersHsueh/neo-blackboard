@@ -61,6 +61,8 @@ type Member = {
   types: { type: string; count: number }[];
   origin?: "external" | "internal";
   capabilityLabels?: string[];
+  kind?: "human" | "agent" | "external" | "system";
+  displayLabel?: string;
 };
 type Delivery = {
   total: number;
@@ -181,12 +183,7 @@ function normalize(data: Data): Base {
 
   const names = new Map<string, string>();
   for (const a of data.agents) {
-    const label =
-      a.origin === "external"
-        ? a.name +
-          " (ext)" +
-          (a.capabilityLabels?.length ? " · " + a.capabilityLabels.join(" · ") : "")
-        : a.name;
+    const label = a.displayLabel ?? a.name;
     names.set(a.agent, label);
   }
 
