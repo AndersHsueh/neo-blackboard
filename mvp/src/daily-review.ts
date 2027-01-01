@@ -6,6 +6,7 @@ import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { CostLedger, costLedgerPath } from "./cost";
 import { OwnerControl } from "./owner-control";
+import { deterministicShortGoalId } from "./proactive-review";
 import { localToUtc, zonedParts } from "./schedule";
 import { openReadOnlyDatabase } from "./sqlite-readonly";
 import { BOARD_RECRUITMENT_SCHEMA_VERSION, migrationCommand } from "./storage";
@@ -757,6 +758,60 @@ export class DailyReview {
     }
   }
 
+  /** GOPEN creation time per goal id, read-only. Empty when goals.sqlite is missing or unreadable. */
+  private readGoalCreatedAtReadOnly(): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!existsSync(this.goalsDbPath)) return out;
+    try {
+      for (const g of this.readGoalsReadOnly()) {
+        if (g.createdAt !== null) out.set(g.id, g.createdAt);
+      }
+    } catch {
+      // goals unreadable: caller falls back
+    }
+    return out;
+  }
+
+  /**
+   * Legacy inspection items used source_ref "issue:" + issue_key (no occurrence).
+   * Returns false when the current round must not be registered.
+   * - unresolved legacy item: adopt it into the current round's ref (same row, keeps state/acks).
+   * - resolved legacy item: it belongs to the current round if it was resolved at or after this
+   *   round's discovery time (or the discovery time is unknown); then the round stays resolved.
+   *   If it was resolved before this round was discovered, it belongs to an earlier round and the
+   *   current round is registered as a new item.
+   */
+  private adoptLegacyInspectionItem(
+    issueKey: string,
+    occurrence: number,
+    sourceRef: string,
+    discoveredAt: number | null,
+  ): boolean {
+    const find = (ref: string) =>
+      this.db
+        .query<Record<string, unknown>, [string, string]>(
+          "SELECT * FROM open_items WHERE project=? AND kind='inspection_risk' AND source_ref=?",
+        )
+        .get(this.board.project, ref);
+    if (find(sourceRef)) return true;
+    const legacy = find("issue:" + issueKey);
+    if (!legacy) return true;
+    if ((legacy.state as string) !== "resolved") {
+      this.db
+        .query("UPDATE open_items SET source_ref=? WHERE id=? AND project=?")
+        .run(sourceRef, legacy.id as string, this.board.project);
+      this.audit("supervision.inspection_ref_migrated", "daily-review", legacy.id as string, {
+        from: "issue:" + issueKey,
+        to: sourceRef,
+        occurrence,
+      });
+      return true;
+    }
+    const resolvedAt = (legacy.resolved_at as number | null) ?? (legacy.updated_at as number);
+    if (discoveredAt === null || resolvedAt >= discoveredAt) return false;
+    return true;
+  }
+
   /** Pull open items from board/goals/owner-control/reviews sources (read-only). */
   syncOpenItemsFromSources(budget?: TickBudget): OpenItemRecord[] {
     const created: OpenItemRecord[] = [];
@@ -998,21 +1053,40 @@ export class DailyReview {
           if (has) {
             const rows = db
               .query<
-                { issue_key: string; metric: string; subject: string; long_goal_id: string; last_seen_at: number },
+                {
+                  issue_key: string;
+                  metric: string;
+                  subject: string;
+                  long_goal_id: string;
+                  last_seen_at: number;
+                  occurrence: number;
+                  active_goal_id: string | null;
+                },
                 [string]
               >(
-                `SELECT issue_key,metric,subject,long_goal_id,last_seen_at FROM issue_trackers
+                `SELECT issue_key,metric,subject,long_goal_id,last_seen_at,occurrence,active_goal_id FROM issue_trackers
                  WHERE project=? AND state='open'`,
               )
               .all(this.board.project);
+            const goalCreated = rows.length ? this.readGoalCreatedAtReadOnly() : new Map<string, number>();
             for (const row of rows) {
               if (!withinBudget()) break;
               budget?.consume();
-              push(
-                this.upsertOpenItem({
+              const occurrence = Number(row.occurrence);
+              // Current round: the tracker's active short goal, else the deterministic id for this occurrence.
+              const shortGoalId =
+                row.active_goal_id && row.active_goal_id.trim()
+                  ? row.active_goal_id
+                  : deterministicShortGoalId(row.long_goal_id, row.issue_key, occurrence);
+              const discoveredAt = goalCreated.get(shortGoalId);
+              const sourceRef = inspectionSourceRef(row.issue_key, occurrence);
+              if (!this.adoptLegacyInspectionItem(row.issue_key, occurrence, sourceRef, discoveredAt ?? null)) {
+                continue;
+              }
+              const item = this.upsertOpenItem({
                   kind: "inspection_risk",
                   subject: "巡检风险 " + row.metric + " " + row.subject,
-                  sourceRef: "issue:" + row.issue_key,
+                  sourceRef,
                   responsibleRole: managerRole,
                   responsibleAgent: managerAgent,
                   deadline: now,
@@ -1027,8 +1101,16 @@ export class DailyReview {
                     },
                   ],
                   keepLaterNextCheck: true,
-          }),
-              );
+                  // Discovery time of this round = short goal GOPEN time. Unreadable: first open_items write.
+                  sourceStartedAt: discoveredAt,
+          });
+              push(item);
+              if (discoveredAt !== undefined && item.state !== "resolved" && item.sourceStartedAt !== discoveredAt) {
+                // Items registered before this rule may hold the registration time; move to the discovery time.
+                this.db
+                  .query("UPDATE open_items SET source_started_at=? WHERE id=? AND project=?")
+                  .run(discoveredAt, item.id, this.board.project);
+              }
             }
           }
         } finally {
@@ -1883,20 +1965,17 @@ export interface SupervisionTickState {
   rotationCommitted?: boolean;
 }
 
+/** Open supervision.sqlite read-only for the rotation cursor. Never creates or alters anything. */
+/** Inspection source ref carries the occurrence so a later round registers as a new item. */
+function inspectionSourceRef(issueKey: string, occurrence: number): string {
+  return "issue:" + issueKey + ":occ:" + occurrence;
+}
+
 function openSupervisionMetaDb(boardPath: string): Database | null {
   if (boardPath === ":memory:" || boardPath === "") return null;
   const dbPath = supervisionDbPath(boardPath);
   if (!existsSync(dbPath)) return null;
-  const db = new Database(dbPath, { create: false, strict: true });
-  db.exec("PRAGMA busy_timeout=200");
-  db.exec(
-    `CREATE TABLE IF NOT EXISTS tick_rotation (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      next_project TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
-    )`,
-  );
-  return db;
+  return openReadOnlyDatabase(dbPath, { strict: true });
 }
 
 /** Read shared rotation cursor from supervision.sqlite next to the board database. */
@@ -1905,6 +1984,11 @@ export function readProjectRotationCursor(boardPath: string): string {
     const db = openSupervisionMetaDb(boardPath);
     if (!db) return "";
     try {
+      // Missing table means no rotation position yet; the read path never creates it.
+      const has = db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tick_rotation'")
+        .get();
+      if (!has) return "";
       const row = db
         .query<{ next_project: string }, []>("SELECT next_project FROM tick_rotation WHERE id=1")
         .get();

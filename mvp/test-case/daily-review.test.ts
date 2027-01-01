@@ -13,7 +13,7 @@ import {
   runDailySupervision,
 } from "../src/daily-review";
 import { Goals } from "../src/goals";
-import { ProactiveReview } from "../src/proactive-review";
+import { ProactiveReview, deterministicShortGoalId } from "../src/proactive-review";
 import { zonedParts } from "../src/schedule";
 import { BOARD_DEFAULT_SCHEMA_VERSION } from "../src/storage";
 
@@ -1246,5 +1246,226 @@ test("inspection_risk window uses first open_items registration not last_seen_at
   } finally {
     review.close();
     board.close();
+  }
+});
+
+function seedInspectionTracker(
+  reviewsPath: string,
+  row: { issueKey: string; occurrence: number; activeGoalId: string | null; state?: string; lastSeenAt: number },
+) {
+  const db = new Database(reviewsPath, { create: true, strict: true });
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS issue_trackers (" +
+        "project TEXT NOT NULL, long_goal_id TEXT NOT NULL, issue_key TEXT NOT NULL," +
+        "metric TEXT NOT NULL, subject TEXT NOT NULL, occurrence INTEGER NOT NULL DEFAULT 0," +
+        "active_goal_id TEXT, active_creator TEXT, state TEXT NOT NULL," +
+        "cooldown_until INTEGER, last_seen_at INTEGER NOT NULL, last_resolution_reason TEXT," +
+        "PRIMARY KEY(project, long_goal_id, issue_key))",
+    );
+    db.query(
+      "INSERT INTO issue_trackers(project,long_goal_id,issue_key,metric,subject,occurrence,active_goal_id,state,last_seen_at) " +
+        "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(project,long_goal_id,issue_key) DO UPDATE SET " +
+        "occurrence=excluded.occurrence, active_goal_id=excluded.active_goal_id, state=excluded.state, last_seen_at=excluded.last_seen_at",
+    ).run("shop", "lg1", row.issueKey, "cash", "风险主体", row.occurrence, row.activeGoalId, row.state ?? "open", row.lastSeenAt);
+  } finally {
+    db.close();
+  }
+}
+
+function goalGopenAt(dir: string, id: string): number {
+  const db = new Database(join(dir, "goals.sqlite"), { readonly: true });
+  try {
+    const row = db
+      .query<{ at: number }, [string]>("SELECT min(at) AS at FROM goal_commands WHERE command LIKE ?")
+      .get("GOPEN " + id + " %");
+    return row!.at;
+  } finally {
+    db.close();
+  }
+}
+
+test("inspection_risk discovered before first supervision registration: manager activity in between counts as present", async () => {
+  const dir = mkDir("nb16-insp-disc-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  try {
+    setupOrgOn(board);
+    board.control("mgr1", "active");
+    const shortId = "ltg-disc-1";
+    openGoal(dir, shortId, "处理巡检风险", Date.now() - 60_000, 3_600_000);
+    const discovered = goalGopenAt(dir, shortId);
+    seedInspectionTracker(join(dir, "reviews.sqlite"), {
+      issueKey: "lg1:cash:风险主体",
+      occurrence: 1,
+      activeGoalId: shortId,
+      lastSeenAt: Date.now(),
+    });
+    await Bun.sleep(5);
+    // Manager acts after discovery, before supervision registers the item.
+    board.publish("mgr1", { topic: "room", type: "chat", summary: "登记前已处理" }, "insp-pre-act");
+    await Bun.sleep(5);
+    now = Date.now();
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.kind === "inspection_risk");
+    expect(item).toBeTruthy();
+    expect(item!.sourceRef).toBe("issue:lg1:cash:风险主体:occ:1");
+    expect(item!.sourceStartedAt).toBe(discovered);
+    expect(item!.createdAt).toBeGreaterThan(discovered);
+    const esc = review.escalateDueItems().filter((e) => e.itemId === item!.id);
+    expect(esc).toHaveLength(1);
+    expect(esc[0].target).toBe("mgr1");
+    expect(esc[0].level).toBe(1);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("inspection_risk start stays at this round's short goal creation when last_seen_at changes", () => {
+  const dir = mkDir("nb16-insp-stable-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    const key = "lg1:cash:风险主体";
+    // active_goal_id empty: fall back to deterministicShortGoalId(long_goal_id, issue_key, occurrence).
+    const shortId = deterministicShortGoalId("lg1", key, 2);
+    openGoal(dir, shortId, "第二轮", now - 90_000, 3_600_000);
+    const discovered = goalGopenAt(dir, shortId);
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 2, activeGoalId: null, lastSeenAt: now - 50_000 });
+    review.syncOpenItemsFromSources();
+    const item = review.listOpenItems().find((i) => i.kind === "inspection_risk")!;
+    expect(item.sourceStartedAt).toBe(discovered);
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 2, activeGoalId: null, lastSeenAt: now + 30_000 });
+    now += 40_000;
+    review.syncOpenItemsFromSources();
+    expect(review.getOpenItem(item.id)!.sourceStartedAt).toBe(discovered);
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("inspection_risk resolved and recurring registers a new item for the new occurrence", () => {
+  const dir = mkDir("nb16-insp-recur-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    const key = "lg1:cash:风险主体";
+    openGoal(dir, "ltg-r1", "第一轮", now - 100_000, 3_600_000);
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 1, activeGoalId: "ltg-r1", lastSeenAt: now });
+    review.syncOpenItemsFromSources();
+    const first = review.listOpenItems().find((i) => i.kind === "inspection_risk")!;
+    expect(first.sourceRef).toBe("issue:" + key + ":occ:1");
+    review.resolveItem("mgr1", first.id);
+    // Same round still open in tracker: resolved item is not re-registered.
+    review.syncOpenItemsFromSources();
+    expect(review.listOpenItems().filter((i) => i.kind === "inspection_risk")).toHaveLength(1);
+    // Issue cleared, then recurs as occurrence 2.
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 1, activeGoalId: null, state: "resolved", lastSeenAt: now });
+    review.syncOpenItemsFromSources();
+    now += 1_000;
+    openGoal(dir, "ltg-r2", "第二轮", now, 3_600_000);
+    const discovered2 = goalGopenAt(dir, "ltg-r2");
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 2, activeGoalId: "ltg-r2", lastSeenAt: now });
+    now += 1_000;
+    review.syncOpenItemsFromSources();
+    const all = review.listOpenItems().filter((i) => i.kind === "inspection_risk");
+    expect(all).toHaveLength(2);
+    const second = all.find((i) => i.id !== first.id)!;
+    expect(second.sourceRef).toBe("issue:" + key + ":occ:2");
+    expect(second.state).toBe("open");
+    expect(second.sourceStartedAt).toBe(discovered2);
+    expect(review.getOpenItem(first.id)!.state).toBe("resolved");
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("legacy issue:<key> inspection items are adopted, not dropped", () => {
+  const dir = mkDir("nb16-insp-legacy-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  let now = Date.now();
+  const board = new Board(dbPath, "shop");
+  const review = openReview(board, dir, () => now);
+  const reviewsPath = join(dir, "reviews.sqlite");
+  try {
+    setupOrgOn(board);
+    const key = "lg1:cash:风险主体";
+    const legacy = review.upsertOpenItem({
+      kind: "inspection_risk",
+      subject: "巡检风险 cash 风险主体",
+      sourceRef: "issue:" + key,
+      responsibleRole: "manager",
+      responsibleAgent: "mgr1",
+      deadline: now,
+    });
+    review.acknowledgeItem("mgr1", legacy.id);
+    openGoal(dir, "ltg-l1", "第一轮", now - 10_000, 3_600_000);
+    seedInspectionTracker(reviewsPath, { issueKey: key, occurrence: 1, activeGoalId: "ltg-l1", lastSeenAt: now });
+    review.syncOpenItemsFromSources();
+    const items = review.listOpenItems().filter((i) => i.kind === "inspection_risk");
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe(legacy.id);
+    expect(items[0].sourceRef).toBe("issue:" + key + ":occ:1");
+    expect(items[0].state).toBe("acknowledged");
+    expect(items[0].sourceStartedAt).toBe(goalGopenAt(dir, "ltg-l1"));
+  } finally {
+    review.close();
+    board.close();
+  }
+});
+
+test("reading the rotation cursor never creates or modifies supervision.sqlite", async () => {
+  const { readProjectRotationCursor } = await import("../src/daily-review");
+  const { createHash } = await import("node:crypto");
+  const { readdirSync, readFileSync, statSync } = await import("node:fs");
+  const dir = mkDir("nb16-rot-ro-");
+  const dbPath = makeMigratedDb(dir, 10, "shop");
+  const sup = join(dir, "supervision.sqlite");
+  const snap = () =>
+    readdirSync(dir)
+      .sort()
+      .map((f) => f + ":" + createHash("sha256").update(readFileSync(join(dir, f))).digest("hex"));
+  // Missing file: read does not create it.
+  expect(readProjectRotationCursor(dbPath)).toBe("");
+  expect(existsSync(sup)).toBe(false);
+  // Existing supervision.sqlite without tick_rotation (e.g. written before rotation existed).
+  const db = new Database(sup, { create: true });
+  db.exec("PRAGMA journal_mode=DELETE; CREATE TABLE open_items (id TEXT PRIMARY KEY);");
+  db.close();
+  const before = snap();
+  const mtime = statSync(sup).mtimeMs;
+  expect(readProjectRotationCursor(dbPath)).toBe("");
+  expect(snap()).toEqual(before);
+  expect(statSync(sup).mtimeMs).toBe(mtime);
+  const check = new Database(sup, { readonly: true });
+  try {
+    expect(check.query("SELECT 1 FROM sqlite_master WHERE name='tick_rotation'").get()).toBeNull();
+  } finally {
+    check.close();
+  }
+  // Board schema below v8: supervision skipped and nothing created.
+  const dir7 = mkDir("nb16-rot-v7-");
+  const db7 = makeMigratedDb(dir7, 7, "shop");
+  const b7 = new Board(db7, "shop");
+  try {
+    const res = runDailySupervision(b7, Date.now());
+    expect(res.ran).toBe(false);
+    expect(res.skippedReason).toBe("schema");
+    expect(existsSync(join(dir7, "supervision.sqlite"))).toBe(false);
+  } finally {
+    b7.close();
   }
 });
