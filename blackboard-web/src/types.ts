@@ -33,7 +33,14 @@ export type Usage = {
   estimatedUSD?: number | null;
   costUSD?: number | null;
 };
-export type Agent = { system?: boolean; agent: string; name: string; mode: string };
+export type Agent = {
+  system?: boolean;
+  agent: string;
+  name: string;
+  mode: string;
+  origin?: "external" | "internal";
+  capabilityLabels?: string[];
+};
 export type Goal = {
   id: string;
   objective: string;

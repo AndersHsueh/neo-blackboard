@@ -630,7 +630,14 @@ function Shell({
                     <details key={a.agent}>
                       <summary>
                         {avatar(a.agent)}
-                        {a.name} · {state[a.mode]}　{tr("发布 {0}", pub.length)} ·{" "}
+                        {a.origin === "external"
+                          ? a.name +
+                            " (ext)" +
+                            (a.capabilityLabels?.length
+                              ? " · " + a.capabilityLabels.join(" · ")
+                              : "")
+                          : a.name}{" "}
+                        · {state[a.mode]}　{tr("发布 {0}", pub.length)} ·{" "}
                         {tr("待领取 {0}", mine.filter((j) => j.state === "ready").length)} ·{" "}
                         {tr("已领取 {0}", mine.filter((j) => j.state === "running").length)} ·{" "}
                         {tr("其中过期 {0}", expired.filter((j) => j.agent === a.agent).length)} ·{" "}

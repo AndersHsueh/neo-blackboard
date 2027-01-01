@@ -191,6 +191,61 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
   }
   return read(file, (db) => {
     const all = (sql: string): any[] => db.query(sql).all(project);
+    const memberMeta = new Map<
+      string,
+      { origin: "external" | "internal"; labels: string[]; displayName?: string }
+    >();
+    try {
+      const version = (
+        db.query("PRAGMA user_version").get() as { user_version: number }
+      ).user_version;
+      if (version >= 6) {
+        for (const row of db
+          .query(
+            "SELECT agent, display_name FROM member_bindings WHERE project=?",
+          )
+          .all(project) as { agent: string; display_name: string }[]) {
+          memberMeta.set(row.agent, {
+            origin: "internal",
+            labels: [],
+            displayName: row.display_name,
+          });
+        }
+      }
+      if (version >= 11) {
+        const has = db
+          .query(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='client_members'",
+          )
+          .get() as { n: number };
+        if (has?.n) {
+          for (const row of db
+            .query(
+              "SELECT employee, origin, capability_labels FROM client_members WHERE project=?",
+            )
+            .all(project) as {
+            employee: string;
+            origin: "external" | "internal";
+            capability_labels: string;
+          }[]) {
+            const prev = memberMeta.get(row.employee);
+            let labels: string[] = [];
+            try {
+              labels = JSON.parse(row.capability_labels) as string[];
+            } catch {
+              labels = [];
+            }
+            memberMeta.set(row.employee, {
+              origin: row.origin,
+              labels,
+              displayName: prev?.displayName,
+            });
+          }
+        }
+      }
+    } catch {
+      /* older schemas or missing tables */
+    }
     return {
       id,
       label,
@@ -201,11 +256,17 @@ export function snapshot({ file, id, label, project, solo }: Entry): Data {
       facts: all("select fact,routed from events where project=? order by seq").map(
         ({ fact, routed }) => ({ version: 1, ...JSON.parse(fact), routed }),
       ),
-      agents: all("select agent,mode from agents where project=? order by rowid").map((a) => ({
-        ...a,
-        system: a.agent === "board-" + basename(dir),
-        name: names.get(a.agent) ?? a.agent,
-      })),
+      agents: all("select agent,mode from agents where project=? order by rowid").map((a) => {
+        const meta = memberMeta.get(a.agent);
+        const baseName = names.get(a.agent) ?? meta?.displayName ?? a.agent;
+        return {
+          ...a,
+          system: a.agent === "board-" + basename(dir),
+          name: baseName,
+          origin: meta?.origin ?? "internal",
+          capabilityLabels: meta?.labels ?? [],
+        };
+      }),
       jobs: all(
         "select id,agent,workflow,inputs,attempt,state,reason,due,expires from jobs where project=? order by rowid",
       ).map((j) => ({ ...j, inputs: JSON.parse(j.inputs) })),

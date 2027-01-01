@@ -347,6 +347,54 @@ const migrations: string[] = [
     PRIMARY KEY(project, org, agent)
   );
 `,
+  // v10 -> v11: external agent registration, network credential expiry, webhook delivery (#21). v1..v10 never change.
+  `
+  CREATE TABLE IF NOT EXISTS client_members(
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('external','internal')),
+    capability_labels TEXT NOT NULL,
+    read_topics TEXT NOT NULL,
+    publish_topics TEXT NOT NULL,
+    webhook_url TEXT,
+    webhook_secret_ref TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project, org, employee)
+  );
+  CREATE INDEX IF NOT EXISTS client_members_origin
+    ON client_members(project, org, origin);
+  ALTER TABLE client_credentials ADD COLUMN expires_at INTEGER;
+  ALTER TABLE client_credentials ADD COLUMN channel TEXT NOT NULL DEFAULT 'socket';
+  CREATE TABLE IF NOT EXISTS client_webhook_state(
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    delivered_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, org, employee)
+  );
+  CREATE TABLE IF NOT EXISTS client_webhook_outbox(
+    delivery_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    org TEXT NOT NULL,
+    employee TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    fact_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS client_webhook_outbox_due
+    ON client_webhook_outbox(status, next_attempt_at);
+  CREATE INDEX IF NOT EXISTS client_webhook_outbox_member
+    ON client_webhook_outbox(project, org, employee, seq);
+`,
 ];
 
 /** Opening a board only initializes or upgrades up to the v1.0.4 schema. */
@@ -363,6 +411,8 @@ export const BOARD_RECRUITMENT_SCHEMA_VERSION = 8;
 export const BOARD_CLIENT_SCHEMA_VERSION = 9;
 /** Layered knowledge & handover schema (#11); reached only through an explicit Store.migrate call. */
 export const BOARD_KNOWLEDGE_SCHEMA_VERSION = 10;
+/** External agent gateway schema (#21); reached only through an explicit Store.migrate call. */
+export const BOARD_EXTERNAL_AGENT_SCHEMA_VERSION = 11;
 /** Latest schema; explicit migrations default to this version. */
 export const BOARD_SCHEMA_VERSION = migrations.length;
 

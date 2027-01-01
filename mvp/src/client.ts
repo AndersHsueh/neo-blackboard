@@ -464,3 +464,113 @@ export class BlackboardClient {
     });
   }
 }
+
+
+/** Verify an inbound blackboard webhook using the shared HMAC rules (D5). */
+export {
+  verifyWebhookSignature,
+  signWebhookBody,
+  WEBHOOK_TIMESTAMP_SKEW_MS,
+} from "./client-webhook";
+
+export interface BlackboardGatewayClientOptions {
+  baseUrl: string;
+  credentialFile?: string;
+  credentialFileEnv?: string;
+  timeoutMs?: number;
+}
+
+/** Reference HTTP client for the network gateway (POST /v1/client). */
+export class BlackboardGatewayClient {
+  private readonly baseUrl: string;
+  private readonly credentialFile?: string;
+  private readonly credentialFileEnv?: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: BlackboardGatewayClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/$/, "");
+    this.credentialFile = options.credentialFile;
+    this.credentialFileEnv = options.credentialFileEnv;
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+  }
+
+  loadCredential(): string {
+    if (this.credentialFile) return readSecretFileStrict(this.credentialFile);
+    if (this.credentialFileEnv) return resolveSecretFileFromEnv(this.credentialFileEnv);
+    throw new ClientProtocolError("INVALID_CONTRACT", "credential file is required");
+  }
+
+  private async request<T>(
+    body: Record<string, unknown>,
+    options: { token?: string } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (options.token) headers.authorization = "Bearer " + options.token;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(this.baseUrl + "/v1/client", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        data?: T;
+        error?: { code?: string; message?: string };
+      };
+      if (!json.ok) {
+        throw new ClientProtocolError(
+          json.error?.code ?? "ERROR",
+          json.error?.message ?? "gateway request failed",
+        );
+      }
+      return json.data as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async joinWithInviteSecret(
+    invite: string,
+    credentialOutPath: string,
+    options?: { displayName?: string; initialCursor?: number },
+  ): Promise<JoinResultPublic> {
+    const res = await this.request<{
+      member: import("./neo/membership").MemberRecord;
+      credential: CredentialRecord;
+      token: string;
+      cursor: number;
+    }>(
+      {
+        v: CLIENT_PROTOCOL_VERSION,
+        id: crypto.randomUUID(),
+        op: "join",
+        invite,
+        ...(options?.displayName !== undefined ? { displayName: options.displayName } : {}),
+        ...(options?.initialCursor !== undefined ? { initialCursor: options.initialCursor } : {}),
+      },
+    );
+    writeSecretFileStrict(credentialOutPath, res.token);
+    return {
+      member: res.member,
+      credential: res.credential,
+      cursor: res.cursor,
+      credentialFile: credentialOutPath,
+    };
+  }
+
+  async call<T>(op: string, fields: Record<string, unknown> = {}): Promise<T> {
+    const token = this.loadCredential();
+    return await this.request<T>(
+      {
+        v: CLIENT_PROTOCOL_VERSION,
+        id: crypto.randomUUID(),
+        op,
+        ...fields,
+      },
+      { token },
+    );
+  }
+}

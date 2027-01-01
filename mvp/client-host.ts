@@ -17,6 +17,7 @@ const usage = `Neo Blackboard · 跨客户端宿主 CLI (#5)
   bun mvp/client-host.ts credential-rotate --db FILE --project ID --org ORG --host ID --employee ID --out FILE [--reason TEXT]
   bun mvp/client-host.ts member-revoke --db FILE --project ID --org ORG --host ID --employee ID [--reason TEXT]
   bun mvp/client-host.ts backlog --db FILE --project ID --org ORG --host ID [--employee ID] [--json]
+  bun mvp/client-host.ts member-register --db FILE --project ID --org ORG --host ID --employee ID --labels L1,L2 [--read T1,T2] [--publish T1,T2] [--webhook-url URL] [--webhook-secret-ref REF] [--allow-loopback-webhook]
 
 说明：
 - 白板必须已显式迁移至 schema v9，否则返回 SCHEMA_UPGRADE_REQUIRED。
@@ -53,6 +54,10 @@ async function main() {
       out: { type: "string" },
       reason: { type: "string" },
       json: { type: "boolean" },
+      labels: { type: "string" },
+      "webhook-url": { type: "string" },
+      "webhook-secret-ref": { type: "string" },
+      "allow-loopback-webhook": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -135,6 +140,26 @@ async function main() {
         values.reason ?? "revoked",
       );
       console.log(JSON.stringify({ revoked }));
+      return;
+    }
+
+    if (command === "member-register") {
+      if (!values.employee || !values.labels) {
+        throw Error("member-register requires --employee and --labels");
+      }
+      const member = await registry.registerExternalMember(
+        values.host,
+        {
+          employee: values.employee,
+          labels: splitCsv(values.labels) ?? [],
+          read: splitCsv(values.read),
+          publish: splitCsv(values.publish),
+          webhookUrl: values["webhook-url"],
+          webhookSecretRef: values["webhook-secret-ref"],
+        },
+        { allowLoopbackWebhook: values["allow-loopback-webhook"] === true },
+      );
+      console.log(JSON.stringify({ member }));
       return;
     }
 

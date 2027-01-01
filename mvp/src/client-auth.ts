@@ -21,13 +21,19 @@ import type { ActivePeer, MemberRecord, MemberScope, Membership } from "./neo/me
 import * as router from "./router";
 import {
   BOARD_CLIENT_SCHEMA_VERSION,
+  BOARD_EXTERNAL_AGENT_SCHEMA_VERSION,
   migrationCommand,
   type Store,
 } from "./storage";
 import type { Fact, Subscription } from "./types";
+import { assertSafeWebhookUrl } from "./client-webhook";
+import { validateSecretRef } from "./external";
 
 export const INVITE_DEFAULT_TTL_MS = 15 * 60 * 1000;
 export const CLIENT_PROTOCOL_VERSION = 1 as const;
+export const NETWORK_CREDENTIAL_DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const NETWORK_CREDENTIAL_MAX_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const RESERVED_DISPLAY_SUFFIX_RE = /\(ext\)|\(人类\)|（ext）|（人类）/;
 
 const TOKEN_RE = /^(nb[ic])_([0-9a-f]{24})_([A-Za-z0-9_-]{43,})$/;
 
@@ -68,11 +74,43 @@ export interface CredentialRecord {
   createdAt: number;
   revokedAt: number | null;
   revokedReason: string | null;
+  channel: "socket" | "network";
+  expiresAt: number | null;
+}
+
+export type MemberOrigin = "external" | "internal";
+
+export interface ClientMemberRecord {
+  project: string;
+  org: string;
+  employee: string;
+  origin: MemberOrigin;
+  capabilityLabels: string[];
+  read: string[];
+  publish: string[];
+  webhookUrl: string | null;
+  webhookSecretRef: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RegisterExternalMemberInput {
+  employee: string;
+  labels: string[];
+  read?: string[];
+  publish?: string[];
+  webhookUrl?: string;
+  webhookSecretRef?: string;
 }
 
 export interface RedeemInviteOptions {
   displayName?: string;
   initialCursor?: number;
+  /** socket (default) credentials never expire; network credentials require TTL. */
+  channel?: "socket" | "network";
+  /** Network credential lifetime; default 30d, max 90d. Ignored for socket. */
+  ttlMs?: number;
 }
 
 export interface RedeemInviteResult {
@@ -170,6 +208,23 @@ interface CredentialRow {
   created_at: number;
   revoked_at: number | null;
   revoked_reason: string | null;
+  expires_at?: number | null;
+  channel?: string | null;
+}
+
+interface ClientMemberRow {
+  project: string;
+  org: string;
+  employee: string;
+  origin: MemberOrigin;
+  capability_labels: string;
+  read_topics: string;
+  publish_topics: string;
+  webhook_url: string | null;
+  webhook_secret_ref: string | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
 }
 
 export function requireClientSchema(store: Store) {
@@ -179,6 +234,21 @@ export function requireClientSchema(store: Store) {
       "SCHEMA_UPGRADE_REQUIRED",
       "client access requires board schema v" +
         BOARD_CLIENT_SCHEMA_VERSION +
+        " (current v" +
+        version +
+        "); stop writers and run: " +
+        migrationCommand(store.path),
+    );
+  }
+}
+
+export function requireExternalAgentSchema(store: Store) {
+  const version = store.schemaVersion;
+  if (version < BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) {
+    throw new ContractError(
+      "SCHEMA_UPGRADE_REQUIRED",
+      "external agent gateway requires board schema v" +
+        BOARD_EXTERNAL_AGENT_SCHEMA_VERSION +
         " (current v" +
         version +
         "); stop writers and run: " +
@@ -341,11 +411,102 @@ function normalizeTopics(input: string[] | undefined, fallback: string[]): strin
   return [...new Set(list.map((t) => name(t)))];
 }
 
+const RESERVED_INVISIBLE_CODEPOINTS = new Set([
+  0x115f, // Hangul choseong filler
+  0x1160, // Hangul jungseong filler
+  0x3164, // Hangul filler
+  0xffa0, // halfwidth Hangul filler
+  0x13441, // Egyptian hieroglyph format control
+  0x13442,
+]);
+
+/**
+ * Fold a display name for reserved-marker detection:
+ * NFKC → drop Cf/M and listed fillers → drop whitespace → lower case → unify parens.
+ */
+export function foldDisplayNameForMarkerCheck(text: string): string {
+  const nfkc = text.normalize("NFKC");
+  let stripped = "";
+  for (const ch of nfkc) {
+    const cp = ch.codePointAt(0)!;
+    if (RESERVED_INVISIBLE_CODEPOINTS.has(cp)) continue;
+    if (/\p{Cf}/u.test(ch) || /\p{M}/u.test(ch)) continue;
+    stripped += ch;
+  }
+  return stripped
+    .replace(/\s+/gu, "")
+    .replace(/\p{Zs}/gu, "")
+    .toLowerCase()
+    .replace(/（/g, "(")
+    .replace(/）/g, ")");
+}
+
+function containsReservedIdentityMarker(text: string): boolean {
+  const folded = foldDisplayNameForMarkerCheck(text);
+  return folded.includes("(ext)") || folded.includes("(人类)");
+}
+
 function normalizeDisplayName(text: string, label: string): string {
   if (typeof text !== "string" || !text.trim() || text.length > 120 || /[\0\r\n]/.test(text)) {
     throw new ContractError("INVALID_CONTRACT", "invalid " + label);
   }
-  return text.trim();
+  const trimmed = text.trim();
+  if (containsReservedIdentityMarker(trimmed) || RESERVED_DISPLAY_SUFFIX_RE.test(trimmed)) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      label + " must not contain reserved identity markers",
+    );
+  }
+  return trimmed;
+}
+
+function normalizeLabels(input: string[]): string[] {
+  if (!Array.isArray(input) || !input.length || input.length > 16) {
+    throw new ContractError("INVALID_CONTRACT", "capability labels must be a non-empty list");
+  }
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== "string" || !raw.trim() || raw.length > 40 || /[\0\r\n]/.test(raw)) {
+      throw new ContractError("INVALID_CONTRACT", "invalid capability label");
+    }
+    if (containsReservedIdentityMarker(raw) || RESERVED_DISPLAY_SUFFIX_RE.test(raw)) {
+      throw new ContractError("INVALID_CONTRACT", "capability label must not contain reserved markers");
+    }
+    out.push(raw.trim());
+  }
+  return [...new Set(out)];
+}
+
+function toCredentialChannel(raw: string | null | undefined): "socket" | "network" {
+  return raw === "network" ? "network" : "socket";
+}
+
+function toClientMemberRecord(row: ClientMemberRow): ClientMemberRecord {
+  return {
+    project: row.project,
+    org: row.org,
+    employee: row.employee,
+    origin: row.origin,
+    capabilityLabels: JSON.parse(row.capability_labels) as string[],
+    read: JSON.parse(row.read_topics) as string[],
+    publish: JSON.parse(row.publish_topics) as string[],
+    webhookUrl: row.webhook_url,
+    webhookSecretRef: row.webhook_secret_ref,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** Server-side display label for members. External members get "(ext) · labels". */
+export function formatMemberDisplayName(
+  nameText: string,
+  origin: MemberOrigin,
+  labels: string[] = [],
+): string {
+  if (origin !== "external") return nameText;
+  const tag = labels.length ? " · " + labels.join(" · ") : "";
+  return nameText + " (ext)" + tag;
 }
 
 function parseScope(raw: string): MemberScope {
@@ -385,6 +546,8 @@ function toCredentialRecord(row: CredentialRow): CredentialRecord {
     createdAt: row.created_at,
     revokedAt: row.revoked_at,
     revokedReason: row.revoked_reason,
+    channel: toCredentialChannel(row.channel),
+    expiresAt: row.expires_at ?? null,
   };
 }
 
@@ -599,22 +762,81 @@ export class ClientRegistry {
           ? Math.max(0, Math.min(currentSeq, Math.trunc(options.initialCursor)))
           : currentSeq;
 
+      const channel = options.channel === "network" ? "network" : "socket";
+      let expiresAt: number | null = null;
+      if (channel === "network") {
+        requireExternalAgentSchema(this.store);
+        const ttlMs = options.ttlMs ?? NETWORK_CREDENTIAL_DEFAULT_TTL_MS;
+        if (
+          !Number.isSafeInteger(ttlMs) ||
+          ttlMs <= 0 ||
+          ttlMs > NETWORK_CREDENTIAL_MAX_TTL_MS
+        ) {
+          throw new ContractError("INVALID_CONTRACT", "invalid network credential ttlMs");
+        }
+        expiresAt = now + ttlMs;
+      }
+
       const cred = generateToken("nbc");
-      this.store.run(
-        `INSERT INTO client_credentials(
-          id, project, org, employee, session, token_hash, cursor_seq,
-          created_by, created_at, revoked_at, revoked_reason
-        ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)`,
-        cred.id,
-        this.project,
-        this.org,
-        row.employee,
-        session,
-        cred.hash,
-        cursorSeq,
-        this.host,
-        now,
-      );
+      if (this.store.schemaVersion >= BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) {
+        this.store.run(
+          `INSERT INTO client_credentials(
+            id, project, org, employee, session, token_hash, cursor_seq,
+            created_by, created_at, revoked_at, revoked_reason, expires_at, channel
+          ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)`,
+          cred.id,
+          this.project,
+          this.org,
+          row.employee,
+          session,
+          cred.hash,
+          cursorSeq,
+          this.host,
+          now,
+          expiresAt,
+          channel,
+        );
+        const existingMember = this.store.one<ClientMemberRow>(
+          "SELECT * FROM client_members WHERE project=? AND org=? AND employee=?",
+          this.project,
+          this.org,
+          row.employee,
+        );
+        if (!existingMember) {
+          const scope = parseScope(row.scope);
+          this.store.run(
+            `INSERT INTO client_members(
+              project, org, employee, origin, capability_labels, read_topics, publish_topics,
+              webhook_url, webhook_secret_ref, created_by, created_at, updated_at
+            ) VALUES (?,?,?,'internal',?,?,?,NULL,NULL,?,?,?)`,
+            this.project,
+            this.org,
+            row.employee,
+            JSON.stringify([]),
+            JSON.stringify(scope.read),
+            JSON.stringify(scope.publish),
+            this.host,
+            now,
+            now,
+          );
+        }
+      } else {
+        this.store.run(
+          `INSERT INTO client_credentials(
+            id, project, org, employee, session, token_hash, cursor_seq,
+            created_by, created_at, revoked_at, revoked_reason
+          ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)`,
+          cred.id,
+          this.project,
+          this.org,
+          row.employee,
+          session,
+          cred.hash,
+          cursorSeq,
+          this.host,
+          now,
+        );
+      }
       this.store.record("client.join", row.employee, cred.id, "invite=" + row.id);
 
       const credRow = this.store.one<CredentialRow>(
@@ -689,6 +911,14 @@ export class ClientRegistry {
     );
     if (profileRow && profileRow.paused_at !== null) {
       throw new ContractError("FORBIDDEN", "employee " + peer.employee + " is paused");
+    }
+
+    if (
+      this.store.schemaVersion >= BOARD_EXTERNAL_AGENT_SCHEMA_VERSION &&
+      row.expires_at != null &&
+      this.clock() >= row.expires_at
+    ) {
+      throw new ContractError("FORBIDDEN", "credential has expired");
     }
 
     return {
@@ -862,22 +1092,56 @@ export class ClientRegistry {
       const session = "cli_" + randomBytes(12).toString("hex");
       this.membership.reconnect(this.host, { employee, session });
 
+      let channel: "socket" | "network" = "socket";
+      let expiresAt: number | null = null;
+      if (this.store.schemaVersion >= BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) {
+        const prevChannelRow = this.store.one<{ channel: string | null; expires_at: number | null }>(
+          "SELECT channel, expires_at FROM client_credentials WHERE project=? AND org=? AND employee=? ORDER BY created_at DESC LIMIT 1",
+          this.project,
+          this.org,
+          employee,
+        );
+        channel = toCredentialChannel(prevChannelRow?.channel);
+        if (channel === "network") {
+          expiresAt = now + NETWORK_CREDENTIAL_DEFAULT_TTL_MS;
+        }
+      }
       const cred = generateToken("nbc");
-      this.store.run(
-        `INSERT INTO client_credentials(
-          id, project, org, employee, session, token_hash, cursor_seq,
-          created_by, created_at, revoked_at, revoked_reason
-        ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)`,
-        cred.id,
-        this.project,
-        this.org,
-        employee,
-        session,
-        cred.hash,
-        cursorSeq,
-        this.host,
-        now,
-      );
+      if (this.store.schemaVersion >= BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) {
+        this.store.run(
+          `INSERT INTO client_credentials(
+            id, project, org, employee, session, token_hash, cursor_seq,
+            created_by, created_at, revoked_at, revoked_reason, expires_at, channel
+          ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)`,
+          cred.id,
+          this.project,
+          this.org,
+          employee,
+          session,
+          cred.hash,
+          cursorSeq,
+          this.host,
+          now,
+          expiresAt,
+          channel,
+        );
+      } else {
+        this.store.run(
+          `INSERT INTO client_credentials(
+            id, project, org, employee, session, token_hash, cursor_seq,
+            created_by, created_at, revoked_at, revoked_reason
+          ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)`,
+          cred.id,
+          this.project,
+          this.org,
+          employee,
+          session,
+          cred.hash,
+          cursorSeq,
+          this.host,
+          now,
+        );
+      }
       this.store.record("client.credential_rotate", employee, cred.id, reason);
 
       const credRow = this.store.one<CredentialRow>(
@@ -1001,6 +1265,119 @@ export class ClientRegistry {
         auth.employee,
       )
       .map((r) => JSON.parse(r.spec) as Subscription);
+  }
+
+  /** Host-only: register an external member identity before inviting them. */
+  async registerExternalMember(
+    host: string,
+    input: RegisterExternalMemberInput,
+    options: { allowLoopbackWebhook?: boolean } = {},
+  ): Promise<ClientMemberRecord> {
+    this.requireHost(host);
+    requireExternalAgentSchema(this.store);
+    const employee = name(input.employee);
+    if (employee === this.host || employee === "operator") {
+      throw new ContractError("FORBIDDEN", "reserved employee id: " + employee);
+    }
+    const labels = normalizeLabels(input.labels);
+    const read = normalizeTopics(input.read, ["room"]);
+    const publish = normalizeTopics(input.publish, ["room"]);
+    let webhookUrl: string | null = null;
+    let webhookSecretRef: string | null = null;
+    if (input.webhookUrl !== undefined || input.webhookSecretRef !== undefined) {
+      if (!input.webhookUrl || !input.webhookSecretRef) {
+        throw new ContractError(
+          "INVALID_CONTRACT",
+          "webhook url and secretRef must be provided together",
+        );
+      }
+      const url = await assertSafeWebhookUrl(input.webhookUrl, {
+        allowLoopback: options.allowLoopbackWebhook === true,
+      });
+      webhookUrl = url.toString();
+      webhookSecretRef = validateSecretRef(input.webhookSecretRef);
+    }
+    const now = this.clock();
+    const row = this.store.write(() => {
+      const existing = this.store.one<ClientMemberRow>(
+        "SELECT * FROM client_members WHERE project=? AND org=? AND employee=?",
+        this.project,
+        this.org,
+        employee,
+      );
+      if (existing && existing.origin === "internal") {
+        throw new ContractError(
+          "STATE_CONFLICT",
+          "employee " + employee + " is already registered as internal",
+        );
+      }
+      if (existing) {
+        this.store.run(
+          `UPDATE client_members
+           SET origin='external', capability_labels=?, read_topics=?, publish_topics=?,
+               webhook_url=?, webhook_secret_ref=?, updated_at=?
+           WHERE project=? AND org=? AND employee=`,
+          JSON.stringify(labels),
+          JSON.stringify(read),
+          JSON.stringify(publish),
+          webhookUrl,
+          webhookSecretRef,
+          now,
+          this.project,
+          this.org,
+          employee,
+        );
+      } else {
+        this.store.run(
+          `INSERT INTO client_members(
+            project, org, employee, origin, capability_labels, read_topics, publish_topics,
+            webhook_url, webhook_secret_ref, created_by, created_at, updated_at
+          ) VALUES (?,?,?,'external',?,?,?,?,?,?,?,?)`,
+          this.project,
+          this.org,
+          employee,
+          JSON.stringify(labels),
+          JSON.stringify(read),
+          JSON.stringify(publish),
+          webhookUrl,
+          webhookSecretRef,
+          this.host,
+          now,
+          now,
+        );
+      }
+      this.store.record("client.member_register", employee, null, "external");
+      return this.store.one<ClientMemberRow>(
+        "SELECT * FROM client_members WHERE project=? AND org=? AND employee=?",
+        this.project,
+        this.org,
+        employee,
+      )!;
+    });
+    return toClientMemberRecord(row);
+  }
+
+  getMember(employeeInput: string): ClientMemberRecord | null {
+    if (this.store.schemaVersion < BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) return null;
+    const employee = name(employeeInput);
+    const row = this.store.one<ClientMemberRow>(
+      "SELECT * FROM client_members WHERE project=? AND org=? AND employee=?",
+      this.project,
+      this.org,
+      employee,
+    );
+    return row ? toClientMemberRecord(row) : null;
+  }
+
+  listMembers(): ClientMemberRecord[] {
+    if (this.store.schemaVersion < BOARD_EXTERNAL_AGENT_SCHEMA_VERSION) return [];
+    return this.store
+      .all<ClientMemberRow>(
+        "SELECT * FROM client_members WHERE project=? AND org=? ORDER BY employee ASC",
+        this.project,
+        this.org,
+      )
+      .map(toClientMemberRecord);
   }
 
   /**

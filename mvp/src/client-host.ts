@@ -14,35 +14,33 @@ import { randomBytes } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Board } from "./board";
-import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import type { Goals } from "./goals";
+import type { KnowledgeHandover } from "./handover";
 import type { Membership } from "./neo/membership";
-import * as router from "./router";
-import type { Filter, Result } from "./types";
+import type { Project } from "./project";
+import { ClientRegistry, type AuthenticatedClient } from "./client-auth";
 import {
   CLIENT_PROTOCOL_VERSION,
-  ClientRegistry,
-  type AuthenticatedClient,
-} from "./client-auth";
+  ClientProtocol,
+  MAX_FRAME_BYTES,
+  errorOf,
+  requireString,
+  type WireRequest,
+} from "./client-protocol";
 
-const MAX_LINE_BYTES = 64 * 1024;
-const FORBIDDEN_IDENTITY_KEYS = [
-  "author",
-  "employee",
-  "agent",
-  "session",
-  "role",
-  "read",
-  "publish",
-  "capabilities",
-];
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const LOCK_UN = 8;
+const PROBE_TIMEOUT_MS = 500;
 
 export interface ClientHostOptions {
   board: Board;
   membership: Membership;
   registry?: ClientRegistry;
   goals?: Goals;
+  knowledge?: KnowledgeHandover;
+  knowledgeProject?: Project;
   socketPath: string;
   pollIntervalMs?: number;
   /** Optional sanitized logger. Never receives tokens, invites, or raw request lines. */
@@ -67,114 +65,6 @@ interface Watcher {
   topic?: string;
   ack: boolean;
 }
-
-interface WireRequest {
-  v?: unknown;
-  id?: unknown;
-  op?: unknown;
-  token?: unknown;
-  [key: string]: unknown;
-}
-
-function errorOf(err: unknown): { code: string; message: string } {
-  if (err instanceof ContractError) {
-    return { code: err.code, message: err.message };
-  }
-  const message = err instanceof Error ? err.message : String(err);
-  if (message.includes("SCHEMA_UPGRADE_REQUIRED")) {
-    return { code: "SCHEMA_UPGRADE_REQUIRED", message };
-  }
-  if (message.includes("idempotency conflict")) {
-    return { code: "IDEMPOTENCY_CONFLICT", message };
-  }
-  if (message.includes("denied") || message.includes("FORBIDDEN")) {
-    return { code: "FORBIDDEN", message };
-  }
-  return { code: "ERROR", message };
-}
-
-function assertAllowedKeys(obj: Record<string, unknown>, allowed: string[]) {
-  for (const key of Object.keys(obj)) {
-    if (FORBIDDEN_IDENTITY_KEYS.includes(key)) {
-      throw new ContractError(
-        "FORBIDDEN",
-        "client request cannot supply identity or privilege field: " + key,
-      );
-    }
-    if (!allowed.includes(key)) {
-      throw new ContractError("INVALID_CONTRACT", "unexpected field: " + key);
-    }
-  }
-}
-
-function requireString(value: unknown, field: string, maxLen = 16384): string {
-  if (typeof value !== "string" || !value.length || value.length > maxLen || value.includes("\0")) {
-    throw new ContractError("INVALID_CONTRACT", "invalid " + field);
-  }
-  return value;
-}
-
-function requireKey(value: unknown, field = "key"): string {
-  const s = requireString(value, field, 160).trim();
-  if (!s) throw new ContractError("INVALID_CONTRACT", "invalid " + field);
-  return s;
-}
-
-function parseFilters(req: WireRequest): Filter[] {
-  if (Array.isArray(req.all)) {
-    if (!req.all.length || req.all.length > 16) {
-      throw new ContractError("INVALID_CONTRACT", "invalid subscription filters");
-    }
-    return req.all.map((item) => {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        throw new ContractError("INVALID_CONTRACT", "invalid filter");
-      }
-      const f = item as Record<string, unknown>;
-      for (const k of Object.keys(f)) {
-        if (!["topic", "type", "from"].includes(k)) {
-          throw new ContractError("INVALID_CONTRACT", "invalid filter field: " + k);
-        }
-      }
-      const out: Filter = {
-        topic: name(requireString(f.topic, "topic", 120)),
-        type: name(requireString(f.type, "type", 120)),
-      };
-      if (f.from !== undefined) out.from = name(requireString(f.from, "from", 120));
-      return out;
-    });
-  }
-  if (req.topic !== undefined && req.type !== undefined) {
-    const out: Filter = {
-      topic: name(requireString(req.topic, "topic", 120)),
-      type: name(requireString(req.type, "type", 120)),
-    };
-    if (req.from !== undefined) out.from = name(requireString(req.from, "from", 120));
-    return [out];
-  }
-  throw new ContractError("INVALID_CONTRACT", "subscription requires all[] or topic+type");
-}
-
-function parseArtifacts(value: unknown): Result["artifacts"] {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > 32) {
-    throw new ContractError("INVALID_CONTRACT", "invalid artifacts");
-  }
-  return value.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new ContractError("INVALID_CONTRACT", "invalid artifact");
-    }
-    const a = item as Record<string, unknown>;
-    return {
-      uri: requireString(a.uri, "artifact.uri", 512),
-      version: requireString(a.version, "artifact.version", 120),
-    };
-  });
-}
-
-const LOCK_EX = 2;
-const LOCK_NB = 4;
-const LOCK_UN = 8;
-const PROBE_TIMEOUT_MS = 500;
 
 let libcSymbols: {
   flock: (fd: number, op: number) => number;
@@ -202,6 +92,7 @@ export class ClientHost {
   readonly membership: Membership;
   readonly registry: ClientRegistry;
   readonly goals?: Goals;
+  readonly protocol: ClientProtocol;
   readonly socketPath: string;
   private readonly pollIntervalMs: number;
   private readonly log?: ClientHostOptions["log"];
@@ -221,6 +112,14 @@ export class ClientHost {
     this.membership = options.membership;
     this.registry = options.registry ?? new ClientRegistry(options.board, options.membership);
     this.goals = options.goals;
+    this.protocol = new ClientProtocol({
+      board: options.board,
+      membership: options.membership,
+      registry: this.registry,
+      goals: options.goals,
+      knowledge: options.knowledge,
+      knowledgeProject: options.knowledgeProject,
+    });
     this.socketPath = options.socketPath;
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
     this.log = options.log;
@@ -474,6 +373,7 @@ export class ClientHost {
     this.releaseLock();
   }
 
+
   /** Push any newly available events to active watchers, re-authenticating each watcher first. */
   flushWatchers() {
     for (const watcher of [...this.watchers]) {
@@ -522,7 +422,6 @@ export class ClientHost {
           message: info.message,
         });
         if (info.code === "FORBIDDEN") {
-          // The watched topic is no longer readable: stop this watcher instead of repeating the error.
           this.watchers.delete(watcher);
           watcher.socket.end();
         }
@@ -551,7 +450,6 @@ export class ClientHost {
         if (!buffer.includes("\n")) return;
         checkedSelfProbe = true;
         if (buffer === this.selfProbeToken + "\n") {
-          // Consume the token immediately; any later copy is an ordinary invalid request.
           this.selfProbeToken = null;
           this.onSelfProbe?.();
           socket.destroy();
@@ -560,7 +458,7 @@ export class ClientHost {
       } else {
         buffer += chunk;
       }
-      if (buffer.length > MAX_LINE_BYTES * 2) {
+      if (buffer.length > MAX_FRAME_BYTES * 2) {
         sendFrame(socket, {
           v: CLIENT_PROTOCOL_VERSION,
           id: null,
@@ -588,7 +486,16 @@ export class ClientHost {
         throw new ContractError("INVALID_CONTRACT", "request must be a JSON object");
       }
       req = parsed as WireRequest;
-    } catch {
+    } catch (err) {
+      if (err instanceof ContractError) {
+        sendFrame(socket, {
+          v: CLIENT_PROTOCOL_VERSION,
+          id: null,
+          ok: false,
+          error: { code: err.code, message: err.message },
+        });
+        return;
+      }
       sendFrame(socket, {
         v: CLIENT_PROTOCOL_VERSION,
         id: null,
@@ -611,306 +518,54 @@ export class ClientHost {
       }
 
       if (op === "join") {
-        assertAllowedKeys(req, ["v", "id", "op", "invite", "displayName", "initialCursor"]);
-        const invite = requireString(req.invite, "invite", 256);
-        const displayName =
-          req.displayName !== undefined ? requireString(req.displayName, "displayName", 120) : undefined;
-        const initialCursor =
-          req.initialCursor !== undefined
-            ? typeof req.initialCursor === "number"
-              ? req.initialCursor
-              : (() => {
-                  throw new ContractError("INVALID_CONTRACT", "invalid initialCursor");
-                })()
-            : undefined;
-        const res = this.registry.redeemInvite(invite, { displayName, initialCursor });
-        employee = res.member.employee;
+        const res = this.protocol.redeemJoin(req, { channel: "socket" });
+        employee = res.employee;
         this.log?.({ op, employee, ok: true });
-        sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: true, data: res });
+        sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: true, data: res.data });
         return;
       }
 
       const token = requireString(req.token, "token", 256);
       const auth = this.registry.authenticate(token);
       employee = auth.employee;
-      const data = this.dispatchAuthenticated(socket, auth, token, op, req, id);
+      const outcome = this.protocol.dispatchAuthenticated(auth, token, op, req, "socket");
       this.log?.({ op, employee, ok: true });
-      if (op !== "watch") {
-        sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: true, data });
-      }
-    } catch (err) {
-      const info = errorOf(err);
-      this.log?.({ op: op || "unknown", employee, ok: false, code: info.code });
-      sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: false, error: info });
-    }
-  }
-
-  private dispatchAuthenticated(
-    socket: Socket,
-    auth: AuthenticatedClient,
-    token: string,
-    op: string,
-    req: WireRequest,
-    id: string | null,
-  ): unknown {
-    switch (op) {
-      case "login": {
-        assertAllowedKeys(req, ["v", "id", "op", "token"]);
-        return {
-          project: auth.project,
-          org: auth.org,
-          employee: auth.employee,
-          role: auth.role,
-          generation: auth.generation,
-          name: auth.name,
-          read: auth.read,
-          publish: auth.publish,
-          cursor: auth.cursorSeq,
-          latestSeq: router.cursor(this.board.storeHandle()),
-        };
-      }
-      case "capabilities": {
-        assertAllowedKeys(req, ["v", "id", "op", "token"]);
-        return this.registry.capabilities(auth);
-      }
-      case "subscribe": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "name", "all", "topic", "type", "from"]);
-        const ruleName = name(requireString(req.name, "name", 120));
-        const all = parseFilters(req);
-        this.membership.assertRead(auth.peer, all.map((f) => f.topic));
-        this.board.subscribe({ agent: auth.employee, name: ruleName, all });
-        return { subscribed: ruleName, all };
-      }
-      case "unsubscribe": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "name"]);
-        const ruleName = name(requireString(req.name, "name", 120));
-        this.board.unsubscribe(auth.employee, ruleName);
-        return { unsubscribed: ruleName };
-      }
-      case "list": {
-        assertAllowedKeys(req, ["v", "id", "op", "token"]);
-        return { subscriptions: this.registry.listSubscriptions(auth) };
-      }
-      case "read": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "cursor", "limit", "topic", "ack"]);
-        const cursor = req.cursor !== undefined ? Number(req.cursor) : undefined;
-        const limit = req.limit !== undefined ? Number(req.limit) : undefined;
-        const topic = req.topic !== undefined ? requireString(req.topic, "topic", 120) : undefined;
-        const ack = req.ack === true;
-        return this.registry.readEvents(auth, { cursor, limit, topic, ack });
-      }
-      case "poll": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "cursor", "limit", "topic", "ack"]);
-        const cursor = req.cursor !== undefined ? Number(req.cursor) : undefined;
-        const limit = req.limit !== undefined ? Number(req.limit) : undefined;
-        const topic = req.topic !== undefined ? requireString(req.topic, "topic", 120) : undefined;
-        const ack = req.ack !== false;
-        const result = this.registry.readEvents(auth, { cursor, limit, topic, ack });
-        const backlog = this.registry.backlog(auth.employee)[0] ?? null;
-        return { ...result, backlog };
-      }
-      case "ack": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "cursor"]);
-        if (typeof req.cursor !== "number") {
-          throw new ContractError("INVALID_CONTRACT", "cursor must be a number");
-        }
-        return { cursor: this.registry.ackCursor(auth, req.cursor) };
-      }
-      case "watch": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "cursor", "topic", "ack"]);
-        const cursor =
-          req.cursor !== undefined
-            ? typeof req.cursor === "number" && Number.isSafeInteger(req.cursor) && req.cursor >= 0
-              ? req.cursor
-              : (() => {
-                  throw new ContractError("INVALID_CONTRACT", "invalid cursor");
-                })()
-            : auth.cursorSeq;
-        const topic = req.topic !== undefined ? name(requireString(req.topic, "topic", 120)) : undefined;
-        if (topic !== undefined) this.membership.assertRead(auth.peer, [topic]);
+      if (outcome.kind === "watch") {
         const watcher: Watcher = {
           socket,
-          token,
-          employee: auth.employee,
-          credentialId: auth.credentialId,
-          cursor,
-          topic,
-          ack: req.ack !== false,
+          token: outcome.token,
+          employee: outcome.employee,
+          credentialId: outcome.credentialId,
+          cursor: outcome.cursor,
+          topic: outcome.topic,
+          ack: outcome.ack,
         };
         this.watchers.add(watcher);
         sendFrame(socket, {
           v: CLIENT_PROTOCOL_VERSION,
           id,
           ok: true,
-          data: { watching: true, cursor },
+          data: { watching: true, cursor: outcome.cursor },
         });
         this.flushWatchers();
-        return null;
+        return;
       }
-      case "publish": {
-        assertAllowedKeys(req, [
-          "v",
-          "id",
-          "op",
-          "token",
-          "topic",
-          "type",
-          "summary",
-          "key",
-          "previousId",
-          "goal",
-          "artifacts",
-        ]);
-        const topic = name(requireString(req.topic, "topic", 120));
-        const type = name(requireString(req.type, "type", 120));
-        const summary = requireString(req.summary, "summary", 16384);
-        const key = requireKey(req.key);
-        const previousId =
-          req.previousId !== undefined ? requireString(req.previousId, "previousId", 128) : undefined;
-        const goal = req.goal !== undefined ? requireString(req.goal, "goal", 128) : undefined;
-        const artifacts = parseArtifacts(req.artifacts);
-        this.membership.assertPublish(auth.peer, topic);
-        const fact = this.board.publish(
-          auth.employee,
-          { topic, type, summary, ...(artifacts ? { artifacts } : {}) },
-          key,
-          previousId,
-          goal,
-        );
-        const seqRow = this.board
-          .storeHandle()
-          .one<{ seq: number }>("SELECT seq FROM events WHERE project=? AND id=?", auth.project, fact.id);
-        this.flushWatchers();
-        return { fact, seq: seqRow?.seq ?? router.cursor(this.board.storeHandle()) };
-      }
-      case "reply": {
-        assertAllowedKeys(req, [
-          "v",
-          "id",
-          "op",
-          "token",
-          "parent",
-          "topic",
-          "type",
-          "summary",
-          "key",
-          "artifacts",
-        ]);
-        const parentId = requireString(req.parent, "parent", 128);
-        const parent = this.board.facts(auth.employee).find((f) => f.id === parentId);
-        if (!parent) {
-          throw new ContractError("FORBIDDEN", "parent event is not accessible in project " + auth.project);
-        }
-        const topic =
-          req.topic !== undefined ? name(requireString(req.topic, "topic", 120)) : parent.topic;
-        const type =
-          req.type !== undefined ? name(requireString(req.type, "type", 120)) : parent.type;
-        const summary = requireString(req.summary, "summary", 16384);
-        const key = requireKey(req.key);
-        const artifacts = parseArtifacts(req.artifacts);
-        this.membership.assertPublish(auth.peer, topic);
-        const fact = this.board.reply(
-          auth.employee,
-          parent.id,
-          { topic, type, summary, ...(artifacts ? { artifacts } : {}) },
-          key,
-        );
-        const seqRow = this.board
-          .storeHandle()
-          .one<{ seq: number }>("SELECT seq FROM events WHERE project=? AND id=?", auth.project, fact.id);
-        this.flushWatchers();
-        return { fact, seq: seqRow?.seq ?? router.cursor(this.board.storeHandle()) };
-      }
-      case "claim": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "goal", "task", "key"]);
-        if (!this.goals) throw new ContractError("INVALID_CONTRACT", "goals not attached to host");
-        const goal = name(requireString(req.goal, "goal", 120));
-        const task = name(requireString(req.task, "task", 120));
-        const key = requireKey(req.key ?? crypto.randomUUID());
-        const result = this.goals.command(auth.employee, `CLAIM ${goal} ${task}`, key);
-        const leaseToken = /token=(\S+)/.exec(result)?.[1] ?? null;
-        return { result, leaseToken };
-      }
-      case "start":
-      case "renew":
-      case "release": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "goal", "task", "leaseToken", "key"]);
-        if (!this.goals) throw new ContractError("INVALID_CONTRACT", "goals not attached to host");
-        const goal = name(requireString(req.goal, "goal", 120));
-        const task = name(requireString(req.task, "task", 120));
-        const leaseToken = requireString(req.leaseToken, "leaseToken", 160);
-        const key = requireKey(req.key ?? crypto.randomUUID());
-        const verb = op.toUpperCase();
-        const result = this.goals.command(
-          auth.employee,
-          `${verb} ${goal} ${task} ${leaseToken}`,
-          key,
-        );
-        return { result };
-      }
-      case "submit": {
-        assertAllowedKeys(req, [
-          "v",
-          "id",
-          "op",
-          "token",
-          "goal",
-          "task",
-          "leaseToken",
-          "artifact",
-          "key",
-        ]);
-        if (!this.goals) throw new ContractError("INVALID_CONTRACT", "goals not attached to host");
-        const goal = name(requireString(req.goal, "goal", 120));
-        const task = name(requireString(req.task, "task", 120));
-        const leaseToken = requireString(req.leaseToken, "leaseToken", 160);
-        const artifact = requireString(req.artifact, "artifact", 16384);
-        const key = requireKey(req.key);
-        const result = this.goals.command(
-          auth.employee,
-          `SUBMIT ${goal} ${task} ${leaseToken} ${artifact}`,
-          key,
-        );
-        return { result };
-      }
-      case "status": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "goal", "task"]);
-        if (!this.goals) throw new ContractError("INVALID_CONTRACT", "goals not attached to host");
-        const goal = req.goal !== undefined ? name(requireString(req.goal, "goal", 120)) : undefined;
-        const task = req.task !== undefined ? name(requireString(req.task, "task", 120)) : undefined;
-        return { status: this.goals.status(goal, task) };
-      }
-      case "history": {
-        assertAllowedKeys(req, ["v", "id", "op", "token", "goal", "task", "version"]);
-        if (!this.goals) throw new ContractError("INVALID_CONTRACT", "goals not attached to host");
-        const goal = name(requireString(req.goal, "goal", 120));
-        const task = name(requireString(req.task, "task", 120));
-        const version =
-          req.version !== undefined ? " " + name(requireString(req.version, "version", 120)) : "";
-        const result = this.goals.command(
-          auth.employee,
-          `HISTORY ${goal} ${task}${version}`,
-          crypto.randomUUID(),
-        );
-        return { history: result };
-      }
-      case "backlog": {
-        assertAllowedKeys(req, ["v", "id", "op", "token"]);
-        return { backlog: this.registry.backlog(auth.employee) };
-      }
-      case "leave": {
-        assertAllowedKeys(req, ["v", "id", "op", "token"]);
-        const res = this.registry.leave(token);
+      if (outcome.kind === "leave") {
         for (const w of [...this.watchers]) {
-          if (w.credentialId === auth.credentialId) {
+          if (w.credentialId === outcome.data.credentialId) {
             this.watchers.delete(w);
             if (w.socket !== socket) w.socket.end();
           }
         }
-        return { left: true, ...res };
+        sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: true, data: outcome.data });
+        return;
       }
-      default:
-        throw new ContractError("INVALID_CONTRACT", "unknown op: " + op);
+      if (op === "publish" || op === "reply") this.flushWatchers();
+      sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: true, data: outcome.data });
+    } catch (err) {
+      const info = errorOf(err);
+      this.log?.({ op: op || "unknown", employee, ok: false, code: info.code });
+      sendFrame(socket, { v: CLIENT_PROTOCOL_VERSION, id, ok: false, error: info });
     }
   }
 }

@@ -59,6 +59,8 @@ type Member = {
   count: number;
   latest: number;
   types: { type: string; count: number }[];
+  origin?: "external" | "internal";
+  capabilityLabels?: string[];
 };
 type Delivery = {
   total: number;
@@ -178,7 +180,15 @@ function normalize(data: Data): Base {
   const k = maxTs > 0 && maxTs < MS_FLOOR ? 1000 : 1;
 
   const names = new Map<string, string>();
-  for (const a of data.agents) names.set(a.agent, a.name);
+  for (const a of data.agents) {
+    const label =
+      a.origin === "external"
+        ? a.name +
+          " (ext)" +
+          (a.capabilityLabels?.length ? " · " + a.capabilityLabels.join(" · ") : "")
+        : a.name;
+    names.set(a.agent, label);
+  }
 
   return {
     project: data.project,
