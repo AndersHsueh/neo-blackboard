@@ -214,6 +214,7 @@ function App() {
     if (!res.ok) {
       if (res.kind === "unauthenticated") setAuthState({ kind: "unauthenticated", loginUrl: res.loginUrl });
       else if (res.kind === "disabled") setAuthState({ kind: "disabled" });
+      else if (res.kind === "forbidden") setReload((n) => n + 1);
     }
     return res;
   };
@@ -725,6 +726,7 @@ function Shell({
                   {tr("回复 {0}", name(facts.find((x) => x.id === p)?.author || ""))}
                 </button>
               ))}
+            {full && <WebPostRecipients f={f} />}
             {full ? (
               <>
                 <Body f={f} />
@@ -734,7 +736,7 @@ function Shell({
                 </button>
               </>
             ) : (
-              <button className="excerpt" onClick={() => O(f)}>
+              <button className={f.webPost || f.provenance?.contentMode === "plain-text" ? "excerpt excerpt-plain" : "excerpt"} onClick={() => O(f)}>
                 {preview(f)}
               </button>
             )}
@@ -1234,6 +1236,7 @@ function Shell({
               {name(detail.author)} · {topic(detail)} · v{detail.version} ·{" "}
               {new Date(detail.createdAt).toLocaleString(locale)}
             </p>
+            <WebPostRecipients f={detail} />
             <Body f={detail} />
             {facts
               .filter((f) => f.id === detail.previousId)
@@ -1290,9 +1293,31 @@ function Shell({
     </>
   );
 }
+export function WebPostRecipients({ f }: { f: Fact }) {
+  const post = f.webPost;
+  if (!post) return null;
+  const mentions = post.mentions ?? [];
+  const names = mentions.map((m) => m.displayLabel).join("、");
+  let text: string;
+  if (post.targetSource === "none") {
+    text = tr("未定向 @ 成员");
+  } else if (post.targetSource === "default_admins" && post.kind === "approval") {
+    text = tr("默认管理员：{0}", names);
+  } else if (post.targetSource === "mentions" && mentions.length > 0) {
+    text = tr("定向接收者：{0}", names);
+  } else {
+    return null;
+  }
+  return <div className="post-recipients">{text}</div>;
+}
+
+export function WebPostBody({ f }: { f: Fact }) {
+  return <div className="body body-plain">{f.summary}</div>;
+}
+
 function Body({ f }: { f: Fact }) {
   if (f.webPost || f.provenance?.contentMode === "plain-text") {
-    return <div className="body body-plain">{f.summary}</div>;
+    return <WebPostBody f={f} />;
   }
   try {
     if (/^[\[{]/.test(f.summary)) return <pre>{JSON.stringify(JSON.parse(f.summary), null, 2)}</pre>;

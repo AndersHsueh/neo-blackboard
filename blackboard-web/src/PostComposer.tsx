@@ -357,6 +357,7 @@ export function PostComposer({
           break;
         case "forbidden":
           setConfirmOpen(false);
+          setErrorText(tr("没有发帖权限，草稿已保留。"));
           onForbidden();
           break;
         case "csrf_rejected":

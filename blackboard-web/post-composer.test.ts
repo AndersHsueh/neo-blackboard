@@ -252,13 +252,17 @@ describe("fetchPostContext & createPost API", () => {
   test("createPost sends exact headers and allowed body fields only, handles all §4.4 error codes", async () => {
     let seenHeaders: Record<string, string> = {};
     let seenBody: Record<string, unknown> = {};
-    const sampleFact: Fact = {
+    const sampleFact: Fact & { project: string; depth: number; provenance: NonNullable<Fact["provenance"]>; webPost: NonNullable<Fact["webPost"]> } = {
       id: "fact-1",
       topic: "room",
       type: "webpost.discussion",
       summary: "hello",
       author: "human-1",
       workflow: "",
+      project: "alpha",
+      depth: 0,
+      provenance: { source: "web-human", contentMode: "plain-text", neutralized: false },
+      webPost: { kind: "discussion", targetSource: "none", mentions: [] },
       parents: [],
       version: 1,
       createdAt: 1798848000000,

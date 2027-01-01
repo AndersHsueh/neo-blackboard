@@ -1,5 +1,5 @@
 import { parseRetryAfter, type PostContext } from "./post-logic";
-import type { Agent, Fact, PostKind, Source } from "./types";
+import type { Agent, CreatedWebPost, Fact, PostKind, Source } from "./types";
 
 export type Me = {
   memberId: string;
@@ -325,7 +325,7 @@ export type CreatePostInput = {
 };
 
 export type CreatePostResult =
-  | { ok: true; created: boolean; post: Fact }
+  | { ok: true; created: boolean; post: CreatedWebPost }
   | { ok: false; kind: "unauthenticated"; loginUrl: string }
   | { ok: false; kind: "disabled" }
   | { ok: false; kind: "csrf_rejected" }
@@ -376,7 +376,7 @@ export async function createPost(
     });
     const body = await readJsonSafe(response);
     if (response.status === 201 || response.status === 200) {
-      const data = body as { created: boolean; post: Fact };
+      const data = body as { created: boolean; post: CreatedWebPost };
       return { ok: true, created: Boolean(data.created), post: data.post };
     }
     const authFailure = classifyResponse(response.status, body);

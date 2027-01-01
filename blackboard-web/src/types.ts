@@ -5,6 +5,8 @@ export type Fact = {
   summary: string;
   author: string;
   workflow: string;
+  project?: string;
+  depth?: number;
   parents: string[];
   previousId?: string;
   version: number;
@@ -25,6 +27,14 @@ export type WebPost = {
   kind: PostKind;
   targetSource: "mentions" | "default_admins" | "none";
   mentions: WebPostMention[];
+};
+/** Post returned by POST /api/posts; summary contains the original human-readable text. */
+export type CreatedWebPost = Fact & {
+  workflow: string;
+  project: string;
+  depth: number;
+  provenance: { source: string; contentMode: string; neutralized: boolean };
+  webPost: WebPost;
 };
 export type Job = {
   id: string;

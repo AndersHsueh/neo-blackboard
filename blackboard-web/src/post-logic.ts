@@ -151,8 +151,8 @@ export function mergeLocalFacts(
 }
 
 export function isMentioningMe(fact: Fact, memberId: string | null): "approval" | "mention" | null {
-  if (!memberId || !fact.webPost) return null;
-  const hit = fact.webPost.mentions.some((m) => m.id === memberId);
+  if (!memberId || !fact.webPost || fact.webPost.targetSource === "none") return null;
+  const hit = (fact.webPost.mentions ?? []).some((m) => m.id === memberId);
   if (!hit) return null;
   return fact.webPost.kind === "approval" ? "approval" : "mention";
 }

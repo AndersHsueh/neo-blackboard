@@ -510,5 +510,12 @@ export const messages = {
   提到了你: ["Mentioned you", "あなたにメンション"],
   待你审批: ["Awaiting your approval", "承認待ち"],
   已失效: ["Unavailable", "無効"],
+  "没有发帖权限，草稿已保留。": [
+    "You do not have permission to post. Your draft was kept.",
+    "投稿する権限がありません。下書きは保持されています。",
+  ],
+  "未定向 @ 成员": ["No directed mentions", "宛先指定なし"],
+  "默认管理员：{0}": ["Default administrators: {0}", "既定の管理者：{0}"],
+  "定向接收者：{0}": ["Directed recipients: {0}", "指定された受信者：{0}"],
   "按 Ctrl/Cmd + Enter 快速发布": ["Press Ctrl/Cmd + Enter to post", "Ctrl/Cmd + Enter で送信"],
 } as const;

@@ -1722,6 +1722,15 @@ img.avatar-img {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.excerpt-plain {
+  white-space: pre-wrap;
+}
+.post-recipients {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 5px 0;
+  overflow-wrap: anywhere;
+}
 .post,
 .post .grow,
 .post .excerpt {
