@@ -708,6 +708,8 @@ test("9 (ext) display and reserved displayName rejected", async () => {
   });
   expect(formatMemberDisplayName("Steve", "external", ["决策"])).toBe("Steve (ext) · 决策");
   expect(formatMemberDisplayName("Neo", "internal")).toBe("Neo");
+  expect(formatMemberDisplayName("Anders Hsueh", "human")).toBe("Anders Hsueh (人类)");
+  expect(formatMemberDisplayName("board-main", "system")).toBe("board-main");
   const { token } = registry.createInvite("bridge", {
     employee: "steve",
     role: "lead",

@@ -26,6 +26,7 @@ import {
   Activity,
   Radio,
   CornerDownRight,
+  Plus,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
@@ -34,6 +35,23 @@ import { Trend } from "./Trend";
 import Analytics from "./Analytics";
 import Workflow from "./Workflow";
 import type { Source, Data, Fact } from "./types";
+import {
+  agentLabel,
+  boardView,
+  classifyBoardResponse,
+  classifyFetchError,
+  fetchMe,
+  logout,
+  readJsonSafe,
+  showReadOnly,
+  type FetchFailure,
+  type FetchMeResult,
+  type Me,
+} from "./api";
+import { useRoute, type Route } from "./route";
+import { UserMenu } from "./UserMenu";
+import { SettingsPage } from "./SettingsPage";
+import { NewProjectDialog } from "./NewProjectDialog";
 import "./style.css";
 const topic = (f: Fact) => (f.topic === "room" ? f.type : f.topic);
 const time = (at: number) => new Date(at).toLocaleTimeString(locale, { hour12: false });
@@ -79,17 +97,98 @@ function useDeployedVersion() {
   }, []);
   return version;
 }
+type AuthState =
+  | { kind: "ok" }
+  | { kind: "unauthenticated"; loginUrl: string }
+  | { kind: "disabled" };
+
+function AuthNotice({ state }: { state: Exclude<AuthState, { kind: "ok" }> }) {
+  return (
+    <div className="auth-screen">
+      <div className="auth-card">
+        <div className="auth-head">
+          <span className="auth-brand">
+            <Mark />
+            Blackboard
+          </span>
+          <LanguagePicker />
+        </div>
+        {state.kind === "unauthenticated" ? (
+          <>
+            <h1>{tr("重新登录")}</h1>
+            <p>{tr("登录状态已失效，请重新登录以继续查看白板。")}</p>
+            <a className="btn-primary auth-action" href={state.loginUrl}>
+              {tr("重新登录")}
+            </a>
+          </>
+        ) : (
+          <>
+            <h1>{tr("账号已停用")}</h1>
+            <p>{tr("你的账号已被停用，如需恢复请联系管理员。")}</p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Local view model only: lets the existing sidebar render when there is no readable board.
+const noBoard: Data = {
+  id: "",
+  project: "",
+  label: "",
+  revisions: [],
+  facts: [],
+  agents: [],
+  jobs: [],
+  usage: [],
+  goals: [],
+  rules: [],
+  arrivals: [],
+  audit: [],
+};
+
 function App() {
   useLanguage();
+  const { route, navigate } = useRoute();
   const [raw, D] = useState<Data>(),
     [sources, S] = useState<Source[]>([]),
     [id, I] = useState(""),
     [err, E] = useState<Message | "">(""),
     [pause, P] = useState(false),
-    [dark, T] = useState(localStorage.theme === "dark");
+    [dark, T] = useState(localStorage.theme === "dark"),
+    [me, setMe] = useState<Me | null>(null),
+    [meResult, setMeResult] = useState<FetchMeResult>(),
+    [forbidden, setForbidden] = useState(false),
+    [reload, setReload] = useState(0),
+    [authState, setAuthState] = useState<AuthState>({ kind: "ok" }),
+    [newProjectOpen, setNewProjectOpen] = useState(false),
+    [logoutBusy, setLogoutBusy] = useState(false),
+    [logoutError, setLogoutError] = useState("");
   const version = useDeployedVersion();
+
+  const handleAuthFailure = (failure: FetchFailure) => {
+    if (failure.kind === "unauthenticated" || failure.kind === "disabled") {
+      setAuthState(failure);
+    }
+  };
+
+  const loadMe = async () => {
+    const res = await fetchMe();
+    setMeResult(res);
+    if (res.ok) {
+      setMe(res.me);
+    } else if (res.failure.kind !== "legacy") {
+      handleAuthFailure(res.failure);
+    }
+  };
+
   useEffect(() => {
-    if (pause) return;
+    void loadMe();
+  }, []);
+
+  useEffect(() => {
+    if (pause || authState.kind !== "ok") return;
     let off = false,
       timer: number,
       etag = "";
@@ -100,21 +199,42 @@ function App() {
           headers: { "If-None-Match": etag },
           signal: ctrl.signal,
           cache: "no-store",
+          credentials: "same-origin",
         });
         if (off) return;
         if (r.status !== 304) {
-          if (!r.ok) throw Error();
-          const res = await r.json();
-          if (off) return;
-          etag = r.headers.get("etag") || "";
-          S(res.sources);
-          D(res.data);
-          if (res.data && !id) I(res.data.id);
-          if (!res.data && id) I("");
-          E(res.data ? "" : "尚未发现白板，请检查数据目录");
+          if (!r.ok) {
+            const body = await readJsonSafe(r);
+            if (off) return;
+            const failure = classifyBoardResponse(r.status, body);
+            if (failure.kind === "forbidden") {
+              D(undefined);
+              E("");
+              setForbidden(true);
+              return;
+            }
+            if (failure.kind === "unauthenticated" || failure.kind === "disabled") {
+              setAuthState(failure);
+              return;
+            }
+            E("连接中断，正在重试");
+          } else {
+            const res = await r.json();
+            if (off) return;
+            etag = r.headers.get("etag") || "";
+            setForbidden(false);
+            S(res.sources);
+            D(res.data);
+            if (res.data && !id) I(res.data.id);
+            if (!res.data && id) I("");
+            E(res.data ? "" : "尚未发现白板，请检查数据目录");
+          }
         } else if (id) E("");
-      } catch {
-        if (!off) E("连接中断，正在重试");
+      } catch (e) {
+        if (!off) {
+          classifyFetchError(e);
+          E("连接中断，正在重试");
+        }
       }
       if (!off) timer = window.setTimeout(refresh, 2000);
     }
@@ -124,37 +244,129 @@ function App() {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [id, pause]);
+  }, [id, pause, authState.kind, reload]);
+
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
     localStorage.theme = dark ? "dark" : "light";
   }, [dark]);
+
+  const handleLogout = async () => {
+    if (!me || logoutBusy) return;
+    setLogoutBusy(true);
+    setLogoutError("");
+    const res = await logout(me.csrfToken);
+    setLogoutBusy(false);
+    if (res.ok) {
+      window.location.assign(res.redirectTo);
+      return;
+    }
+    if (res.kind === "unauthenticated") {
+      setAuthState({ kind: "unauthenticated", loginUrl: res.loginUrl });
+      return;
+    }
+    if (res.kind === "disabled") {
+      setAuthState({ kind: "disabled" });
+      return;
+    }
+    if (res.kind === "csrf_rejected") {
+      setLogoutError(tr("安全校验失败，请刷新页面后重试。"));
+      return;
+    }
+    setLogoutError(tr("退出失败，请稍后重试。"));
+  };
+
   const data = useMemo(
     () =>
       raw && { ...raw, agents: raw.agents.map((a) => (a.system ? { ...a, name: tr("白板通知") } : a)) },
     [raw, locale],
   );
-  return data ? (
-    <Shell
-      key={data.id}
-      d={data}
-      sources={sources}
-      choose={(v) => {
-        D(undefined);
-        P(false);
-        I(v);
-      }}
-      error={err && tr(err)}
-      pause={pause}
-      toggle={() => P(!pause)}
-      theme={() => T(!dark)}
-      dark={dark}
-      version={version}
-    />
-  ) : (
-    <center>
-      <LanguagePicker /> {err ? tr(err) : tr("正在读取白板…")}
-    </center>
+
+  if (authState.kind !== "ok") {
+    return <AuthNotice state={authState} />;
+  }
+
+  const readOnly = showReadOnly(meResult);
+  const view = boardView(data, sources, forbidden, readOnly);
+  const unavailable = view === "empty" || view === "forbidden" ? view : undefined;
+
+  if (!data && !unavailable && route === "settings" && me) {
+    return (
+      <div className="wrap settings-standalone">
+        <header>
+          <h1>{tr("个人设置")}</h1>
+          <div className="tools">
+            <LanguagePicker />
+          </div>
+        </header>
+        <SettingsPage
+          me={me}
+          onUpdated={setMe}
+          onAuthFailure={handleAuthFailure}
+          onBack={() => navigate("/")}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {data || unavailable ? (
+        <Shell
+          key={data ? data.id : "no-board-" + unavailable}
+          d={data || noBoard}
+          unavailable={unavailable}
+          legacyReadOnly={readOnly}
+          sources={
+            unavailable === "forbidden"
+              ? (me
+                  ? me.projects.map((p) => ({ id: p.id, project: p.label, label: p.label }))
+                  : sources
+                ).filter((p) => p.id !== id)
+              : sources
+          }
+          choose={(v) => {
+            if (forbidden) {
+              E("");
+              setReload((n) => n + 1);
+            }
+            D(undefined);
+            setForbidden(false);
+            P(false);
+            I(v);
+          }}
+          error={err && !(unavailable === "empty" && err === "尚未发现白板，请检查数据目录") ? tr(err) : ""}
+          pause={pause}
+          toggle={() => P(!pause)}
+          theme={() => T(!dark)}
+          dark={dark}
+          version={version}
+          route={route}
+          navigate={navigate}
+          me={me}
+          onMeUpdated={setMe}
+          onAuthFailure={handleAuthFailure}
+          onLogout={handleLogout}
+          logoutBusy={logoutBusy}
+          logoutError={logoutError}
+          onOpenNewProject={() => setNewProjectOpen(true)}
+        />
+      ) : (
+        <center>
+          <LanguagePicker /> {err ? tr(err) : tr("正在读取白板…")}
+        </center>
+      )}
+      {newProjectOpen && me && (
+        <NewProjectDialog
+          csrfToken={me.csrfToken}
+          onClose={() => setNewProjectOpen(false)}
+          onCreated={() => {
+            void loadMe();
+          }}
+          onAuthFailure={handleAuthFailure}
+        />
+      )}
+    </>
   );
 }
 function Shell({
@@ -167,6 +379,17 @@ function Shell({
   theme,
   dark,
   version,
+  route,
+  navigate,
+  me,
+  onMeUpdated,
+  onAuthFailure,
+  onLogout,
+  logoutBusy,
+  logoutError,
+  onOpenNewProject,
+  unavailable,
+  legacyReadOnly,
 }: {
   d: Data;
   sources: Source[];
@@ -177,6 +400,17 @@ function Shell({
   theme: () => void;
   dark: boolean;
   version: string | null;
+  route: Route;
+  navigate: (to: "/" | "/settings") => void;
+  me: Me | null;
+  onMeUpdated: (next: Me) => void;
+  onAuthFailure: (failure: FetchFailure) => void;
+  onLogout: () => void;
+  logoutBusy: boolean;
+  logoutError: string;
+  onOpenNewProject: () => void;
+  unavailable?: "empty" | "forbidden";
+  legacyReadOnly: boolean;
 }) {
   const pages = [tr("项目概览"), tr("实时白板"), tr("工作进展"), tr("成员"), tr("运行统计")];
   const icons = [LayoutGrid, PanelsTopLeft, GitBranch, Users, ChartNoAxesColumn];
@@ -212,16 +446,20 @@ function Shell({
     [query, Q] = useState(""),
     [chosen, O] = useState<Fact>(),
     [saved, B] = useState(false),
-    [marks, K] = useState<string[]>(() => JSON.parse(localStorage["marks" + d.id] || "[]")),
+    [marks, K] = useState<string[]>(() => (unavailable ? [] : JSON.parse(localStorage["marks" + d.id] || "[]"))),
     [date, Z] = useState("");
   const { facts, jobs, agents, goals, usage } = d;
   const detail = facts.find((f) => f.id === chosen?.id);
   const expired = jobs.filter((j) => j.state === "running" && j.expires && j.expires < Date.now());
   const members = agents.filter((a) => !a.system);
   const topics = Array.from(new Set(facts.map(topic)));
-  const name = (id: string) => agents.find((a) => a.agent === id)?.name ?? id;
+  const name = (id: string) => {
+    const found = agents.find((a) => a.agent === id);
+    return found ? agentLabel(found) : id;
+  };
   const avatar = (id: string) => <Avatar index={members.findIndex((a) => a.agent === id) + 1} />;
   const go = (p: number, t = "", a = "", b = false) => {
+    if (route !== "board") navigate("/");
     G(p);
     R(false);
     M(false);
@@ -340,9 +578,10 @@ function Shell({
         </button>
         <label className="project">
           <FolderClosed size={18} />
-          <strong>{d.project}</strong>
+          <strong>{unavailable === "empty" ? tr("暂无项目") : unavailable === "forbidden" ? tr("切换项目") : d.project}</strong>
           <ChevronsUpDown size={16} />
           <select aria-label={tr("切换项目")} value={d.id} onChange={(e) => choose(e.target.value)}>
+            {unavailable && <option value="" disabled>{unavailable === "empty" ? tr("暂无项目") : tr("切换项目")}</option>}
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.label}
@@ -351,12 +590,25 @@ function Shell({
             ))}
           </select>
         </label>
+        {me && (
+          <button
+            type="button"
+            className="new-project-btn"
+            onClick={() => {
+              M(false);
+              onOpenNewProject();
+            }}
+          >
+            <Plus size={15} />
+            <span>{tr("新项目")}</span>
+          </button>
+        )}
         <nav>
           {pages.map((p, i) => {
             const Icon = icons[i];
             return (
               <button
-                className={page === i && !filter && !saved ? "selected" : ""}
+                className={route === "board" && page === i && !filter && !saved ? "selected" : ""}
                 key={p}
                 onClick={() => go(i)}
               >
@@ -368,14 +620,14 @@ function Shell({
           <hr />
           <small>{tr("白板主题")}</small>
           {topics.map((t) => (
-            <button className={filter === t ? "selected" : ""} key={t} onClick={() => go(1, t)}>
+            <button className={route === "board" && filter === t ? "selected" : ""} key={t} onClick={() => go(1, t)}>
               <Hash />
               <span>{t}</span>
               <em>{facts.filter((f) => topic(f) === t).length}</em>
             </button>
           ))}
           <hr />
-          <button className={saved ? "selected" : ""} onClick={() => go(1, "", "", true)}>
+          <button className={route === "board" && saved ? "selected" : ""} onClick={() => go(1, "", "", true)}>
             <Bookmark />
             {tr("我的收藏")}
             <em>{marks.length}</em>
@@ -383,12 +635,28 @@ function Shell({
         </nav>
         <LanguagePicker />
         <div className="foot">
-          <Radio size={18} />
-          {tr("本地只读")}
+          {legacyReadOnly && (
+            <>
+              <Radio size={18} />
+              {tr("只读")}
+            </>
+          )}
           <button className="icon" title={tr("切换主题")} onClick={theme}>
             {dark ? <Sun /> : <Moon />}
           </button>
         </div>
+        {me && (
+          <UserMenu
+            me={me}
+            onSettings={() => {
+              M(false);
+              navigate("/settings");
+            }}
+            onLogout={onLogout}
+            logoutBusy={logoutBusy}
+            logoutError={logoutError}
+          />
+        )}
       </aside>
       <main>
         <div className="wrap">
@@ -396,7 +664,7 @@ function Shell({
             <button aria-label={tr("打开菜单")} className="icon mobile" onClick={() => M(true)}>
               <Menu />
             </button>
-            <h1>{saved ? tr("我的收藏") : pages[page]}</h1>
+            <h1>{route === "settings" ? tr("个人设置") : unavailable === "forbidden" ? tr("无权访问") : unavailable === "empty" ? pages[0] : saved ? tr("我的收藏") : pages[page]}</h1>
             <div className="tools">
               <span className="dates">
                 {first && (
@@ -407,20 +675,46 @@ function Shell({
                   </>
                 )}
               </span>
-              <span className={"status " + (pause || error ? "off" : "")}>
+              <span
+                hidden={unavailable === "forbidden"}
+                className={"status " + (pause || error ? "off" : "")}
+              >
                 <i />
                 {error || (pause ? tr("已暂停") : tr("实时同步"))}
               </span>
               <button
                 className="icon border"
                 title={pause ? tr("继续同步") : tr("暂停同步")}
+                hidden={unavailable === "forbidden"}
                 onClick={toggle}
               >
                 {pause ? <Play /> : <Pause />}
               </button>
             </div>
           </header>
-          {page === 0 && (
+          {route === "board" && unavailable && (
+            <section className="board-empty">
+              <p>
+                {unavailable === "empty"
+                  ? tr("你还没有被授权任何项目，请联系管理员")
+                  : tr("无权访问此项目，请从侧栏切换到其他项目")}
+              </p>
+              {unavailable === "forbidden" && sources.length === 0 && (
+                <button type="button" className="btn-secondary" onClick={() => choose("")}>
+                  {tr("返回默认项目")}
+                </button>
+              )}
+            </section>
+          )}
+          {route === "settings" && me && (
+            <SettingsPage
+              me={me}
+              onUpdated={onMeUpdated}
+              onAuthFailure={onAuthFailure}
+              onBack={() => navigate("/")}
+            />
+          )}
+          {route === "board" && !unavailable && page === 0 && (
             <>
               <div className="metrics">
                 {[tr("白板条目"), tr("协作回复"), tr("成员数量"), tr("Token 用量")].map((l, i) => (
@@ -481,7 +775,7 @@ function Shell({
                         {avatar(a.agent)}
                         <div className="grow">
                           <div className="row">
-                            <strong>{a.name}</strong>
+                            <strong>{agentLabel(a)}</strong>
                             <span>{tr("{0} 条", a.n)}</span>
                           </div>
                           <div className="bar">
@@ -547,7 +841,7 @@ function Shell({
               </div>
             </>
           )}
-          {page === 1 && (
+          {route === "board" && !unavailable && page === 1 && (
             <section className="panel">
               <div className="filters">
                 <label>
@@ -568,7 +862,7 @@ function Shell({
                   <option value="">{tr("全部作者")}</option>
                   {agents.map((a) => (
                     <option value={a.agent} key={a.agent}>
-                      {a.name}
+                      {agentLabel(a)}
                     </option>
                   ))}
                 </select>
@@ -585,7 +879,7 @@ function Shell({
               {feed(filtered, true)}
             </section>
           )}
-          {page === 2 && (
+          {route === "board" && !unavailable && page === 2 && (
             <div className="stack">
               <Workflow data={d} open={O} />
               {d.revisions.length > 0 && (
@@ -617,7 +911,7 @@ function Shell({
               )}
             </div>
           )}
-          {page === 3 && (
+          {route === "board" && !unavailable && page === 3 && (
             <div className="stack">
               <section className="panel">
                 <h2>{tr("成员与订阅")}</h2>
@@ -630,13 +924,7 @@ function Shell({
                     <details key={a.agent}>
                       <summary>
                         {avatar(a.agent)}
-                        {a.origin === "external"
-                          ? a.name +
-                            " (ext)" +
-                            (a.capabilityLabels?.length
-                              ? " · " + a.capabilityLabels.join(" · ")
-                              : "")
-                          : a.name}{" "}
+                        {agentLabel(a)}{" "}
                         · {state[a.mode]}　{tr("发布 {0}", pub.length)} ·{" "}
                         {tr("待领取 {0}", mine.filter((j) => j.state === "ready").length)} ·{" "}
                         {tr("已领取 {0}", mine.filter((j) => j.state === "running").length)} ·{" "}
@@ -705,7 +993,7 @@ function Shell({
               </section>
             </div>
           )}
-          {page === 4 && <Analytics data={d} />}
+          {route === "board" && !unavailable && page === 4 && <Analytics data={d} />}
         </div>
       </main>
       {detail && (

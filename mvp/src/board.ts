@@ -18,6 +18,11 @@ import * as inbox from "./inbox";
 import * as notify from "./notify";
 import * as schedule from "./schedule";
 import * as external from "./external";
+import {
+  isValidNewProjectProof,
+  isNewProjectPayload,
+  parseNewProjectText,
+} from "./identity";
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
@@ -230,14 +235,52 @@ export class Board {
   }
   publish(agent: string, result: Result, key: string, previousId?: string, goal?: string) {
     if (typeof key !== "string" || !key.trim()) throw Error("invalid key");
+    if (isNewProjectPayload(result.topic, result.type, result.summary)) {
+      throw Error("FORBIDDEN: 只有已认证的人类成员可以发布 #新项目#");
+    }
     const event = this.s.write(() =>
       append(this.s, agent, result, "external:" + key, [], previousId, goal),
     );
     this.wake();
     return event;
   }
+  /** Verified human-only entry for publishing #新项目# facts (#25). */
+  publishNewProjectAsHuman(humanMemberId: string, result: Result, key: string, proof: symbol) {
+    if (!isValidNewProjectProof(proof)) {
+      throw Error("FORBIDDEN: 只有已认证的人类成员可以发布 #新项目#");
+    }
+    if (typeof key !== "string" || !key.trim()) throw Error("invalid key");
+    parseNewProjectText(result.summary);
+    const event = this.s.write(() => {
+      const existing = this.s.one<{ config: string }>(
+        "SELECT config FROM agents WHERE project=? AND agent=?",
+        this.project,
+        humanMemberId,
+      );
+      if (!existing) {
+        const g = normalizeGrant({
+          agent: humanMemberId,
+          read: [result.topic],
+          publish: [result.topic],
+        });
+        this.s.run(
+          "INSERT INTO agents(project,agent,mode,config) VALUES (?,?,'active',?)",
+          this.project,
+          g.agent,
+          JSON.stringify(g),
+        );
+        this.s.record("register", g.agent, null);
+      }
+      return append(this.s, humanMemberId, result, "external:" + key, [], undefined, undefined);
+    });
+    this.wake();
+    return event;
+  }
   reply(agent: string, parent: string, result: Result, key: string) {
     if (!key.trim()) throw Error("invalid key");
+    if (isNewProjectPayload(result.topic, result.type, result.summary)) {
+      throw Error("FORBIDDEN: 只有已认证的人类成员可以发布 #新项目#");
+    }
     const fact = supervision.respond(this.s, agent, parent, result, key);
     this.wake();
     return fact;

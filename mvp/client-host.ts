@@ -7,6 +7,7 @@ import { ClientRegistry, writeSecretFileStrict } from "./src/client-auth";
 import { ClientHost } from "./src/client-host";
 import { Goals } from "./src/goals";
 import { Membership } from "./src/neo/membership";
+import { IdentityStore, identityStorePath } from "./src/identity";
 
 const usage = `Neo Blackboard · 跨客户端宿主 CLI (#5)
 
@@ -18,6 +19,7 @@ const usage = `Neo Blackboard · 跨客户端宿主 CLI (#5)
   bun mvp/client-host.ts member-revoke --db FILE --project ID --org ORG --host ID --employee ID [--reason TEXT]
   bun mvp/client-host.ts backlog --db FILE --project ID --org ORG --host ID [--employee ID] [--json]
   bun mvp/client-host.ts member-register --db FILE --project ID --org ORG --host ID --employee ID --labels L1,L2 [--read T1,T2] [--publish T1,T2] [--webhook-url URL] [--webhook-secret-ref REF] [--allow-loopback-webhook]
+  bun mvp/client-host.ts project-create --db FILE --project ID --org ORG --host ID --topic TOPIC --number P0001 [--identity-db FILE]
 
 说明：
 - 白板必须已显式迁移至 schema v9，否则返回 SCHEMA_UPGRADE_REQUIRED。
@@ -58,6 +60,9 @@ async function main() {
       "webhook-url": { type: "string" },
       "webhook-secret-ref": { type: "string" },
       "allow-loopback-webhook": { type: "boolean" },
+      topic: { type: "string" },
+      number: { type: "string" },
+      "identity-db": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -160,6 +165,21 @@ async function main() {
         { allowLoopbackWebhook: values["allow-loopback-webhook"] === true },
       );
       console.log(JSON.stringify({ member }));
+      return;
+    }
+
+    if (command === "project-create") {
+      const idPath = values["identity-db"] ? resolve(values["identity-db"]) : identityStorePath(dbPath);
+      const idStore = IdentityStore.open(idPath, { boardPath: dbPath });
+      try {
+        const res = idStore.createOrGetNewProjectAsOperator(board, values.org, values.host, {
+          topic: values.topic,
+          projectNumber: values.number,
+        });
+        console.log(JSON.stringify(res));
+      } finally {
+        idStore.close();
+      }
       return;
     }
 

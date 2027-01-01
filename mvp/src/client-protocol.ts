@@ -4,6 +4,7 @@ import { ContractError } from "./contracts-v2";
 import type { Goals } from "./goals";
 import type { Membership } from "./neo/membership";
 import * as router from "./router";
+import { isNewProjectPayload } from "./identity";
 import type { Filter, Result } from "./types";
 import {
   CLIENT_PROTOCOL_VERSION,
@@ -336,6 +337,9 @@ export class ClientProtocol {
           req.previousId !== undefined ? requireString(req.previousId, "previousId", 128) : undefined;
         const goal = req.goal !== undefined ? requireString(req.goal, "goal", 128) : undefined;
         const artifacts = parseArtifacts(req.artifacts);
+        if (isNewProjectPayload(topic, type, summary)) {
+          throw new ContractError("FORBIDDEN", "只有已认证的人类成员可以发布 #新项目#");
+        }
         this.membership.assertPublish(auth.peer, topic);
         const fact = this.board.publish(
           auth.employee,
@@ -385,6 +389,9 @@ export class ClientProtocol {
         const summary = requireString(req.summary, "summary", 16384);
         const key = requireKey(req.key);
         const artifacts = parseArtifacts(req.artifacts);
+        if (isNewProjectPayload(topic, type, summary)) {
+          throw new ContractError("FORBIDDEN", "只有已认证的人类成员可以发布 #新项目#");
+        }
         this.membership.assertPublish(auth.peer, topic);
         const fact = this.board.reply(
           auth.employee,
