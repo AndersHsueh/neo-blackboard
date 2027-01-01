@@ -648,9 +648,11 @@ export class ExecHost {
       }
     }
     try {
-      if (board.hasCostLedger() && board.costSummary().paused) {
-        this.ensureHostAlertsGrant(board);
-        checkCostAlerts(board, { host: this.host });
+      if (board.hasCostLedger()) {
+        checkCostAlerts(board, {
+          host: this.host,
+          beforePublish: () => this.ensureHostAlertsGrant(board),
+        });
       }
     } catch {
       // Best-effort cost alert check; never interrupt exec-host loop.
@@ -1340,10 +1342,13 @@ export class ExecHost {
       const writeHeartbeat = () => {
         if (this.board) {
           try {
-            if (this.board.hasCostLedger() && this.board.costSummary().paused) {
-            this.ensureHostAlertsGrant(this.board);
-            checkCostAlerts(this.board, { host: this.host });
-          }
+            const board = this.board;
+            if (board.hasCostLedger()) {
+              checkCostAlerts(board, {
+                host: this.host,
+                beforePublish: () => this.ensureHostAlertsGrant(board),
+              });
+            }
           } catch {
             // Best-effort periodic G8 cost alert check.
           }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -967,7 +968,7 @@ describe("G8: cost exhausted & overrun critical urgent.cost alerts", () => {
     }
   });
 
-  test("12. ExecHost periodic scan emits urgent.cost critical alert automatically when ledger pauses", async () => {
+  test("12. ExecHost periodic scan emits urgent.cost critical alert automatically when cost reaches threshold", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nb-g8-exechost-"));
     const dbPath = join(dir, "board.sqlite");
     const actorRoot = join(dir, "actors");
@@ -981,7 +982,7 @@ describe("G8: cost exhausted & overrun critical urgent.cost alerts", () => {
     try {
       ledger.configure(
         makePolicy({
-          maxCalls: 1,
+          maxCalls: 2,
           maxCallMicroUSD: 10_000,
           feeLimitMicroUSD: 10_000,
           pricing: [{ provider: "minimax", model: "DeepSeek-Flash", input: 100, output: 100 }],
@@ -1025,6 +1026,236 @@ describe("G8: cost exhausted & overrun critical urgent.cost alerts", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  test("28. cost alerts fire independently of pause state once for each crossed threshold", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g8-threshold-"));
+    const dbPath = join(dir, "board.sqlite");
+    const board = new Board(dbPath, "proj-cost-threshold");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const ledger = CostLedger.create(costLedgerPath(dbPath), "proj-cost-threshold");
+    try {
+      ledger.configure(makePolicy({
+        maxCalls: 10,
+        maxCallMicroUSD: 10_000,
+        feeLimitMicroUSD: 20_000,
+        pricing: [{ provider: "minimax", model: "DeepSeek-Flash", input: 100, output: 100 }],
+      }));
+      board.attachCost(ledger);
+
+      // A manual pause below the threshold is not a cost-threshold alert.
+      board.costDecision("operator", "pause", { reason: "manual" });
+      expect(checkCostAlerts(board).emitted).toBe(false);
+      board.costDecision("operator", "resume", {});
+
+      const r1 = ledger.reserve({ agent: "maker", kind: "primary" });
+      if (!r1.ok) throw Error("reserve failed");
+      ledger.settle(r1.id, { promptTokens: 50, completionTokens: 50 });
+      expect(checkCostAlerts(board).emitted).toBe(false);
+
+      const r2 = ledger.reserve({ agent: "maker", kind: "primary" });
+      if (!r2.ok) throw Error("reserve failed");
+      ledger.settle(r2.id, { promptTokens: 50, completionTokens: 50 });
+      const clearLegacyPause = () => {
+        const db = new Database(costLedgerPath(dbPath));
+        try {
+          db.query("UPDATE cost_account SET paused=0,pause_reason=NULL WHERE project=?").run("proj-cost-threshold");
+        } finally {
+          db.close();
+        }
+      };
+      clearLegacyPause();
+      expect(board.costSummary().paused).toBe(false);
+      expect(board.costSummary().spentMicroUSD).toBe(20_000);
+
+      const first = checkCostAlerts(board);
+      expect(first.emitted).toBe(true);
+      expect(first.reason).toBe("exhausted");
+      expect(first.emittedCount).toBe(1);
+      expect(checkCostAlerts(board).emitted).toBe(false);
+
+      // Record additional usage as an informational ledger would, without relying on paused state.
+      const db = new Database(costLedgerPath(dbPath));
+      try {
+        db.query("UPDATE cost_entries SET actual_micro=actual_micro+5000 WHERE id=?").run(r2.id);
+        db.query("UPDATE cost_account SET call_limit=2 WHERE project=?").run("proj-cost-threshold");
+      } finally {
+        db.close();
+      }
+      const further = checkCostAlerts(board);
+      expect(further.emittedCount).toBe(2);
+      expect(checkCostAlerts(board).emitted).toBe(false);
+      expect(board.costSummary().paused).toBe(false);
+
+      const alerts = board.facts("host").filter((f) => f.topic === "alerts" && f.type === "urgent.cost");
+      expect(alerts).toHaveLength(3);
+      for (const name of ["fee-exhausted", "fee-overrun", "call-limit"]) {
+        expect(alerts.filter((f) => f.summary.includes("threshold=" + name + " "))).toHaveLength(1);
+      }
+      for (const alert of alerts) expect(defaultTier(alert)).toBe("critical");
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("29. exceeding cost threshold does not stop a running worker or prevent deployment, and emits an alert", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g8-continue-"));
+    chmodSync(dir, 0o700);
+    const project = "proj-cost-continue";
+    const dbPath = join(dir, "board.sqlite");
+    new Board(dbPath, project).close();
+    Board.migrate(dbPath, { to: 11 });
+    const board = new Board(dbPath, project);
+    const policy = makePolicy({
+      maxCalls: 10,
+      maxCallMicroUSD: 10_000,
+      feeLimitMicroUSD: 20_000,
+      pricing: [{ provider: "minimax", model: "DeepSeek-Flash", input: 100, output: 100 }],
+    });
+    const ledger = CostLedger.create(costLedgerPath(dbPath), project);
+    ledger.configure(policy);
+    board.attachCost(ledger);
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    board.register({ agent: "maker", read: ["alerts", "reports", "room"], publish: ["reports"] });
+    board.contracts.createOrganization({
+      v: 2, project, org: "org1", by: "host", roles: { maker: ["submit"] },
+    });
+    board.contracts.appoint({ v: 2, project, org: "org1", role: "maker", agent: "maker", by: "host" });
+
+    const siteDir = join(dir, "site");
+    const ws = join(dir, "ws");
+    mkdirSync(ws, { mode: 0o700 });
+    writeFileSync(join(ws, "index.html"), "<h1>Hello, world</h1>");
+    const standin = startModelStandin();
+    const settingsDir = join(dir, "settings");
+    writeStandinSettings(settingsDir, standin);
+    const policyFile = join(dir, "policy.json");
+    writeStandinPolicy(policyFile, standin);
+
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((r) => { releaseWorker = r; });
+    let started = 0;
+    let completed = 0;
+    let closed = 0;
+    const deployments: DeployDeliverableResult[] = [];
+    const roleConfig = {
+      systemPrompt: "maker",
+      subscriptions: [{ topic: "room", type: "task" }],
+      toolTier: "workspace" as const,
+      mode: "resident" as const,
+    };
+    const runtimeConfig: RuntimeConfig = {
+      org: "org1",
+      neoSource,
+      settingsDir,
+      policyFile,
+      policy,
+      workspaceRoot: join(dir, "workspaces"),
+      roles: { maker: roleConfig },
+      deploy: { dir: siteDir, allowedFiles: ["index.html"], maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+      limits: { scanIntervalMs: 50 },
+    };
+    const reviewProvider: DeliverableReviewsProvider = (ctx) => [{
+      verdict: "pass",
+      reviewer: "reviewer",
+      at: Date.now(),
+      deliverableHash: computeDeliverableHash(ctx.workspaceDir),
+    }];
+    const handler = createDeliverableHandler({ onResult: (r) => deployments.push(r) });
+    const eh = new ExecHost({
+      dbPath,
+      project,
+      host: "host",
+      actorRoot: join(dir, "actors"),
+      mode: "resident",
+      scanMs: 50,
+      runtimeConfig,
+      actorFactory: (ctx) => ({
+        async send() {
+          started++;
+          writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>");
+          await workerGate;
+          completed++;
+          return "done";
+        },
+        close() {
+          closed++;
+        },
+      }),
+      onDeliverable: handler,
+      getDeliverableReviews: reviewProvider,
+    });
+
+    const waitFor = async (condition: () => boolean) => {
+      const deadline = Date.now() + 10_000;
+      while (!condition()) {
+        if (Date.now() > deadline) throw Error("timed out waiting for cost integration state");
+        await Bun.sleep(30);
+      }
+    };
+    const alerts = () => board.history().filter((f) => f.topic === "alerts" && f.type === "urgent.cost");
+
+    try {
+      eh.start();
+      board.publish("host", { topic: "room", type: "task", summary: "first task" }, "first-task");
+      await waitFor(() => started === 1);
+      expect(alerts()).toHaveLength(0);
+
+      const reservation = ledger.reserve({ agent: "maker", kind: "primary" });
+      if (!reservation.ok) throw Error("reserve failed");
+      ledger.settle(reservation.id, { promptTokens: 100, completionTokens: 100 });
+      expect(board.costSummary().spentMicroUSD).toBeGreaterThanOrEqual(20_000);
+
+      await waitFor(() => alerts().length >= 2);
+      expect(alerts().some((f) => f.summary.includes("threshold=fee-exhausted"))).toBe(true);
+      expect(alerts().some((f) => f.summary.includes("threshold=call-overrun"))).toBe(true);
+      expect(closed).toBe(0);
+      expect(eh.registeredDynamicAgents()).toEqual(["maker"]);
+
+      releaseWorker();
+      await waitFor(() => deployments.length === 1);
+      expect(completed).toBe(1);
+      expect(deployments[0]!.ok).toBe(true);
+      expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+      expect(closed).toBe(0);
+
+      // The task handler itself continues to execute and deploy after the threshold.
+      // Legacy ledger restrictions on claiming new jobs remain outside OB4's alert module.
+      let subsequentTasks = 0;
+      const runtime = createRuntimeAgentHandler({
+        board, project, org: "org1", agent: "maker", role: "maker", roleConfig,
+        workspaceDir: ws, runtimeConfig, host: "host",
+        actor: {
+          async send() {
+            subsequentTasks++;
+            return "done again";
+          },
+          close() {},
+        },
+        onDeliverable: handler,
+        getDeliverableReviews: reviewProvider,
+      });
+      const task = board.history().find((f) => f.topic === "room" && f.type === "task")!;
+      const result = await runtime(
+        { id: "subsequent-task", project, agent: "maker", workflow: task.workflow, inputs: [task], attempt: 1 },
+        new AbortController().signal,
+        makeTurnContext(),
+      );
+      expect(result?.type).toBe("result");
+      expect(subsequentTasks).toBe(1);
+      expect(deployments).toHaveLength(2);
+      expect(deployments[1]!.ok).toBe(true);
+      expect(alerts()).toHaveLength(2);
+    } finally {
+      releaseWorker();
+      await eh.stop();
+      standin.stop();
+      board.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+
 });
 
 describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + startModelStandin", () => {

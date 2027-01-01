@@ -1,9 +1,12 @@
-// G8: Cost exhaustion / overrun critical alert publisher (alerts / urgent.cost).
+// G8: Informational cost alert publisher (alerts / urgent.cost).
+// Alerts never pause workers, block tasks, or prevent deployment.
 import type { Board } from "./board";
 
 export interface CostAlertCheckOptions {
   /** Publisher identity on the board (default: "host"). */
   host?: string;
+  /** Prepare the host's alert publishing grant immediately before publishing. */
+  beforePublish?: () => void;
 }
 
 export interface CostAlertEmitResult {
@@ -11,12 +14,14 @@ export interface CostAlertEmitResult {
   reason?: "exhausted" | "overrun";
   dedupKey?: string;
   factId?: string;
+  emittedCount?: number;
 }
 
 /**
  * Inspect the project's cost ledger (read-only) and emit a critical 'urgent.cost'
- * fact on the 'alerts' topic when paused due to 'exhausted' or 'overrun'.
- * Deduplicates once per pause cycle so repeated scans or rejected claims never spam.
+ * fact whenever actual spending or call count reaches a reporting threshold.
+ * Independent of whether the ledger is paused. Each threshold emits once per cycle;
+ * a new cycle starts after an operator top-up or resume.
  */
 export function checkCostAlerts(
   board: Board,
@@ -24,65 +29,108 @@ export function checkCostAlerts(
 ): CostAlertEmitResult {
   if (!board.hasCostLedger()) return { emitted: false };
   const summary = board.costSummary();
-  if (!summary.paused) return { emitted: false };
-
-  // Determine pause reason: prefer account.pause_reason, fall back to latest exhausted/overrun alert.
-  const latestAlert = [...summary.alerts]
+  const lastCycle = [...summary.decisions]
     .reverse()
-    .find((a) => a.kind === "exhausted" || a.kind === "overrun");
-  const rawReason = summary.pauseReason ?? latestAlert?.kind ?? null;
-  if (rawReason !== "exhausted" && rawReason !== "overrun") {
-    return { emitted: false };
+    .find((d) => d.action === "topup" || d.action === "resume");
+  const cycle = lastCycle ? String(lastCycle.id) : "0";
+
+  const thresholds: {
+    name: "fee-exhausted" | "fee-overrun" | "call-limit" | "call-overrun";
+    reason: "exhausted" | "overrun";
+    threshold: number;
+    cycle: string;
+  }[] = [];
+
+  if (summary.spentMicroUSD >= summary.feeLimitMicroUSD) {
+    thresholds.push({
+      name: "fee-exhausted",
+      reason: "exhausted",
+      threshold: summary.feeLimitMicroUSD,
+      cycle,
+    });
   }
-  const reason: "exhausted" | "overrun" = rawReason;
+  if (summary.spentMicroUSD > summary.feeLimitMicroUSD) {
+    thresholds.push({
+      name: "fee-overrun",
+      reason: "overrun",
+      threshold: summary.feeLimitMicroUSD,
+      cycle,
+    });
+  }
+  if (summary.callsUsed >= summary.callLimit) {
+    thresholds.push({
+      name: "call-limit",
+      reason: "exhausted",
+      threshold: summary.callLimit,
+      cycle,
+    });
+  }
 
-  // Match the alert row that initiated this pause cycle for a stable per-cycle dedup key.
-  const matchingAlert =
-    [...summary.alerts].reverse().find((a) => a.kind === reason) ?? latestAlert;
-  const pausedAt = matchingAlert?.at ?? 0;
-  const cycleToken = matchingAlert ? matchingAlert.id + ":" + matchingAlert.at : "0";
-  const dedupKey = "cost-paused:" + reason + ":" + cycleToken;
-
-  if (!board.noticeOnce(dedupKey)) {
-    return { emitted: false, reason, dedupKey };
+  // Preserve single-call reservation overrun alerts recorded by the existing ledger.
+  const latestCallOverrun = [...summary.alerts]
+    .reverse()
+    .find((a) => a.kind === "overrun" && a.detail === "settled cost exceeded its reservation");
+  if (latestCallOverrun && (!lastCycle || latestCallOverrun.at >= lastCycle.at)) {
+    thresholds.push({
+      name: "call-overrun",
+      reason: "overrun",
+      // Use the cycle rather than each ledger alert so repeated overruns are deduplicated.
+      threshold: summary.policy.maxCallMicroUSD,
+      cycle,
+    });
   }
 
   const publisher = options.host ?? "host";
-  const payload = {
-    project: summary.project,
-    reason,
-    spentMicroUSD: summary.spentMicroUSD,
-    feeLimitMicroUSD: summary.feeLimitMicroUSD,
-    callsUsed: summary.callsUsed,
-    callLimit: summary.callLimit,
-    pausedAt,
-  };
-  const summaryText =
-    "费用告警 [" +
-    reason +
-    "] project=" +
-    summary.project +
-    " spent=" +
-    summary.spentMicroUSD +
-    "/" +
-    summary.feeLimitMicroUSD +
-    " microUSD calls=" +
-    summary.callsUsed +
-    "/" +
-    summary.callLimit +
-    " pausedAt=" +
-    pausedAt +
-    " " +
-    JSON.stringify(payload);
+  let result: CostAlertEmitResult = { emitted: false };
+  let emittedCount = 0;
+  let prepared = false;
 
-  const fact = board.publish(
-    publisher,
-    {
-      topic: "alerts",
-      type: "urgent.cost",
-      summary: summaryText,
-    },
-    dedupKey,
-  );
-  return { emitted: true, reason, dedupKey, factId: fact.id };
+  for (const item of thresholds) {
+    const dedupKey = "cost-threshold:" + item.name + ":" + item.cycle;
+    if (!board.noticeOnce(dedupKey)) {
+      if (!result.emitted) result = { emitted: false, reason: item.reason, dedupKey };
+      continue;
+    }
+    if (!prepared) {
+      options.beforePublish?.();
+      prepared = true;
+    }
+    const payload = {
+      project: summary.project,
+      reason: item.reason,
+      threshold: item.name,
+      thresholdValue: item.threshold,
+      spentMicroUSD: summary.spentMicroUSD,
+      feeLimitMicroUSD: summary.feeLimitMicroUSD,
+      callsUsed: summary.callsUsed,
+      callLimit: summary.callLimit,
+      informational: true,
+    };
+    const summaryText =
+      "费用告警 [" +
+      item.reason +
+      "] threshold=" +
+      item.name +
+      " project=" +
+      summary.project +
+      " spent=" +
+      summary.spentMicroUSD +
+      "/" +
+      summary.feeLimitMicroUSD +
+      " microUSD calls=" +
+      summary.callsUsed +
+      "/" +
+      summary.callLimit +
+      " " +
+      JSON.stringify(payload);
+
+    const fact = board.publish(
+      publisher,
+      { topic: "alerts", type: "urgent.cost", summary: summaryText },
+      dedupKey,
+    );
+    emittedCount++;
+    result = { emitted: true, reason: item.reason, dedupKey, factId: fact.id };
+  }
+  return emittedCount ? { ...result, emittedCount } : result;
 }
