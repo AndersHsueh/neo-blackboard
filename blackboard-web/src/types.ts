@@ -11,6 +11,20 @@ export type Fact = {
   createdAt: number;
   goal?: string;
   routed: number;
+  provenance?: { source: string; contentMode: string; neutralized: boolean };
+  webPost?: WebPost;
+};
+export type PostKind = "discussion" | "task" | "approval";
+export type WebPostMention = {
+  id: string;
+  kind: "human" | "agent" | "external" | "system";
+  displayLabel: string;
+  delivery: "work" | "critical" | "web";
+};
+export type WebPost = {
+  kind: PostKind;
+  targetSource: "mentions" | "default_admins" | "none";
+  mentions: WebPostMention[];
 };
 export type Job = {
   id: string;

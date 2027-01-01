@@ -42,13 +42,24 @@ import {
   classifyBoardResponse,
   classifyFetchError,
   fetchMe,
+  fetchPostContext,
   logout,
   readJsonSafe,
   showReadOnly,
   type FetchFailure,
   type FetchMeResult,
+  type FetchPostContextResult,
   type Me,
 } from "./api";
+import {
+  draftKey,
+  emptyDraft,
+  isMentioningMe,
+  mergeLocalFacts,
+  wouldFilterHideFact,
+  type PostDraft,
+} from "./post-logic";
+import { PostComposer } from "./PostComposer";
 import { useRoute, type Route } from "./route";
 import { UserMenu } from "./UserMenu";
 import { SettingsPage } from "./SettingsPage";
@@ -166,7 +177,10 @@ function App() {
     [newProjectOpen, setNewProjectOpen] = useState(false),
     [logoutBusy, setLogoutBusy] = useState(false),
     [logoutError, setLogoutError] = useState(""),
-    [toast, setToast] = useState("");
+    [toast, setToast] = useState(""),
+    [drafts, setDrafts] = useState<Record<string, PostDraft>>({}),
+    [localFactsByProject, setLocalFactsByProject] = useState<Record<string, Fact[]>>({}),
+    [postContextByProject, setPostContextByProject] = useState<Record<string, FetchPostContextResult>>({});
   const version = useDeployedVersion();
   useEffect(() => {
     if (!toast) return;
@@ -193,6 +207,32 @@ function App() {
   useEffect(() => {
     void loadMe();
   }, []);
+
+  const loadPostContext = async (projectId: string): Promise<FetchPostContextResult> => {
+    const res = await fetchPostContext(projectId);
+    setPostContextByProject((prev) => ({ ...prev, [projectId]: res }));
+    if (!res.ok) {
+      if (res.kind === "unauthenticated") setAuthState({ kind: "unauthenticated", loginUrl: res.loginUrl });
+      else if (res.kind === "disabled") setAuthState({ kind: "disabled" });
+    }
+    return res;
+  };
+
+  useEffect(() => {
+    if (!me || !raw?.id || forbidden) return;
+    void loadPostContext(raw.id);
+  }, [me?.memberId, raw?.id, forbidden]);
+
+  useEffect(() => {
+    if (!raw?.id) return;
+    setLocalFactsByProject((prev) => {
+      const list = prev[raw.id];
+      if (!list || list.length === 0) return prev;
+      const { remainingLocal } = mergeLocalFacts(raw.facts, list);
+      if (remainingLocal.length === list.length) return prev;
+      return { ...prev, [raw.id]: remainingLocal };
+    });
+  }, [raw]);
 
   useEffect(() => {
     if (pause || authState.kind !== "ok") return;
@@ -265,6 +305,7 @@ function App() {
     const res = await logout(me.csrfToken);
     setLogoutBusy(false);
     if (res.ok) {
+      setDrafts({});
       window.location.assign(res.redirectTo);
       return;
     }
@@ -283,11 +324,15 @@ function App() {
     setLogoutError(tr("退出失败，请稍后重试。"));
   };
 
-  const data = useMemo(
-    () =>
-      raw && { ...raw, agents: raw.agents.map((a) => (a.system ? { ...a, name: tr("白板通知") } : a)) },
-    [raw, locale],
-  );
+  const data = useMemo(() => {
+    if (!raw) return undefined;
+    const { merged } = mergeLocalFacts(raw.facts, localFactsByProject[raw.id] ?? []);
+    return {
+      ...raw,
+      facts: merged,
+      agents: raw.agents.map((a) => (a.system ? { ...a, name: tr("白板通知") } : a)),
+    };
+  }, [raw, localFactsByProject, locale]);
 
   if (authState.kind !== "ok") {
     return <AuthNotice state={authState} />;
@@ -357,6 +402,22 @@ function App() {
           logoutBusy={logoutBusy}
           logoutError={logoutError}
           onOpenNewProject={() => setNewProjectOpen(true)}
+          postContext={data ? postContextByProject[data.id] : undefined}
+          draft={me && data ? (drafts[draftKey(me.memberId, data.id)] ?? emptyDraft()) : emptyDraft()}
+          onDraftChange={(projectId, next) => {
+            if (!me) return;
+            setDrafts((prev) => ({ ...prev, [draftKey(me.memberId, projectId)]: next }));
+          }}
+          onRefreshPostContext={loadPostContext}
+          onPosted={(targetProjectId, post) => {
+            setLocalFactsByProject((prev) => {
+              const existing = prev[targetProjectId] ?? [];
+              if (existing.some((f) => f.id === post.id)) return prev;
+              return { ...prev, [targetProjectId]: [...existing, post] };
+            });
+          }}
+          onPostForbidden={() => setReload((n) => n + 1)}
+          onCsrfRejected={loadMe}
         />
       ) : (
         <center>
@@ -439,6 +500,13 @@ function Shell({
   onOpenNewProject,
   unavailable,
   legacyReadOnly,
+  postContext,
+  draft,
+  onDraftChange,
+  onRefreshPostContext,
+  onPosted,
+  onPostForbidden,
+  onCsrfRejected,
 }: {
   d: Data;
   sources: Source[];
@@ -460,6 +528,13 @@ function Shell({
   onOpenNewProject: () => void;
   unavailable?: "empty" | "forbidden";
   legacyReadOnly: boolean;
+  postContext: FetchPostContextResult | undefined;
+  draft: PostDraft;
+  onDraftChange: (projectId: string, next: PostDraft) => void;
+  onRefreshPostContext: (projectId: string) => Promise<FetchPostContextResult>;
+  onPosted: (targetProjectId: string, post: Fact) => void;
+  onPostForbidden: () => void;
+  onCsrfRejected: () => Promise<void>;
 }) {
   const pages = [tr("项目概览"), tr("实时白板"), tr("工作进展"), tr("成员"), tr("运行统计")];
   const icons = [LayoutGrid, PanelsTopLeft, GitBranch, Users, ChartNoAxesColumn];
@@ -496,7 +571,13 @@ function Shell({
     [chosen, O] = useState<Fact>(),
     [saved, B] = useState(false),
     [marks, K] = useState<string[]>(() => (unavailable ? [] : JSON.parse(localStorage["marks" + d.id] || "[]"))),
-    [date, Z] = useState("");
+    [date, Z] = useState(""),
+    [filterClearedNotice, setFilterClearedNotice] = useState("");
+  useEffect(() => {
+    if (!filterClearedNotice) return;
+    const t = window.setTimeout(() => setFilterClearedNotice(""), 3200);
+    return () => window.clearTimeout(t);
+  }, [filterClearedNotice]);
   const { facts, jobs, agents, goals, usage } = d;
   const detail = facts.find((f) => f.id === chosen?.id);
   const expired = jobs.filter((j) => j.state === "running" && j.expires && j.expires < Date.now());
@@ -563,7 +644,39 @@ function Shell({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, []);
+  const topicLabel = (t: string, f?: Fact) => {
+    const kind = f?.webPost?.kind;
+    if (kind === "discussion" || t === "webpost.discussion") return tr("讨论");
+    if (kind === "task" || t === "task.webpost") return tr("任务");
+    if (kind === "approval" || t === "approval.webpost") return tr("审批请求");
+    return t;
+  };
+  const handleShellPosted = (targetProjectId: string, post: Fact) => {
+    onPosted(targetProjectId, post);
+    if (targetProjectId === d.id && page === 1) {
+      if (
+        wouldFilterHideFact(post, {
+          reply,
+          saved,
+          filter,
+          author,
+          date,
+          query,
+          authorName: name(post.author),
+        })
+      ) {
+        R(false);
+        B(false);
+        F("");
+        A("");
+        Z("");
+        Q("");
+        setFilterClearedNotice(tr("已清除筛选以显示新帖"));
+      }
+    }
+  };
   const preview = (f: Fact) => {
+    if (f.webPost || f.provenance?.contentMode === "plain-text") return f.summary;
     const m = f.summary.match(/^Goal (\S+) Task (\S+) (\w+) by (\S+)\. STATUS/);
     return m ? name(m[4]) + " · " + m[1] + " / " + m[2] + " · " + (state[m[3]] ?? m[3]) : f.summary;
   };
@@ -587,8 +700,18 @@ function Shell({
                 {name(f.author)}
               </button>
               <button className="tag" onClick={() => go(1, topic(f))}>
-                # {topic(f)}
+                # {topicLabel(topic(f), f)}
               </button>
+              {(() => {
+                const hit = isMentioningMe(f, me?.memberId ?? null);
+                if (hit === "approval") {
+                  return <span className="badge post-badge-approval">{tr("待你审批")}</span>;
+                }
+                if (hit === "mention") {
+                  return <span className="badge post-badge-mention">{tr("提到了你")}</span>;
+                }
+                return null;
+              })()}
               <time title={day(f.createdAt)}>
                 {full && day(f.createdAt) + " "}
                 {time(f.createdAt)}
@@ -679,7 +802,7 @@ function Shell({
           {topics.map((t) => (
             <button className={route === "board" && filter === t ? "selected" : ""} key={t} onClick={() => go(1, t)}>
               <Hash />
-              <span>{t}</span>
+              <span>{topicLabel(t)}</span>
               <em>{facts.filter((f) => topic(f) === t).length}</em>
             </button>
           ))}
@@ -807,6 +930,20 @@ function Shell({
                   </button>
                 ))}
               </div>
+              {me && (
+                <PostComposer
+                  projectId={d.id}
+                  me={me}
+                  contextResult={postContext}
+                  draft={draft}
+                  onDraftChange={onDraftChange}
+                  onRefreshContext={onRefreshPostContext}
+                  onPosted={handleShellPosted}
+                  onAuthFailure={onAuthFailure}
+                  onForbidden={onPostForbidden}
+                  onCsrfRejected={onCsrfRejected}
+                />
+              )}
               <div className="cols">
                 <div className="stack">
                   {first ? <Trend facts={facts} /> : <center>{tr("暂无发布")}</center>}
@@ -900,6 +1037,26 @@ function Shell({
             </>
           )}
           {route === "board" && !unavailable && page === 1 && (
+            <div className="stack">
+              {me && (
+                <PostComposer
+                  projectId={d.id}
+                  me={me}
+                  contextResult={postContext}
+                  draft={draft}
+                  onDraftChange={onDraftChange}
+                  onRefreshContext={onRefreshPostContext}
+                  onPosted={handleShellPosted}
+                  onAuthFailure={onAuthFailure}
+                  onForbidden={onPostForbidden}
+                  onCsrfRejected={onCsrfRejected}
+                />
+              )}
+              {filterClearedNotice && (
+                <div className="filter-cleared-notice" role="status" aria-live="polite">
+                  {filterClearedNotice}
+                </div>
+              )}
             <section className="panel">
               <div className="filters">
                 <label>
@@ -913,7 +1070,9 @@ function Shell({
                 <select aria-label={tr("选择主题")} value={filter} onChange={(e) => F(e.target.value)}>
                   <option value="">{tr("全部主题")}</option>
                   {topics.map((t) => (
-                    <option key={t}>{t}</option>
+                    <option key={t} value={t}>
+                      {topicLabel(t)}
+                    </option>
                   ))}
                 </select>
                 <select aria-label={tr("选择成员")} value={author} onChange={(e) => A(e.target.value)}>
@@ -936,6 +1095,7 @@ function Shell({
               </div>
               {feed(filtered, true)}
             </section>
+            </div>
           )}
           {route === "board" && !unavailable && page === 2 && (
             <div className="stack">
@@ -1131,6 +1291,9 @@ function Shell({
   );
 }
 function Body({ f }: { f: Fact }) {
+  if (f.webPost || f.provenance?.contentMode === "plain-text") {
+    return <div className="body body-plain">{f.summary}</div>;
+  }
   try {
     if (/^[\[{]/.test(f.summary)) return <pre>{JSON.stringify(JSON.parse(f.summary), null, 2)}</pre>;
   } catch {}
