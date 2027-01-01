@@ -1,4 +1,4 @@
-import type { Agent } from "./types";
+import type { Agent, Source } from "./types";
 
 export type Me = {
   memberId: string;
@@ -73,6 +73,26 @@ export function classifyResponse(status: number, body: unknown): FetchFailure {
   return { kind: "disconnected" };
 }
 
+export function classifyBoardResponse(status: number, body: unknown): FetchFailure | { kind: "forbidden" } {
+  if (status === 403 && errorCode(body) === "FORBIDDEN") return { kind: "forbidden" };
+  return classifyResponse(status, body);
+}
+
+export type BoardView = "loading" | "ready" | "empty" | "forbidden" | "missing";
+
+export function boardView(
+  raw: unknown,
+  sources: Source[],
+  forbidden: boolean,
+  legacy: boolean,
+): BoardView {
+  if (forbidden) return "forbidden";
+  if (raw === undefined) return "loading";
+  if (raw !== null) return "ready";
+  if (!legacy && Array.isArray(sources) && sources.length === 0) return "empty";
+  return "missing";
+}
+
 export function classifyFetchError(_error: unknown): FetchFailure {
   return { kind: "disconnected" };
 }
@@ -91,7 +111,13 @@ export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promis
 
 export type FetchMeResult =
   | { ok: true; me: Me }
-  | { ok: false; failure: FetchFailure };
+  | { ok: false; failure: FetchFailure }
+  | { ok: false; failure: { kind: "legacy" } };
+
+// Only a legacy server (/api/me 404) uses the shared read-only observer.
+export function showReadOnly(result: FetchMeResult | undefined): boolean {
+  return !!result && !result.ok && result.failure.kind === "legacy";
+}
 
 export async function fetchMe(fetchFn: FetchLike = fetch): Promise<FetchMeResult> {
   try {
@@ -99,6 +125,9 @@ export async function fetchMe(fetchFn: FetchLike = fetch): Promise<FetchMeResult
       credentials: "same-origin",
       cache: "no-store",
     });
+    if (response.status === 404) {
+      return { ok: false, failure: { kind: "legacy" } };
+    }
     const body = await readJsonSafe(response);
     if (!response.ok) {
       return { ok: false, failure: classifyResponse(response.status, body) };

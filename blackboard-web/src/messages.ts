@@ -67,7 +67,7 @@ export const messages = {
   切换项目: ["Switch project", "プロジェクト切替"],
   白板主题: ["Topics", "トピック"],
   我的收藏: ["Bookmarks", "ブックマーク"],
-  本地只读: ["Local · Read only", "ローカル・閲覧専用"],
+  只读: ["Read only", "閲覧専用"],
   切换主题: ["Toggle theme", "テーマを切り替え"],
   已暂停: ["Paused", "一時停止中"],
   实时同步: ["Live", "同期中"],
@@ -355,4 +355,15 @@ export const messages = {
   ],
   打开用户菜单: ["Open user menu", "ユーザーメニューを開く"],
   "项目 {0} · {1}": ["Project {0} · {1}", "プロジェクト {0} · {1}"],
+  "你还没有被授权任何项目，请联系管理员": [
+    "You haven't been granted access to any projects yet. Please contact an administrator.",
+    "まだプロジェクトへのアクセスが許可されていません。管理者にお問い合わせください。",
+  ],
+  暂无项目: ["No projects", "プロジェクトなし"],
+  无权访问: ["Access denied", "アクセスできません"],
+  "无权访问此项目，请从侧栏切换到其他项目": [
+    "You don't have access to this project. Switch to another project from the sidebar.",
+    "このプロジェクトへのアクセス権がありません。サイドバーから別のプロジェクトに切り替えてください。",
+  ],
+  返回默认项目: ["Back to default project", "既定のプロジェクトに戻る"],
 } as const;

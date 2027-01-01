@@ -37,12 +37,15 @@ import Workflow from "./Workflow";
 import type { Source, Data, Fact } from "./types";
 import {
   agentLabel,
+  boardView,
+  classifyBoardResponse,
   classifyFetchError,
-  classifyResponse,
   fetchMe,
   logout,
   readJsonSafe,
+  showReadOnly,
   type FetchFailure,
+  type FetchMeResult,
   type Me,
 } from "./api";
 import { useRoute, type Route } from "./route";
@@ -129,6 +132,22 @@ function AuthNotice({ state }: { state: Exclude<AuthState, { kind: "ok" }> }) {
   );
 }
 
+// Local view model only: lets the existing sidebar render when there is no readable board.
+const noBoard: Data = {
+  id: "",
+  project: "",
+  label: "",
+  revisions: [],
+  facts: [],
+  agents: [],
+  jobs: [],
+  usage: [],
+  goals: [],
+  rules: [],
+  arrivals: [],
+  audit: [],
+};
+
 function App() {
   useLanguage();
   const { route, navigate } = useRoute();
@@ -139,6 +158,9 @@ function App() {
     [pause, P] = useState(false),
     [dark, T] = useState(localStorage.theme === "dark"),
     [me, setMe] = useState<Me | null>(null),
+    [meResult, setMeResult] = useState<FetchMeResult>(),
+    [forbidden, setForbidden] = useState(false),
+    [reload, setReload] = useState(0),
     [authState, setAuthState] = useState<AuthState>({ kind: "ok" }),
     [newProjectOpen, setNewProjectOpen] = useState(false),
     [logoutBusy, setLogoutBusy] = useState(false),
@@ -153,9 +175,10 @@ function App() {
 
   const loadMe = async () => {
     const res = await fetchMe();
+    setMeResult(res);
     if (res.ok) {
       setMe(res.me);
-    } else {
+    } else if (res.failure.kind !== "legacy") {
       handleAuthFailure(res.failure);
     }
   };
@@ -183,7 +206,13 @@ function App() {
           if (!r.ok) {
             const body = await readJsonSafe(r);
             if (off) return;
-            const failure = classifyResponse(r.status, body);
+            const failure = classifyBoardResponse(r.status, body);
+            if (failure.kind === "forbidden") {
+              D(undefined);
+              E("");
+              setForbidden(true);
+              return;
+            }
             if (failure.kind === "unauthenticated" || failure.kind === "disabled") {
               setAuthState(failure);
               return;
@@ -193,6 +222,7 @@ function App() {
             const res = await r.json();
             if (off) return;
             etag = r.headers.get("etag") || "";
+            setForbidden(false);
             S(res.sources);
             D(res.data);
             if (res.data && !id) I(res.data.id);
@@ -214,7 +244,7 @@ function App() {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [id, pause, authState.kind]);
+  }, [id, pause, authState.kind, reload]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -256,7 +286,11 @@ function App() {
     return <AuthNotice state={authState} />;
   }
 
-  if (!data && route === "settings" && me) {
+  const readOnly = showReadOnly(meResult);
+  const view = boardView(data, sources, forbidden, readOnly);
+  const unavailable = view === "empty" || view === "forbidden" ? view : undefined;
+
+  if (!data && !unavailable && route === "settings" && me) {
     return (
       <div className="wrap settings-standalone">
         <header>
@@ -277,17 +311,31 @@ function App() {
 
   return (
     <>
-      {data ? (
+      {data || unavailable ? (
         <Shell
-          key={data.id}
-          d={data}
-          sources={sources}
+          key={data ? data.id : "no-board-" + unavailable}
+          d={data || noBoard}
+          unavailable={unavailable}
+          legacyReadOnly={readOnly}
+          sources={
+            unavailable === "forbidden"
+              ? (me
+                  ? me.projects.map((p) => ({ id: p.id, project: p.label, label: p.label }))
+                  : sources
+                ).filter((p) => p.id !== id)
+              : sources
+          }
           choose={(v) => {
+            if (forbidden) {
+              E("");
+              setReload((n) => n + 1);
+            }
             D(undefined);
+            setForbidden(false);
             P(false);
             I(v);
           }}
-          error={err && tr(err)}
+          error={err && !(unavailable === "empty" && err === "尚未发现白板，请检查数据目录") ? tr(err) : ""}
           pause={pause}
           toggle={() => P(!pause)}
           theme={() => T(!dark)}
@@ -340,6 +388,8 @@ function Shell({
   logoutBusy,
   logoutError,
   onOpenNewProject,
+  unavailable,
+  legacyReadOnly,
 }: {
   d: Data;
   sources: Source[];
@@ -359,6 +409,8 @@ function Shell({
   logoutBusy: boolean;
   logoutError: string;
   onOpenNewProject: () => void;
+  unavailable?: "empty" | "forbidden";
+  legacyReadOnly: boolean;
 }) {
   const pages = [tr("项目概览"), tr("实时白板"), tr("工作进展"), tr("成员"), tr("运行统计")];
   const icons = [LayoutGrid, PanelsTopLeft, GitBranch, Users, ChartNoAxesColumn];
@@ -394,7 +446,7 @@ function Shell({
     [query, Q] = useState(""),
     [chosen, O] = useState<Fact>(),
     [saved, B] = useState(false),
-    [marks, K] = useState<string[]>(() => JSON.parse(localStorage["marks" + d.id] || "[]")),
+    [marks, K] = useState<string[]>(() => (unavailable ? [] : JSON.parse(localStorage["marks" + d.id] || "[]"))),
     [date, Z] = useState("");
   const { facts, jobs, agents, goals, usage } = d;
   const detail = facts.find((f) => f.id === chosen?.id);
@@ -526,9 +578,10 @@ function Shell({
         </button>
         <label className="project">
           <FolderClosed size={18} />
-          <strong>{d.project}</strong>
+          <strong>{unavailable === "empty" ? tr("暂无项目") : unavailable === "forbidden" ? tr("切换项目") : d.project}</strong>
           <ChevronsUpDown size={16} />
           <select aria-label={tr("切换项目")} value={d.id} onChange={(e) => choose(e.target.value)}>
+            {unavailable && <option value="" disabled>{unavailable === "empty" ? tr("暂无项目") : tr("切换项目")}</option>}
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.label}
@@ -582,8 +635,12 @@ function Shell({
         </nav>
         <LanguagePicker />
         <div className="foot">
-          <Radio size={18} />
-          {tr("本地只读")}
+          {legacyReadOnly && (
+            <>
+              <Radio size={18} />
+              {tr("只读")}
+            </>
+          )}
           <button className="icon" title={tr("切换主题")} onClick={theme}>
             {dark ? <Sun /> : <Moon />}
           </button>
@@ -607,7 +664,7 @@ function Shell({
             <button aria-label={tr("打开菜单")} className="icon mobile" onClick={() => M(true)}>
               <Menu />
             </button>
-            <h1>{route === "settings" ? tr("个人设置") : saved ? tr("我的收藏") : pages[page]}</h1>
+            <h1>{route === "settings" ? tr("个人设置") : unavailable === "forbidden" ? tr("无权访问") : unavailable === "empty" ? pages[0] : saved ? tr("我的收藏") : pages[page]}</h1>
             <div className="tools">
               <span className="dates">
                 {first && (
@@ -618,19 +675,37 @@ function Shell({
                   </>
                 )}
               </span>
-              <span className={"status " + (pause || error ? "off" : "")}>
+              <span
+                hidden={unavailable === "forbidden"}
+                className={"status " + (pause || error ? "off" : "")}
+              >
                 <i />
                 {error || (pause ? tr("已暂停") : tr("实时同步"))}
               </span>
               <button
                 className="icon border"
                 title={pause ? tr("继续同步") : tr("暂停同步")}
+                hidden={unavailable === "forbidden"}
                 onClick={toggle}
               >
                 {pause ? <Play /> : <Pause />}
               </button>
             </div>
           </header>
+          {route === "board" && unavailable && (
+            <section className="board-empty">
+              <p>
+                {unavailable === "empty"
+                  ? tr("你还没有被授权任何项目，请联系管理员")
+                  : tr("无权访问此项目，请从侧栏切换到其他项目")}
+              </p>
+              {unavailable === "forbidden" && sources.length === 0 && (
+                <button type="button" className="btn-secondary" onClick={() => choose("")}>
+                  {tr("返回默认项目")}
+                </button>
+              )}
+            </section>
+          )}
           {route === "settings" && me && (
             <SettingsPage
               me={me}
@@ -639,7 +714,7 @@ function Shell({
               onBack={() => navigate("/")}
             />
           )}
-          {route === "board" && page === 0 && (
+          {route === "board" && !unavailable && page === 0 && (
             <>
               <div className="metrics">
                 {[tr("白板条目"), tr("协作回复"), tr("成员数量"), tr("Token 用量")].map((l, i) => (
@@ -766,7 +841,7 @@ function Shell({
               </div>
             </>
           )}
-          {route === "board" && page === 1 && (
+          {route === "board" && !unavailable && page === 1 && (
             <section className="panel">
               <div className="filters">
                 <label>
@@ -804,7 +879,7 @@ function Shell({
               {feed(filtered, true)}
             </section>
           )}
-          {route === "board" && page === 2 && (
+          {route === "board" && !unavailable && page === 2 && (
             <div className="stack">
               <Workflow data={d} open={O} />
               {d.revisions.length > 0 && (
@@ -836,7 +911,7 @@ function Shell({
               )}
             </div>
           )}
-          {route === "board" && page === 3 && (
+          {route === "board" && !unavailable && page === 3 && (
             <div className="stack">
               <section className="panel">
                 <h2>{tr("成员与订阅")}</h2>
@@ -918,7 +993,7 @@ function Shell({
               </section>
             </div>
           )}
-          {route === "board" && page === 4 && <Analytics data={d} />}
+          {route === "board" && !unavailable && page === 4 && <Analytics data={d} />}
         </div>
       </main>
       {detail && (

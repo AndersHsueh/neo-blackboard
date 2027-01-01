@@ -1270,3 +1270,32 @@ aside nav {
     align-items: stretch;
   }
 }
+
+.board-empty {
+  min-height: calc(100vh - 220px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 32px 16px;
+  text-align: center;
+}
+.board-empty p {
+  margin: 0;
+  max-width: 480px;
+  color: var(--muted);
+  font:
+    400 18px/1.7 Georgia,
+    "PingFang SC",
+    serif;
+  overflow-wrap: anywhere;
+}
+
+.tools .icon[hidden] {
+  display: none;
+}
+
+.tools .status[hidden] {
+  display: none;
+}
