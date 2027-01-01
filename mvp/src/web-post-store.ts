@@ -31,7 +31,12 @@ export function writeWebPost(
     const { input, content } = w;
     const kind = input.kind;
     const now = w.now();
-    const fingerprint = fingerprintOf(kind, content, input.mentions);
+    const fingerprint = fingerprintOf(
+      kind,
+      content,
+      input.mentions,
+      w.fingerprintSecret,
+    );
     const request = "webpost:" + w.key;
 
     const existing = s.one<{ fact: string; routed: number }>(

@@ -782,7 +782,11 @@ export function createAppServer(options: CreateServerOptions = {}) {
         pathname === "/api/posts" || pathname === "/api/posts/context";
 
       // Reject agent credentials on human posting endpoints before reading any session.
-      if (isPostEndpoint && bearerRejected(req))
+      if (
+        ((pathname === "/api/posts/context" && req.method === "GET") ||
+          (pathname === "/api/posts" && req.method === "POST")) &&
+        bearerRejected(req)
+      )
         return postError(403, "FORBIDDEN", "发帖接口只接受人类登录会话");
 
       // --- Legacy read-only mode (no auth configured) ---

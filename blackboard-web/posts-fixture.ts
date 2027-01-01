@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -14,6 +15,14 @@ import type { WebPostServerOptions } from "./posts-api";
 
 export type UserName =
   "admin" | "admin2" | "alice" | "bob" | "carol" | "outsider";
+
+// Synthetic values used only by automated tests; never used by the running server.
+export const TEST_FINGERPRINT_KEY_A = createHash("sha256")
+  .update("test-only web post fixture A")
+  .digest("hex");
+export const TEST_FINGERPRINT_KEY_B = createHash("sha256")
+  .update("test-only web post fixture B")
+  .digest("hex");
 
 export interface Seed {
   dir: string;
@@ -147,6 +156,8 @@ export function postFixture() {
   const state = {
     time: Date.now(),
     failAudit: null as string | null,
+    fingerprintKey: TEST_FINGERPRINT_KEY_A as string | undefined,
+    useEnvironmentFingerprintKey: false,
     logs: [] as Record<string, unknown>[],
   };
   let counter = 0;
@@ -161,6 +172,10 @@ export function postFixture() {
       auth,
       webPosts: {
         now: () => state.time,
+        fingerprintKey: () =>
+          state.useEnvironmentFingerprintKey
+            ? process.env.BLACKBOARD_WEB_POST_HMAC_KEY
+            : state.fingerprintKey,
         beforeAudit: (action) => {
           if (state.failAudit === action)
             throw new Error("injected audit failure " + action);

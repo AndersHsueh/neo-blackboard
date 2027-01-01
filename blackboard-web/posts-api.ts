@@ -11,6 +11,8 @@ import {
   WEB_POST_LIMITS,
   WebPostError,
   WebPostMemoryLimits,
+  WEB_POST_HMAC_ENV,
+  deriveWebPostFingerprintKey,
   fail,
   parsePostShape,
   serializeWebPost,
@@ -25,6 +27,8 @@ export interface WebPostServerOptions {
   beforeAudit?: (action: string) => void;
   /** Override BLACKBOARD_WEB_POSTS in tests. */
   enabled?: boolean;
+  /** Test injection of the fingerprint secret. Production reads BLACKBOARD_WEB_POST_HMAC_KEY. */
+  fingerprintKey?: () => string | undefined;
   /** Security log sink; defaults to stderr. */
   securityLog?: (entry: Record<string, unknown>) => void;
 }
@@ -133,6 +137,10 @@ function preflight(file: string): number {
 export function createWebPostHandler(deps: WebPostHttpDeps) {
   const memory = new WebPostMemoryLimits();
   const now = deps.options?.now ?? Date.now;
+  const fingerprintKey = () =>
+    deps.options?.fingerprintKey
+      ? deps.options.fingerprintKey()
+      : process.env[WEB_POST_HMAC_ENV];
   const enabled = () => {
     if (deps.options?.enabled !== undefined) return deps.options.enabled;
     const v = process.env.BLACKBOARD_WEB_POSTS;
@@ -182,6 +190,7 @@ export function createWebPostHandler(deps: WebPostHttpDeps) {
           else throw e;
         }
         if (!unavailable && !enabled()) unavailable = "POSTING_DISABLED";
+        if (!unavailable) deriveWebPostFingerprintKey(fingerprintKey());
         if (!unavailable)
           context = deps.identityStore.webPostContext(current.memberId, entry);
         return postJson({
@@ -255,6 +264,8 @@ export function createWebPostHandler(deps: WebPostHttpDeps) {
 
       preflight(entry.file);
       const content = validatePostContent(input);
+      const fingerprintSecret = fingerprintKey();
+      deriveWebPostFingerprintKey(fingerprintSecret);
       preflight(entry.file);
 
       const board = new Board(entry.file, entry.project);
@@ -264,6 +275,7 @@ export function createWebPostHandler(deps: WebPostHttpDeps) {
           board,
           entry,
           {
+            fingerprintSecret,
             key,
             input,
             content,

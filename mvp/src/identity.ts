@@ -1107,6 +1107,7 @@ export class IdentityStore {
     board: Board,
     entry: { id: string; file: string; project: string },
     args: {
+      fingerprintSecret: string | undefined;
       key: string;
       input: PostInput;
       content: string;

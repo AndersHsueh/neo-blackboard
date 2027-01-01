@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, hkdfSync } from "node:crypto";
 import { basename, dirname } from "node:path";
 import type { Fact } from "./types";
 import type { Store } from "./storage";
@@ -506,12 +506,32 @@ export function postCandidates(
   return { members, defaultApprovalRecipients };
 }
 
+export const WEB_POST_HMAC_ENV = "BLACKBOARD_WEB_POST_HMAC_KEY";
+
+/** Derive a domain-separated key from the persistent server secret. Fail closed. */
+export function deriveWebPostFingerprintKey(
+  secret: string | undefined,
+): Buffer {
+  if (typeof secret !== "string" || !/^[0-9a-fA-F]{64}$/.test(secret))
+    return fail(503, "BOARD_UNAVAILABLE", "发帖服务暂不可用，请联系管理员");
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      Buffer.from(secret, "hex"),
+      Buffer.alloc(0),
+      "neo-blackboard/web-post/fingerprint/v1",
+      32,
+    ),
+  );
+}
+
 export function fingerprintOf(
   kind: WebPostKind,
   content: string,
   mentions: string[],
+  secret: string | undefined,
 ): string {
-  return createHash("sha256")
+  return createHmac("sha256", deriveWebPostFingerprintKey(secret))
     .update(JSON.stringify([kind, content, [...mentions].sort()]))
     .digest("hex");
 }
@@ -615,6 +635,7 @@ export class WebPostMemoryLimits {
 }
 
 export interface WebPostWrite {
+  fingerprintSecret: string | undefined;
   projectId: string;
   key: string;
   input: PostInput;
