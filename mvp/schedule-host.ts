@@ -22,6 +22,10 @@ import {
   writeHostHeartbeat,
 } from "./src/host-liveness";
 import { runScheduledReviews } from "./src/scheduled-review";
+import {
+  createSupervisionTickState,
+  runDailySupervision,
+} from "./src/daily-review";
 import { BOARD_SCHEMA_VERSION, BOARD_SCHEDULE_SCHEMA_VERSION, migrationCommand } from "./src/storage";
 
 const usage = [
@@ -180,6 +184,7 @@ async function main(args: string[]) {
       const selected = projects().filter(
         (project) => values.project === undefined || project === values.project,
       );
+      const supervisionTick = createSupervisionTickState();
       for (const project of selected) {
         let board = boards.get(project);
         try {
@@ -211,6 +216,11 @@ async function main(args: string[]) {
               );
             } catch (error) {
               console.error("schedule-host action reconcile failed (" + project + "): " + message(error));
+            }
+            try {
+              runDailySupervision(board, now, supervisionTick);
+            } catch (error) {
+              console.error("schedule-host daily supervision failed (" + project + "): " + message(error));
             }
           }
         }
