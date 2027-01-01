@@ -46,9 +46,12 @@ interface MockOidcUser {
   name: string;
 }
 
-function startOidcTestDouble() {
-  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const pubJwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>), kid: "k1", use: "sig", alg: "RS256" };
+function startOidcTestDouble(alg: "RS256" | "ES384" = "RS256") {
+  const { publicKey, privateKey } =
+    alg === "ES384"
+      ? generateKeyPairSync("ec", { namedCurve: "P-384" })
+      : generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pubJwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>), kid: "k1", use: "sig", alg };
   let nextUser: MockOidcUser = { sub: "sub-anders", email: "anders@example.com", name: "Anders Hsueh" };
   let overrideClaims: Record<string, unknown> = {};
   let tamperSig = false;
@@ -101,7 +104,7 @@ function startOidcTestDouble() {
           return new Response("PKCE mismatch", { status: 400 });
         }
         const now = Math.floor(Date.now() / 1000);
-        const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "k1" }));
+        const header = b64url(JSON.stringify({ alg, typ: "JWT", kid: "k1" }));
         const payload = b64url(
           JSON.stringify({
             iss: base + "/oidc",
@@ -115,7 +118,11 @@ function startOidcTestDouble() {
             ...overrideClaims,
           }),
         );
-        const sigBuf = cryptoSign("sha256", Buffer.from(header + "." + payload), privateKey);
+        const signingInput = Buffer.from(header + "." + payload);
+        const sigBuf =
+          alg === "ES384"
+            ? cryptoSign("sha384", signingInput, { key: privateKey, dsaEncoding: "ieee-p1363" })
+            : cryptoSign("sha256", signingInput, privateKey);
         if (tamperSig) sigBuf[0] ^= 0xff;
         const idToken = `${header}.${payload}.${b64url(sigBuf)}`;
         return Response.json({ access_token: "at-1", id_token: idToken, token_type: "Bearer" });
@@ -179,7 +186,7 @@ async function loginAs(
   return r3;
 }
 
-function setupApp() {
+function setupApp(alg: "RS256" | "ES384" = "RS256") {
   const dir = tempDir("nb25-web-");
   const distDir = join(dir, "dist");
   mkdirSync(distDir, { recursive: true });
@@ -214,7 +221,7 @@ function setupApp() {
   });
   cleanups.push(() => store.close());
 
-  const oidcDouble = startOidcTestDouble();
+  const oidcDouble = startOidcTestDouble(alg);
   let appBase = "";
   const oidcClient = new OidcClient({
     issuer: oidcDouble.issuer,
@@ -737,4 +744,33 @@ test("avatar 413 responses carry Connection: close and the server closes the con
   expect(declared.status).toBe(413);
   expect(declared.connection).toBe("close");
   expect(declared.closed).toBe(true);
+});
+
+test("OIDC end-to-end login with an ES384 (EC P-384) id_token: /auth/login -> callback -> /api/me, tampered ES384 rejected", async () => {
+  const { appBase, oidcDouble } = setupApp("ES384");
+
+  const cb = await loginAs(
+    appBase,
+    oidcDouble,
+    { sub: "sub-anders", email: "anders@example.com", name: "Anders Hsueh" },
+    "/settings",
+  );
+  expect(cb.status).toBe(302);
+  expect(cb.headers.get("location")).toBe("/settings");
+  const sessCookie = extractCookies(cb).find((c) => c.startsWith("nb_session="));
+  expect(sessCookie).toBeTruthy();
+  const cookie = sessCookie!.split(";")[0];
+
+  const meRes = await fetch(appBase + "/api/me", { headers: { Cookie: cookie } });
+  expect(meRes.status).toBe(200);
+  const me = (await meRes.json()) as Record<string, any>;
+  expect(me.kind).toBe("human");
+  expect(me.displayName).toBe("Anders Hsueh");
+  expect(me.email).toBe("anders@example.com");
+
+  oidcDouble.setTamperSig(true);
+  const bad = await loginAs(appBase, oidcDouble, { sub: "sub-anders", email: "anders@example.com", name: "Anders Hsueh" });
+  expect(bad.status).toBe(401);
+  expect(extractCookies(bad).some((c) => c.startsWith("nb_session=") && !c.startsWith("nb_session=;"))).toBe(false);
+  oidcDouble.setTamperSig(false);
 });
