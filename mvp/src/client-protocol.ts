@@ -583,7 +583,7 @@ export class ClientProtocol {
         }
         this.membership.assertPublish(auth.peer, topic);
         // Reply permissions depend only on the type (and goal terminal summary), not the topic.
-        // Notification routing still classifies the stored fact with its actual topic.
+        // Stored replies are routed by the same type rules unless a custom classifier is configured.
         const tier = defaultTier({ topic: "room", type, summary });
         if (tier === "critical") {
           throw new ContractError(

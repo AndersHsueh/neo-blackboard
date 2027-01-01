@@ -6,6 +6,7 @@ import { Board } from "../src/board";
 import { ClientRegistry } from "../src/client-auth";
 import { ClientGateway } from "../src/client-gateway";
 import { Membership } from "../src/neo/membership";
+import * as notify from "../src/notify";
 import { defaultTier } from "../src/notify";
 
 const dirs: string[] = [];
@@ -166,7 +167,7 @@ test("legacy untyped replies to a task default to discussion, keep parents, and 
   expect(jobs().filter((j) => !beforeIds.has(j.id) && !j.dedup.startsWith("digest:"))).toEqual([]);
 });
 
-test("non-room replies are permitted by type and retain existing notification tiers", async () => {
+test("non-room replies are permitted by type and discussion replies use discussion digests", async () => {
   const topic = "delivery";
   const { board, call, ext, internal } = await setup([topic]);
   for (const [agent, type] of [
@@ -216,11 +217,10 @@ test("non-room replies are permitted by type and retain existing notification ti
     if (c.expected === "result") {
       expect(jobs).toEqual([]);
     } else {
-      // Only permissions ignore the topic; notification tiers still use the actual topic.
-      expect(defaultTier(fact)).toBe("work");
-      expect(jobs.map((j) => [j.agent, j.dedup])).toEqual([
-        [c.expected + "-listener", "event:" + fact.id],
-      ]);
+      expect(defaultTier(fact)).toBe("discussion");
+      expect(jobs.some((j) => j.dedup === "event:" + fact.id)).toBe(false);
+      expect(jobs.map((j) => j.agent)).toEqual([c.expected + "-listener"]);
+      expect(jobs[0]!.dedup.startsWith("digest:" + c.expected + "-listener:")).toBe(true);
     }
   }
 
@@ -269,4 +269,109 @@ test("non-room reply still requires publish permission for that topic", async ()
   expect(res.status).toBe(403);
   expect(res.json.error.code).toBe("FORBIDDEN");
   expect(res.json.error.message).toContain("cannot publish topic delivery");
+});
+
+test("non-room discussion replies use digests while work, critical and top-level tiers stay unchanged", async () => {
+  const { board, call, ext, internal } = await setup(["delivery"]);
+  const types = ["discussion", "note", "result", "deliverable", "decision", "goal.finish"];
+  for (const topic of ["room", "delivery"]) {
+    for (const type of types) {
+      const agent = topic + "-" + type.replace(".", "-");
+      board.register({ agent, read: [topic], publish: [topic] });
+      board.subscribe({ agent, name: "listen", all: [{ topic, type }] });
+    }
+  }
+  const jobsFor = (id: string) =>
+    board
+      .storeHandle()
+      .all<{ agent: string; dedup: string; inputs: string }>(
+        "SELECT agent,dedup,inputs FROM jobs WHERE project=? ORDER BY rowid",
+        "shop",
+      )
+      .filter((j) => j.agent !== "listener" && (JSON.parse(j.inputs) as string[]).includes(id))
+      .map((j) => j.dedup);
+
+  let n = 0;
+  for (const topic of ["delivery", "room"]) {
+    const prefix = topic + ":";
+    const root = board.publish("host", { topic, type: "task", summary: prefix + "任务" }, "tier-root-" + topic);
+    board.dispatch();
+
+    for (const [token, type] of [[ext, undefined], [ext, "discussion"], [ext, "note"], [internal, "note"]] as const) {
+      const summary = prefix + "讨论内容 " + ++n;
+      const res = await call(
+        { op: "reply", parent: root.id, summary, key: "tier-" + n, ...(type ? { type } : {}) },
+        token,
+      );
+      expect(res.status).toBe(200);
+      const fact = res.json.data.fact;
+      board.dispatch();
+      expect(defaultTier(fact)).toBe("discussion");
+      const jobs = jobsFor(fact.id);
+      expect(jobs).not.toContain("event:" + fact.id);
+      expect(jobs.length).toBeGreaterThan(0);
+      expect(jobs.every((j) => j.startsWith("digest:"))).toBe(true);
+
+      const duplicate = await call(
+        { op: "reply", parent: root.id, summary, key: "tier-" + ++n, ...(type ? { type } : {}) },
+        token,
+      );
+      expect(duplicate.status).toBe(200);
+      board.dispatch();
+      const duplicateId = duplicate.json.data.fact.id;
+      expect(jobsFor(duplicateId)).toEqual([]);
+      expect(
+        board.storeHandle().one(
+          "SELECT 1 FROM audit_log WHERE project=? AND action='suppress' AND ref=? AND detail='duplicate'",
+          "shop",
+          duplicateId,
+        ),
+      ).not.toBeNull();
+    }
+
+    for (const type of ["result", "deliverable"]) {
+      const res = await call(
+        { op: "reply", parent: root.id, summary: prefix + type, key: "tier-" + ++n, type },
+        internal,
+      );
+      expect(res.status).toBe(200);
+      board.dispatch();
+      expect(defaultTier(res.json.data.fact)).toBe("work");
+      expect(jobsFor(res.json.data.fact.id)).toEqual(["event:" + res.json.data.fact.id]);
+    }
+
+    for (const type of ["discussion", "note"]) {
+      const top = board.publish("host", { topic, type, summary: prefix + "顶层 " + ++n }, "tier-" + n);
+      board.dispatch();
+      expect(top.parents).toEqual([]);
+      if (topic === "room") {
+        expect(defaultTier(top)).toBe("discussion");
+        expect(jobsFor(top.id)[0]?.startsWith("digest:")).toBe(true);
+      } else {
+        expect(defaultTier(top)).toBe("work");
+        expect(jobsFor(top.id)).toEqual(["event:" + top.id]);
+      }
+    }
+
+    for (const [type, summary] of [
+      ["decision", "决定 " + ++n],
+      ["goal.finish", "goal " + n + " SUCCEEDED"],
+    ]) {
+      const critical = board.reply("host", root.id, { topic, type: type!, summary: summary! }, "tier-" + ++n);
+      board.dispatch();
+      expect(defaultTier(critical)).toBe("critical");
+      expect(jobsFor(critical.id)).toEqual(["critical:" + critical.id]);
+    }
+
+    const goal = board.reply("host", root.id, { topic, type: "goal.progress", summary: "进行中 " + ++n }, "tier-" + n);
+    expect(defaultTier(goal)).toBe("work");
+  }
+
+  const root = board.publish("host", { topic: "delivery", type: "task", summary: "自定义分级" }, "custom-root");
+  board.dispatch();
+  notify.configure(board.storeHandle(), { classify: () => "work" });
+  const custom = await call({ op: "reply", parent: root.id, summary: "自定义仍然优先", key: "custom-reply" }, ext);
+  expect(custom.status).toBe(200);
+  board.dispatch();
+  expect(jobsFor(custom.json.data.fact.id)).toEqual(["event:" + custom.json.data.fact.id]);
 });

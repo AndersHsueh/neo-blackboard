@@ -516,7 +516,9 @@ const workType =
   /^(task|result|deliverable|handoff|review|submit|submission|blocked|stall)([._-]|$)/i;
 
 /** Responsibility-based tiers: approvals and final acceptance wake; chatter is archived/merged. */
-export function defaultTier(fact: Pick<Fact, "topic" | "type" | "summary">): Tier {
+type TierFact = Pick<Fact, "topic" | "type" | "summary"> & Partial<Pick<Fact, "parents">>;
+
+export function defaultTier(fact: TierFact): Tier {
   if (criticalType.test(fact.type)) return "critical";
   if (/^goal\./i.test(fact.type)) {
     if (terminalText.test(fact.summary)) return "critical";
@@ -524,10 +526,12 @@ export function defaultTier(fact: Pick<Fact, "topic" | "type" | "summary">): Tie
   }
   if (workType.test(fact.type)) return "work";
   if (fact.topic === "room") return "discussion";
+  // Replies of a discussion type are discussion on every topic; top-level events elsewhere remain work.
+  if (Array.isArray(fact.parents) && fact.parents.length > 0) return "discussion";
   return "work";
 }
 
-export function tierOf(policy: Policy, fact: Pick<Fact, "topic" | "type" | "summary">): Tier {
+export function tierOf(policy: Policy, fact: TierFact): Tier {
   return policy.classify ? policy.classify(fact) : defaultTier(fact);
 }
 
