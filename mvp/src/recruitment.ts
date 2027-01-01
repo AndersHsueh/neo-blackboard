@@ -398,6 +398,14 @@ export class Recruitment {
       .filter((a) => a.revokedAt === null);
   }
 
+  /**
+   * Same authorization as posting a demand (#4 requireAuthorizedPoster): host, org creator,
+   * live appointment whose role has dispatch, or policy authorized poster. Used by the client gateway.
+   */
+  assertAuthorizedPoster(actor: string): void {
+    this.requireAuthorizedPoster(name(actor));
+  }
+
   private requireAuthorizedPoster(actor: string) {
     const who = name(actor);
     if (who === this.host) return;

@@ -271,7 +271,9 @@ export class Board {
         );
         this.s.record("register", g.agent, null);
       }
-      return append(this.s, humanMemberId, result, "external:" + key, [], undefined, undefined);
+      const fact = append(this.s, humanMemberId, result, "external:" + key, [], undefined, undefined);
+      notify.notifyNewProjectManagers(this.s, fact);
+      return fact;
     });
     this.wake();
     return event;

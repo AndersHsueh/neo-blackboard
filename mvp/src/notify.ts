@@ -1127,3 +1127,80 @@ export function report(s: Store): NotifyReport {
     },
   };
 }
+
+/**
+ * G5: notify managers subscribed to room/project.new, inside the transaction that writes the fact.
+ * Dedup key per design: new-project:<factId>:<member>. Internal managers get a ready job with that
+ * dedup; external managers read the event by polling (or webhook), so only the audit is written.
+ * Each member is notified once: an existing job with the dedup key, or an existing
+ * project.new_notified audit row for that key, means already notified.
+ */
+export function notifyNewProjectManagers(s: Store, event: Fact): void {
+  if (event.topic !== "room" || event.type !== "project.new") return;
+  const hasTable = (name: string) =>
+    !!s.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name);
+  const hasAppointments = hasTable("contract_appointments");
+  if (!hasAppointments) return;
+  const hasClientMembers = hasTable("client_members");
+  const rules = s.all<{ agent: string; spec: string }>(
+    "SELECT agent,spec FROM rules WHERE project=? AND through_seq IS NULL ORDER BY id",
+    s.project,
+  );
+  const subscribers = new Set<string>();
+  for (const rule of rules) {
+    let spec: Subscription;
+    try {
+      spec = JSON.parse(rule.spec) as Subscription;
+    } catch {
+      continue;
+    }
+    const filters = Array.isArray(spec.all) ? spec.all : [];
+    const matches = filters.some(
+      (f) =>
+        f.topic === "room" &&
+        f.type === "project.new" &&
+        (f.from === undefined || f.from === event.author),
+    );
+    if (matches) subscribers.add(rule.agent);
+  }
+  for (const agent of [...subscribers].sort()) {
+    const manager = s.one(
+      "SELECT 1 FROM contract_appointments WHERE project=? AND agent=? AND role='manager' AND revoked_at IS NULL LIMIT 1",
+      s.project,
+      agent,
+    );
+    if (!manager) continue;
+    const key = "new-project:" + event.id + ":" + agent;
+    const external =
+      hasClientMembers &&
+      !!s.one(
+        "SELECT 1 FROM client_members WHERE project=? AND employee=? AND origin='external' LIMIT 1",
+        s.project,
+        agent,
+      );
+    if (external) {
+      const seen = s.one(
+        "SELECT 1 FROM audit_log WHERE project=? AND action='project.new_notified' AND agent=? AND ref=? LIMIT 1",
+        s.project,
+        agent,
+        key,
+      );
+      if (seen) continue;
+      s.record("project.new_notified", agent, key, JSON.stringify({ event: event.id, channel: "poll" }));
+      continue;
+    }
+    const inserted = s.run(
+      "INSERT INTO jobs(id,project,agent,workflow,dedup,inputs,state,due) VALUES (?,?,?,?,?,?,'ready',?) ON CONFLICT(project,agent,dedup) DO NOTHING",
+      crypto.randomUUID(),
+      s.project,
+      agent,
+      event.workflow,
+      key,
+      JSON.stringify([event.id]),
+      Date.now(),
+    );
+    if (inserted) {
+      s.record("project.new_notified", agent, key, JSON.stringify({ event: event.id, channel: "job" }));
+    }
+  }
+}
