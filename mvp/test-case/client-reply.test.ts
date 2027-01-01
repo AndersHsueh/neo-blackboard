@@ -19,7 +19,8 @@ afterEach(async () => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-async function setup() {
+async function setup(extraTopics: string[] = []) {
+  const topics = ["room", ...extraTopics];
   const dir = mkdtempSync(join(tmpdir(), "nb33-reply-"));
   dirs.push(dir);
   const path = join(dir, "board.sqlite");
@@ -40,7 +41,7 @@ async function setup() {
   const gateway = new ClientGateway({ board, membership, registry, port: 0, manualWebhook: true });
   const addr = await gateway.start();
   closers.push(() => gateway.close());
-  board.register({ agent: "host", read: ["room"], publish: ["room"] });
+  board.register({ agent: "host", read: topics, publish: topics });
   board.register({ agent: "listener", read: ["room"], publish: ["room"] });
   for (const type of ["task", "discussion", "note", "result"]) {
     board.subscribe({ agent: "listener", name: "listen-" + type, all: [{ topic: "room", type }] });
@@ -62,16 +63,16 @@ async function setup() {
       await registry.registerExternalMember("bridge", {
         employee,
         labels: ["决策"],
-        read: ["room"],
-        publish: ["room"],
+        read: topics,
+        publish: topics,
       });
     }
     const { token } = registry.createInvite("bridge", {
       employee,
       role,
       name: employee,
-      read: ["room"],
-      publish: ["room"],
+      read: topics,
+      publish: topics,
     });
     const joined = await call({ op: "join", invite: token });
     expect(joined.status).toBe(200);
@@ -163,4 +164,109 @@ test("legacy untyped replies to a task default to discussion, keep parents, and 
   expect(board.history().filter((f) => f.type === "task").map((f) => f.id)).toEqual([task.id]);
   const beforeIds = new Set(jobsBefore.map((j) => j.id));
   expect(jobs().filter((j) => !beforeIds.has(j.id) && !j.dedup.startsWith("digest:"))).toEqual([]);
+});
+
+test("non-room replies are permitted by type and retain existing notification tiers", async () => {
+  const topic = "delivery";
+  const { board, call, ext, internal } = await setup([topic]);
+  for (const [agent, type] of [
+    ["task-listener", "task"],
+    ["discussion-listener", "discussion"],
+    ["note-listener", "note"],
+  ] as const) {
+    board.register({ agent, read: [topic], publish: [topic] });
+    board.subscribe({ agent, name: "listen-" + type, all: [{ topic, type }] });
+  }
+  const task = board.publish("host", { topic, type: "task", summary: "交付一个页面" }, "delivery-task");
+  board.dispatch();
+  const jobsFor = (id: string) =>
+    board
+      .storeHandle()
+      .all<{ agent: string; dedup: string; inputs: string }>(
+        "SELECT agent,dedup,inputs FROM jobs WHERE project=? ORDER BY rowid",
+        "shop",
+      )
+      .filter((j) => j.inputs.includes(id));
+
+  const allowed: { token: string; type?: string; expected: string }[] = [
+    { token: ext, expected: "discussion" },
+    { token: ext, type: "discussion", expected: "discussion" },
+    { token: ext, type: "note", expected: "note" },
+    { token: internal, expected: "discussion" },
+    { token: internal, type: "result", expected: "result" },
+  ];
+  for (const [i, c] of allowed.entries()) {
+    const res = await call(
+      {
+        op: "reply",
+        parent: task.id,
+        summary: "非 room 主题的回复 " + i,
+        key: "delivery-ok-" + i,
+        ...(c.type !== undefined ? { type: c.type } : {}),
+      },
+      c.token,
+    );
+    expect(res.status).toBe(200);
+    const fact = res.json.data.fact;
+    expect(fact.topic).toBe(topic);
+    expect(fact.type).toBe(c.expected);
+    expect(fact.parents).toEqual([task.id]);
+    board.dispatch();
+    const jobs = jobsFor(fact.id);
+    if (c.expected === "result") {
+      expect(jobs).toEqual([]);
+    } else {
+      // Only permissions ignore the topic; notification tiers still use the actual topic.
+      expect(defaultTier(fact)).toBe("work");
+      expect(jobs.map((j) => [j.agent, j.dedup])).toEqual([
+        [c.expected + "-listener", "event:" + fact.id],
+      ]);
+    }
+  }
+
+  const before = board.history().length;
+  for (const [i, type] of ["task", "result", "goal.progress"].entries()) {
+    const res = await call(
+      { op: "reply", parent: task.id, summary: "外部工作回复", key: "delivery-work-" + i, type },
+      ext,
+    );
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("FORBIDDEN");
+    expect(res.json.error.message).toContain("reply_external_work_forbidden");
+  }
+  for (const [i, c] of [
+    { type: "approval", summary: "同意" },
+    { type: "decision", summary: "决定" },
+    { type: "goal.finish", summary: "goal SUCCEEDED" },
+  ].entries()) {
+    for (const [j, token] of [internal, ext].entries()) {
+      const res = await call(
+        { op: "reply", parent: task.id, key: "delivery-critical-" + i + "-" + j, ...c },
+        token,
+      );
+      expect(res.status).toBe(403);
+      expect(res.json.error.code).toBe("FORBIDDEN");
+      expect(res.json.error.message).toContain("reply_critical_forbidden");
+    }
+  }
+  expect(board.history().length).toBe(before);
+  expect(board.history().filter((f) => f.topic === topic && f.type === "task").map((f) => f.id)).toEqual([
+    task.id,
+  ]);
+});
+
+test("non-room reply still requires publish permission for that topic", async () => {
+  const { board, call, ext } = await setup();
+  const parent = board.publish(
+    "host",
+    { topic: "room", type: "task", summary: "room task" },
+    "permission-parent",
+  );
+  const res = await call(
+    { op: "reply", parent: parent.id, topic: "delivery", summary: "没有权限", key: "no-permission" },
+    ext,
+  );
+  expect(res.status).toBe(403);
+  expect(res.json.error.code).toBe("FORBIDDEN");
+  expect(res.json.error.message).toContain("cannot publish topic delivery");
 });

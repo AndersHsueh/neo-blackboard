@@ -582,7 +582,9 @@ export class ClientProtocol {
           throw new ContractError("FORBIDDEN", "只有已认证的人类成员可以发布 #新项目#");
         }
         this.membership.assertPublish(auth.peer, topic);
-        const tier = defaultTier({ topic, type, summary });
+        // Reply permissions depend only on the type (and goal terminal summary), not the topic.
+        // Notification routing still classifies the stored fact with its actual topic.
+        const tier = defaultTier({ topic: "room", type, summary });
         if (tier === "critical") {
           throw new ContractError(
             "FORBIDDEN",
