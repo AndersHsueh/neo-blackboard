@@ -19,7 +19,7 @@ import * as notify from "./notify";
 import * as schedule from "./schedule";
 import * as external from "./external";
 import {
-  HUMAN_NEW_PROJECT_SYMBOL,
+  isValidNewProjectProof,
   isNewProjectPayload,
   parseNewProjectText,
 } from "./identity";
@@ -246,7 +246,7 @@ export class Board {
   }
   /** Verified human-only entry for publishing #新项目# facts (#25). */
   publishNewProjectAsHuman(humanMemberId: string, result: Result, key: string, proof: symbol) {
-    if (proof !== HUMAN_NEW_PROJECT_SYMBOL) {
+    if (!isValidNewProjectProof(proof)) {
       throw Error("FORBIDDEN: 只有已认证的人类成员可以发布 #新项目#");
     }
     if (typeof key !== "string" || !key.trim()) throw Error("invalid key");

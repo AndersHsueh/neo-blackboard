@@ -368,7 +368,7 @@ test("OIDC PKCE login, cookie flags, /api/me, PATCH /api/me, password-url, avata
       "X-CSRF-Token": me.csrfToken,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ avatarId: avList.avatars[0].id }),
+    body: JSON.stringify({ defaultAvatar: avList.avatars[0].id }),
   });
   expect(pickRes.status).toBe(200);
   expect(((await pickRes.json()) as any).avatarUrl).toBe(avList.avatars[0].url);
@@ -377,13 +377,17 @@ test("OIDC PKCE login, cookie flags, /api/me, PATCH /api/me, password-url, avata
   expect(defImg.status).toBe(200);
   expect(defImg.headers.get("content-type")).toBe("image/webp");
 
+  // Raw binary PNG upload succeeds (§7.5)
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
-  const fd = new FormData();
-  fd.append("file", new Blob([pngBytes], { type: "image/png" }), "me.png");
   const upOk = await fetch(appBase + "/api/me/avatar", {
     method: "PUT",
-    headers: { Cookie: cookie, Origin: appBase, "X-CSRF-Token": me.csrfToken },
-    body: fd,
+    headers: {
+      Cookie: cookie,
+      Origin: appBase,
+      "X-CSRF-Token": me.csrfToken,
+      "Content-Type": "image/png",
+    },
+    body: pngBytes,
   });
   expect(upOk.status).toBe(200);
   const upMe = (await upOk.json()) as any;
@@ -392,18 +396,32 @@ test("OIDC PKCE login, cookie flags, /api/me, PATCH /api/me, password-url, avata
   expect(customImg.status).toBe(200);
   expect(customImg.headers.get("content-type")).toBe("image/png");
 
-  // SVG disguised as image/png rejected
-  const fdSvg = new FormData();
-  fdSvg.append("file", new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"], { type: "image/png" }), "fake.png");
-  const upSvg = await fetch(appBase + "/api/me/avatar", {
+  // Multipart upload is rejected (§7.5)
+  const fd = new FormData();
+  fd.append("file", new Blob([pngBytes], { type: "image/png" }), "me.png");
+  const upMultipart = await fetch(appBase + "/api/me/avatar", {
     method: "PUT",
     headers: { Cookie: cookie, Origin: appBase, "X-CSRF-Token": me.csrfToken },
-    body: fdSvg,
+    body: fd,
+  });
+  expect(upMultipart.status).toBe(400);
+  expect(((await upMultipart.json()) as any).error.code).toBe("INVALID_AVATAR");
+
+  // SVG disguised as image/png rejected with 400 INVALID_AVATAR
+  const upSvg = await fetch(appBase + "/api/me/avatar", {
+    method: "PUT",
+    headers: {
+      Cookie: cookie,
+      Origin: appBase,
+      "X-CSRF-Token": me.csrfToken,
+      "Content-Type": "image/png",
+    },
+    body: new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"),
   });
   expect(upSvg.status).toBe(400);
   expect(((await upSvg.json()) as any).error.code).toBe("INVALID_AVATAR");
 
-  // > 256 KB rejected
+  // > 256 KB rejected with 413 AVATAR_TOO_LARGE (§7.5)
   const huge = new Uint8Array(MAX_AVATAR_BYTES + 10);
   huge.set(pngBytes, 0);
   const upHuge = await fetch(appBase + "/api/me/avatar", {
@@ -416,8 +434,8 @@ test("OIDC PKCE login, cookie flags, /api/me, PATCH /api/me, password-url, avata
     },
     body: huge,
   });
-  expect(upHuge.status).toBe(400);
-  expect(((await upHuge.json()) as any).error.code).toBe("INVALID_AVATAR");
+  expect(upHuge.status).toBe(413);
+  expect(((await upHuge.json()) as any).error.code).toBe("AVATAR_TOO_LARGE");
 
   // Logout -> 204, subsequent /api/me -> 401 UNAUTHENTICATED
   const out = await fetch(appBase + "/auth/logout", {

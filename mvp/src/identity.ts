@@ -73,6 +73,7 @@ export type IdentityErrorCode =
   | "FORBIDDEN"
   | "INVALID_DISPLAY_NAME"
   | "INVALID_AVATAR"
+  | "AVATAR_TOO_LARGE"
   | "INVALID_PROJECT"
   | "PROJECT_NUMBER_CONFLICT"
   | "LAST_ADMIN_PROTECTED"
@@ -171,7 +172,7 @@ export function validateAvatarBytes(bytes: Uint8Array): AvatarMimeType {
     throw new IdentityError("INVALID_AVATAR", "头像文件为空");
   }
   if (bytes.byteLength > MAX_AVATAR_BYTES) {
-    throw new IdentityError("INVALID_AVATAR", "头像大小不能超过 256 KB");
+    throw new IdentityError("AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
   }
   const mime = sniffAvatarMimeType(bytes);
   if (!mime) {
@@ -264,9 +265,20 @@ export function formatNewProjectSummary(topic: string, projectNumber: string): s
   return `${NEW_PROJECT_TAG} #${topic}# #项目编号:${projectNumber}#`;
 }
 
-export function isNewProjectPayload(topic: string | undefined, type: string | undefined, summary: string | undefined): boolean {
+export function isNewProjectPayload(
+  topic: string | undefined,
+  type: string | undefined,
+  summary: string | undefined,
+): boolean {
   if (topic === NEW_PROJECT_TAG || topic === "new-project" || type === "project.new") return true;
-  if (typeof summary === "string" && summary.includes(NEW_PROJECT_TAG)) return true;
+  if (typeof summary === "string" && summary.includes(NEW_PROJECT_TAG)) {
+    try {
+      parseNewProjectText(summary);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return false;
 }
 
@@ -284,8 +296,12 @@ export function parseNewProjectText(text: string): ValidatedNewProjectInput {
   return validateNewProjectInput({ topic, projectNumber });
 }
 
-// Internal symbol so only verified human identity flows can publish #新项目# to Board.
-export const HUMAN_NEW_PROJECT_SYMBOL = Symbol.for("neo.blackboard.humanNewProject");
+// Module-private unforgeable Symbol(). Never exported and never registered in Symbol.for.
+const NEW_PROJECT_PROOF = Symbol("neo.blackboard.newProjectProof");
+
+export function isValidNewProjectProof(proof: unknown): boolean {
+  return proof === NEW_PROJECT_PROOF;
+}
 
 function hashToken(raw: string): string {
   return createHash("sha256").update(raw).digest("hex");
@@ -887,6 +903,41 @@ export class IdentityStore {
     if (member.status !== "active") {
       throw new IdentityError("MEMBER_DISABLED", "账号已停用");
     }
+    return this.persistNewProject(member.memberId, "web", input, board);
+  }
+
+  /**
+   * Emergency local host operator CLI path for publishing #新项目# (#25).
+   * Verifies hostId matches the organization creator on the board and enforces the exact same rules as Web.
+   */
+  createOrGetNewProjectAsOperator(
+    board: Board,
+    org: string,
+    hostId: string,
+    input: { topic?: unknown; projectNumber?: unknown },
+  ): { project: NewProjectRecord; created: boolean } {
+    const row = board
+      .storeHandle()
+      .one<{ creator: string }>(
+        "SELECT creator FROM contract_orgs WHERE project=? AND org=?",
+        board.project,
+        org,
+      );
+    if (!row || row.creator !== hostId) {
+      throw new IdentityError(
+        "FORBIDDEN",
+        "只有本机宿主操作者（operator）可以通过 CLI 发布 #新项目#",
+      );
+    }
+    return this.persistNewProject(hostId, "operator-cli", input, board);
+  }
+
+  private persistNewProject(
+    actorId: string,
+    via: "web" | "operator-cli",
+    input: { topic?: unknown; projectNumber?: unknown },
+    board?: Board,
+  ): { project: NewProjectRecord; created: boolean } {
     const { topic, projectNumber } = validateNewProjectInput(input);
     const existing = this.db
       .query("SELECT * FROM new_projects WHERE project_number=?")
@@ -935,10 +986,10 @@ export class IdentityStore {
     if (board) {
       const summary = formatNewProjectSummary(topic, projectNumber);
       const fact = board.publishNewProjectAsHuman(
-        member.memberId,
+        actorId,
         { topic: "room", type: "project.new", summary },
         deliveryKey,
-        HUMAN_NEW_PROJECT_SYMBOL,
+        NEW_PROJECT_PROOF,
       );
       factId = fact.id;
     }
@@ -948,13 +999,14 @@ export class IdentityStore {
         .query(
           "INSERT INTO new_projects(project_number, id, topic, created_by, created_at, fact_id, delivery_key) VALUES (?,?,?,?,?,?,?)",
         )
-        .run(projectNumber, id, topic, member.memberId, now, factId, deliveryKey);
-      this.recordAudit(member.memberId, "project.created", projectNumber, {
+        .run(projectNumber, id, topic, actorId, now, factId, deliveryKey);
+      this.recordAudit(actorId, "project.created", projectNumber, {
         id,
         topic,
         projectNumber,
         factId,
         deliveryKey,
+        via,
       });
     })();
 
@@ -965,7 +1017,7 @@ export class IdentityStore {
         projectNumber,
         topic,
         createdAt: now,
-        createdBy: member.memberId,
+        createdBy: actorId,
         factId,
         deliveryKey,
       },

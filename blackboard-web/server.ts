@@ -865,42 +865,50 @@ export function createAppServer(options: CreateServerOptions = {}) {
         });
       }
       if (pathname === "/api/me/avatar" && req.method === "PUT") {
-        const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+        const mediaType = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
         try {
-          if (ct.includes("application/json")) {
-            const body = (await req.json()) as { avatarId?: unknown };
-            if (typeof body?.avatarId !== "string" || !body.avatarId) {
-              return jsonError(400, "INVALID_AVATAR", "缺少 avatarId");
+          if (mediaType === "application/json") {
+            const body = (await req.json()) as { defaultAvatar?: unknown };
+            if (typeof body?.defaultAvatar !== "string" || !body.defaultAvatar) {
+              return jsonError(400, "INVALID_AVATAR", "缺少 defaultAvatar");
             }
             const defaults = listDefaultAvatars(botIconsDir);
-            const updated = identityStore.setDefaultAvatar(member.memberId, body.avatarId, defaults);
+            const updated = identityStore.setDefaultAvatar(
+              member.memberId,
+              body.defaultAvatar,
+              defaults,
+            );
             return Response.json(buildMePayload(updated, session.csrfToken), {
               headers: { "Cache-Control": "no-store" },
             });
           }
-          let bytes: Uint8Array;
-          if (ct.includes("multipart/form-data")) {
-            const form = await req.formData();
-            const file = form.get("file") ?? form.get("avatar");
-            if (!(file instanceof Blob)) {
-              return jsonError(400, "INVALID_AVATAR", "缺少上传文件");
-            }
-            if (file.size > MAX_AVATAR_BYTES) {
-              return jsonError(400, "INVALID_AVATAR", "头像大小不能超过 256 KB");
-            }
-            bytes = new Uint8Array(await file.arrayBuffer());
-          } else {
-            const cl = Number(req.headers.get("content-length") ?? "0");
-            if (cl > MAX_AVATAR_BYTES) {
-              return jsonError(400, "INVALID_AVATAR", "头像大小不能超过 256 KB");
-            }
-            bytes = new Uint8Array(await req.arrayBuffer());
+          if (mediaType !== "image/png" && mediaType !== "image/jpeg" && mediaType !== "image/webp") {
+            return jsonError(
+              400,
+              "INVALID_AVATAR",
+              "仅支持 application/json 或 image/png、image/jpeg、image/webp 二进制上传",
+            );
+          }
+          const cl = Number(req.headers.get("content-length") ?? "0");
+          if (cl > MAX_AVATAR_BYTES) {
+            return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
+          }
+          const bytes = new Uint8Array(await req.arrayBuffer());
+          if (bytes.byteLength > MAX_AVATAR_BYTES) {
+            return jsonError(413, "AVATAR_TOO_LARGE", "头像大小不能超过 256 KB");
           }
           const { member: updated } = identityStore.uploadCustomAvatar(member.memberId, bytes);
           return Response.json(buildMePayload(updated, session.csrfToken), {
             headers: { "Cache-Control": "no-store" },
           });
         } catch (err) {
+          if (err instanceof IdentityError && err.code === "AVATAR_TOO_LARGE") {
+            return jsonError(
+              413,
+              "AVATAR_TOO_LARGE",
+              err.message.replace(/^AVATAR_TOO_LARGE:\s*/, ""),
+            );
+          }
           if (err instanceof IdentityError && err.code === "INVALID_AVATAR") {
             return jsonError(
               400,

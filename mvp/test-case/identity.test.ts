@@ -184,7 +184,7 @@ test("avatars: magic-byte sniffing, 256 KB cap, reject SVG, deterministic defaul
 
   const tooBig = new Uint8Array(MAX_AVATAR_BYTES + 1);
   tooBig.set(png, 0);
-  expect(() => validateAvatarBytes(tooBig)).toThrow(/INVALID_AVATAR/);
+  expect(() => validateAvatarBytes(tooBig)).toThrow(/AVATAR_TOO_LARGE/);
 
   const botIconsDir = resolve(import.meta.dir, "../../bot-icons");
   const defaults = listDefaultAvatars(botIconsDir);
@@ -291,4 +291,173 @@ test("#新项目# unified validation, idempotency, conflict, GM offline queue, a
   ).toThrow(/FORBIDDEN/);
 
   expect(formatMemberDisplayName("Anders", "human")).toBe("Anders (人类)");
+
+  // A: Unforgeable private Symbol() proof — Symbol.for and fresh Symbol cannot forge publishNewProjectAsHuman
+  const eventsBeforeForge = board.history().length;
+  for (const fakeProof of [
+    Symbol.for("neo.blackboard.humanNewProject"),
+    Symbol.for("neo.blackboard.newProjectProof"),
+    Symbol("neo.blackboard.newProjectProof"),
+  ]) {
+    expect(() =>
+      board.publishNewProjectAsHuman(
+        "agent-1",
+        { topic: "room", type: "project.new", summary: "#新项目# #伪造# #项目编号:P0099#" },
+        "new-project:P0099",
+        fakeProof,
+      ),
+    ).toThrow(/FORBIDDEN/);
+  }
+  expect(board.history().length).toBe(eventsBeforeForge);
+
+  // B: Narrowed #新项目# detection — mentioning #新项目# without a complete declaration is allowed;
+  // complete declaration by agent is rejected and NOT written to DB.
+  const mentionFact = board.publish(
+    "agent-1",
+    { topic: "room", type: "news", summary: "我们来讨论一下 #新项目# 的审批流程" },
+    "k-mention-1",
+  );
+  expect(mentionFact.summary).toContain("#新项目#");
+  expect(board.history().some((f) => f.id === mentionFact.id)).toBe(true);
+
+  const mentionReply = board.reply(
+    "agent-1",
+    mentionFact.id,
+    { topic: "room", type: "news", summary: "同意，#新项目# 只走人类入口" },
+    "k-mention-reply",
+  );
+  expect(board.history().some((f) => f.id === mentionReply.id)).toBe(true);
+
+  const mentionApi = proto.dispatchAuthenticated(
+    auth,
+    redeemed.token,
+    "publish",
+    {
+      v: 1,
+      id: "req-mention",
+      op: "publish",
+      topic: "room",
+      type: "news",
+      summary: "提醒：#新项目# 需要编号和主题",
+      key: "k-ext-mention",
+    },
+    "network",
+  );
+  expect(mentionApi.kind).toBe("data");
+
+  const countBeforeReject = board.history().length;
+  expect(() =>
+    board.publish(
+      "agent-1",
+      { topic: "room", type: "news", summary: "#新项目# #完整声明# #项目编号:P0003#" },
+      "k-full-decl",
+    ),
+  ).toThrow(/FORBIDDEN/);
+  expect(() =>
+    board.reply(
+      "agent-1",
+      mentionFact.id,
+      { topic: "room", type: "news", summary: "#新项目# #回复完整声明# #项目编号:P0004#" },
+      "k-reply-decl",
+    ),
+  ).toThrow(/FORBIDDEN/);
+  expect(board.history().length).toBe(countBeforeReject);
+
+  // C: Emergency local host operator CLI path for #新项目#
+  const opFirst = store.createOrGetNewProjectAsOperator(board, "studio", "bridge", {
+    topic: "应急项目",
+    projectNumber: "P0007",
+  });
+  expect(opFirst.created).toBe(true);
+  expect(opFirst.project.createdBy).toBe("bridge");
+  // Idempotent repeat via operator
+  const opRepeat = store.createOrGetNewProjectAsOperator(board, "studio", "bridge", {
+    topic: "应急项目",
+    projectNumber: "P0007",
+  });
+  expect(opRepeat.created).toBe(false);
+  // Conflict via operator
+  expect(() =>
+    store.createOrGetNewProjectAsOperator(board, "studio", "bridge", {
+      topic: "冲突主题",
+      projectNumber: "P0007",
+    }),
+  ).toThrow(/PROJECT_NUMBER_CONFLICT/);
+  // Non-host rejected with FORBIDDEN and nothing written
+  const projectsBeforeBadOp = store.listNewProjects().length;
+  const eventsBeforeBadOp = board.history().length;
+  expect(() =>
+    store.createOrGetNewProjectAsOperator(board, "studio", "not-host", {
+      topic: "越权项目",
+      projectNumber: "P0008",
+    }),
+  ).toThrow(/FORBIDDEN/);
+  expect(store.listNewProjects().length).toBe(projectsBeforeBadOp);
+  expect(board.history().length).toBe(eventsBeforeBadOp);
+});
+
+test("operator CLI subprocess: host can run client-host.ts project-create, non-host is rejected", () => {
+  const dir = tempDir("nb25-cli-op-");
+  const { board, dbPath } = makeBoard(dir, 11);
+  board.contracts.createOrganization({
+    v: 2,
+    project: board.project,
+    org: "studio",
+    by: "bridge",
+    roles: { worker: ["submit"] },
+  });
+  const cliScript = resolve(import.meta.dir, "../client-host.ts");
+
+  const okProc = Bun.spawnSync(
+    [
+      "bun",
+      cliScript,
+      "project-create",
+      "--db",
+      dbPath,
+      "--project",
+      board.project,
+      "--org",
+      "studio",
+      "--host",
+      "bridge",
+      "--topic",
+      "本机应急",
+      "--number",
+      "P0010",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(okProc.exitCode).toBe(0);
+  const parsed = JSON.parse(okProc.stdout.toString("utf8")) as {
+    created: boolean;
+    project: { projectNumber: string; topic: string; createdBy: string };
+  };
+  expect(parsed.created).toBe(true);
+  expect(parsed.project.projectNumber).toBe("P0010");
+  expect(parsed.project.topic).toBe("本机应急");
+  expect(parsed.project.createdBy).toBe("bridge");
+
+  const badProc = Bun.spawnSync(
+    [
+      "bun",
+      cliScript,
+      "project-create",
+      "--db",
+      dbPath,
+      "--project",
+      board.project,
+      "--org",
+      "studio",
+      "--host",
+      "impostor",
+      "--topic",
+      "越权",
+      "--number",
+      "P0011",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(badProc.exitCode).not.toBe(0);
+  expect(badProc.stderr.toString("utf8")).toContain("FORBIDDEN");
 });
