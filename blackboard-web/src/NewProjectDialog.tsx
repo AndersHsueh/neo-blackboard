@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
 import { tr } from "./i18n";
 import { createProject, type CreatedProject, type ExistingProject, type FetchFailure } from "./api";
 import { canSubmitNewProject, canonicalProjectNumber } from "./project-number";
+import { createSubmitGate } from "./submit-gate";
 
 type SubmitFeedback =
   | { kind: "duplicate"; project: CreatedProject }
@@ -28,6 +29,8 @@ export function NewProjectDialog({
   const [projectNumber, setProjectNumber] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<SubmitFeedback | null>(null);
+  // Disables submit synchronously from the first click until the request returns.
+  const gate = useRef(createSubmitGate()).current;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -48,11 +51,12 @@ export function NewProjectDialog({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!canSubmit || submitting) return;
+    if (!canSubmit || submitting || gate.busy) return;
     setSubmitting(true);
     setFeedback(null);
-    const result = await createProject({ topic, projectNumber }, csrfToken);
+    const result = await gate.run(() => createProject({ topic, projectNumber }, csrfToken));
     setSubmitting(false);
+    if (result === undefined) return;
     if (result.ok) {
       if (result.created) {
         onCreated?.(result.project);

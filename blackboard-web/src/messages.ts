@@ -328,7 +328,10 @@ export const messages = {
   提交: ["Submit", "送信"],
   "提交中…": ["Submitting…", "送信中…"],
   该项目已存在: ["This project already exists.", "このプロジェクトはすでに存在します。"],
-  "已创建 {0} · {1}": ["Created {0} · {1}", "{0} · {1} を作成しました"],
+  "已创建 {0} · {1}（已登记到当前白板）": [
+    "Created {0} · {1} (registered on the current board)",
+    "{0} · {1} を作成しました（現在のボードに登録済み）",
+  ],
   "将登记为：{0}": ["Will be registered as: {0}", "登録される番号：{0}"],
   "提示：P 加至少 4 位数字，例如 P0001；小写 p 和多余的前导零会自动规范化": [
     "Hint: P followed by at least 4 digits, e.g. P0001; lowercase p and extra leading zeros are normalized automatically.",

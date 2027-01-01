@@ -373,7 +373,7 @@ function App() {
           onClose={() => setNewProjectOpen(false)}
           onCreated={(project) => {
             // created:true -> the dialog closes itself; show a ~3s toast and refresh projects/sources now.
-            setToast(tr("已创建 {0} · {1}", project.projectNumber, project.topic));
+            setToast(tr("已创建 {0} · {1}（已登记到当前白板）", project.projectNumber, project.topic));
             void loadMe();
             setReload((n) => n + 1);
           }}
