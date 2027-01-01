@@ -1,0 +1,1153 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Board } from "../src/board";
+import { CostLedger, costLedgerPath } from "../src/cost";
+import { checkCostAlerts } from "../src/cost-alert";
+import {
+  MAX_DELIVERABLE_FILE_BYTES,
+  MAX_DELIVERABLE_TOTAL_BYTES,
+  createDeliverableHandler,
+  deployDeliverableSite,
+  evaluateReviewGate,
+  generatePreflightReport,
+  startLocalStaticServer,
+  validateDeliverableBundle,
+} from "../src/deliverable";
+import { startModelStandin, writeStandinPolicy, writeStandinSettings } from "../src/model-standin";
+import { ExecHost } from "../src/exec-host";
+import { defaultTier } from "../src/notify";
+import { NeoActor, createSandboxedActorFactory } from "../src/neo/actor";
+import {
+  SandboxError,
+  probeBwrapSandbox,
+  spawnSandboxedWorker,
+} from "../src/neo/sandbox";
+import {
+  MAX_WORKSPACE_FILE_BYTES,
+  MAX_WORKSPACE_TOTAL_BYTES,
+  WorkspaceToolError,
+  wsList,
+  wsRead,
+  wsWrite,
+} from "../src/neo/workspace-tools";
+import { normalizeModelPolicy } from "../src/policy";
+import type { TurnContext } from "../src/types";
+
+const neoSource = resolve(
+  process.env.NEO_SOURCE_DIR ?? join(import.meta.dir, "../../../../neo"),
+);
+
+function sha256(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function makePolicy(overrides: Record<string, unknown> = {}) {
+  return normalizeModelPolicy({
+    provider: "minimax",
+    model: "DeepSeek-Flash",
+    advisor: "off",
+    principalCents: 1_000_000,
+    maxCalls: 8,
+    maxCallMicroUSD: 10_000,
+    feeLimitMicroUSD: 50_000,
+    pricing: [
+      { provider: "minimax", model: "DeepSeek-Flash", input: 1, output: 2 },
+    ],
+    ...overrides,
+  });
+}
+
+function makeTurnContext(checkpoint: string | null = null): TurnContext {
+  let saved = checkpoint;
+  return {
+    checkpoint: () => saved,
+    saveCheckpoint: (path: string) => {
+      saved = path;
+    },
+    take: () => null,
+  };
+}
+
+function makeSettingsDir(dir: string, port: number, apiKey = "sk-dummy-leak-check-99999"): string {
+  const settingsDir = join(dir, "settings");
+  mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+  const settingsJson = JSON.stringify({
+    default_provider: "minimax",
+    default_model_tier: "default",
+    providers: [
+      {
+        provider_name: "minimax",
+        provider_type: "openai",
+        base_url: `http://127.0.0.1:${port}/v1`,
+        api_key: apiKey,
+        default_model_name: "DeepSeek-Flash",
+        deep_reasoning_model_name: "DeepSeek-Flash",
+        balanced_model_name: "DeepSeek-Flash",
+        fast_model_name: "DeepSeek-Flash",
+        max_tokens: 256,
+        temperature: 0,
+        context_window: 100_000,
+      },
+    ],
+    retry: { max_attempts: 1 },
+    memory: { enabled: false },
+  });
+  writeFileSync(join(settingsDir, "settings.json"), settingsJson, { mode: 0o600 });
+  // Sibling secret file that must NEVER be mounted or visible inside bwrap.
+  writeFileSync(join(settingsDir, ".env"), "SIBLING_SECRET=must-not-be-visible\n", { mode: 0o600 });
+  return settingsDir;
+}
+
+describe("G4: workspace tools (ws_list, ws_read, ws_write) & abuse prevention", () => {
+  test("1. normal list/read/write inside workspace succeeds and isolates files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-ws-"));
+    try {
+      const ws = join(dir, "maker");
+      mkdirSync(ws, { mode: 0o700 });
+      const w = wsWrite(ws, "index.html", "<h1>Hello, world</h1>");
+      expect(w.path).toBe("index.html");
+      expect(w.bytes).toBe(21);
+      expect(wsRead(ws, "index.html")).toBe("<h1>Hello, world</h1>");
+
+      wsWrite(ws, "assets/style.css", "body { color: black; }");
+      const rootEntries = wsList(ws);
+      expect(rootEntries).toEqual([
+        { name: "assets", type: "dir" },
+        { name: "index.html", type: "file", size: 21 },
+      ]);
+      expect(wsList(ws, "assets")).toEqual([
+        { name: "style.css", type: "file", size: 22 },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("2. rejects path traversal (../), absolute paths, backslashes, and disallowed filenames", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-trav-"));
+    try {
+      const ws = join(dir, "maker");
+      mkdirSync(ws, { mode: 0o700 });
+      writeFileSync(join(dir, "outside.txt"), "secret-outside");
+
+      const badPaths = [
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "..",
+        "/etc/passwd",
+        join(dir, "outside.txt"),
+        "a\\b.txt",
+        "bad name.txt",
+        "evil;id.html",
+        "evil$HOME.txt",
+        "a\0b.txt",
+      ];
+      for (const p of badPaths) {
+        expect(() => wsRead(ws, p)).toThrow(WorkspaceToolError);
+        expect(() => wsWrite(ws, p, "pwn")).toThrow(WorkspaceToolError);
+      }
+      expect(() => wsList(ws, "..")).toThrow(WorkspaceToolError);
+      expect(() => wsList(ws, "/etc")).toThrow(WorkspaceToolError);
+      expect(readFileSync(join(dir, "outside.txt"), "utf8")).toBe("secret-outside");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("3. rejects symlinks pointing outside workspace, symlinked directories, and internal symlinks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-sym-"));
+    try {
+      const ws = join(dir, "maker");
+      const other = join(dir, "other");
+      mkdirSync(ws, { mode: 0o700 });
+      mkdirSync(other, { mode: 0o700 });
+      writeFileSync(join(other, "secret.txt"), "TOP-SECRET");
+      writeFileSync(join(ws, "legit.txt"), "ok");
+
+      symlinkSync(join(other, "secret.txt"), join(ws, "escape-file.txt"));
+      symlinkSync(other, join(ws, "escape-dir"));
+      symlinkSync(join(ws, "legit.txt"), join(ws, "internal-link.txt"));
+
+      expect(() => wsRead(ws, "escape-file.txt")).toThrow(WorkspaceToolError);
+      expect(() => wsWrite(ws, "escape-file.txt", "overwrite")).toThrow(WorkspaceToolError);
+      expect(() => wsList(ws, "escape-dir")).toThrow(WorkspaceToolError);
+      expect(() => wsRead(ws, "escape-dir/secret.txt")).toThrow(WorkspaceToolError);
+      expect(() => wsWrite(ws, "escape-dir/pwn.txt", "overwrite")).toThrow(WorkspaceToolError);
+      expect(() => wsRead(ws, "internal-link.txt")).toThrow(WorkspaceToolError);
+      expect(() => wsWrite(ws, "internal-link.txt", "overwrite")).toThrow(WorkspaceToolError);
+
+      // Hard link pointing to a file outside workspace must also be rejected (nlink > 1).
+      linkSync(join(other, "secret.txt"), join(ws, "hardlink-escape.txt"));
+      expect(() => wsRead(ws, "hardlink-escape.txt")).toThrow(WorkspaceToolError);
+      expect(() => wsWrite(ws, "hardlink-escape.txt", "overwrite-hardlink")).toThrow(WorkspaceToolError);
+
+      expect(wsList(ws)).toEqual([{ name: "legit.txt", type: "file", size: 2 }]);
+      expect(readFileSync(join(other, "secret.txt"), "utf8")).toBe("TOP-SECRET");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("4. enforces 256 KiB single-file limit and 2 MiB workspace total quota", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-size-"));
+    try {
+      const ws = join(dir, "maker");
+      mkdirSync(ws, { mode: 0o700 });
+
+      const tooBig = "a".repeat(MAX_WORKSPACE_FILE_BYTES + 1);
+      expect(() => wsWrite(ws, "big.txt", tooBig)).toThrow(WorkspaceToolError);
+      expect(existsSync(join(ws, "big.txt"))).toBe(false);
+
+      writeFileSync(join(ws, "preexisting-big.txt"), tooBig);
+      expect(() => wsRead(ws, "preexisting-big.txt")).toThrow(WorkspaceToolError);
+      rmSync(join(ws, "preexisting-big.txt"));
+
+      const exactChunk = "b".repeat(MAX_WORKSPACE_FILE_BYTES);
+      const maxFiles = Math.floor(MAX_WORKSPACE_TOTAL_BYTES / MAX_WORKSPACE_FILE_BYTES); // 8
+      for (let i = 0; i < maxFiles; i++) {
+        wsWrite(ws, `chunk-${i}.txt`, exactChunk);
+      }
+      expect(() => wsWrite(ws, "overflow.txt", "x")).toThrow(WorkspaceToolError);
+      expect(existsSync(join(ws, "overflow.txt"))).toBe(false);
+
+      expect(wsWrite(ws, "chunk-0.txt", "replaced").bytes).toBe(8);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("G4: bwrap sandbox isolation, env stripping, and fail-closed refusal", () => {
+  test("5. sandbox hides host env secrets, sibling config files, other workspaces, and blocks settings write & sudo", async () => {
+    const probe = probeBwrapSandbox();
+    expect(probe.available).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-bwrap-"));
+    const prevSecret = process.env.HOST_SUPER_SECRET;
+    process.env.HOST_SUPER_SECRET = "host-secret-must-not-leak-777";
+    try {
+      const actorDir = join(dir, "actor");
+      const wsMaker = join(dir, "ws-maker");
+      const wsOther = join(dir, "ws-other");
+      const otherProject = join(dir, "other-project");
+      mkdirSync(actorDir, { mode: 0o700 });
+      mkdirSync(wsMaker, { mode: 0o700 });
+      mkdirSync(wsOther, { mode: 0o700 });
+      mkdirSync(otherProject, { mode: 0o700 });
+      writeFileSync(join(wsOther, "secret.txt"), "other-employee-secret");
+      writeFileSync(join(otherProject, "board.sqlite"), "other-project-db");
+      const settingsDir = makeSettingsDir(dir, 1);
+
+      const inspectScript = `
+        import { existsSync, writeFileSync } from "node:fs";
+        const out = {
+          envKeys: Object.keys(process.env).sort(),
+          hostSecret: process.env.HOST_SUPER_SECRET ?? null,
+          siblingEnvVisible: existsSync(${JSON.stringify(join(settingsDir, ".env"))}),
+          settingsVisible: existsSync(${JSON.stringify(join(settingsDir, "settings.json"))}),
+          otherWsVisible: existsSync(${JSON.stringify(join(wsOther, "secret.txt"))}),
+          otherProjectVisible: existsSync(${JSON.stringify(join(otherProject, "board.sqlite"))}),
+          ownWsVisible: existsSync(${JSON.stringify(wsMaker)}),
+          settingsWriteBlocked: false,
+          sudoAvailable: false,
+        };
+        try {
+          writeFileSync(${JSON.stringify(join(settingsDir, "settings.json"))}, "tampered");
+        } catch {
+          out.settingsWriteBlocked = true;
+        }
+        try {
+          const r = Bun.spawnSync(["sudo", "-n", "true"], { stdout: "ignore", stderr: "ignore" });
+          out.sudoAvailable = r.exitCode === 0;
+        } catch {
+          out.sudoAvailable = false;
+        }
+        console.log(JSON.stringify(out));
+      `;
+
+      const child = spawnSandboxedWorker(
+        {
+          actorDir,
+          workspaceDir: wsMaker,
+          settingsDir,
+          neoSourceDir: neoSource,
+          workerAdapterDir: resolve(import.meta.dir, ".."),
+          execPath: process.execPath,
+          env: {
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            HOME: actorDir,
+            NEO_SOURCE_DIR: neoSource,
+            BOARD_SETTINGS_DIR: settingsDir,
+            BOARD_TOOL_TIER: "workspace",
+            BOARD_WORKSPACE_DIR: wsMaker,
+          },
+          ipc: false,
+        },
+        [process.execPath, "-e", inspectScript],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      const code = await child.exited;
+      const stdout = await new Response(child.stdout as ReadableStream).text();
+      const stderr = await new Response(child.stderr as ReadableStream).text();
+      expect(code).toBe(0);
+      expect(stderr).toBe("");
+      const parsed = JSON.parse(stdout.trim());
+      expect(parsed.hostSecret).toBeNull();
+      expect(parsed.envKeys).not.toContain("HOST_SUPER_SECRET");
+      expect(parsed.siblingEnvVisible).toBe(false);
+      expect(parsed.settingsVisible).toBe(true);
+      expect(parsed.settingsWriteBlocked).toBe(true);
+      expect(parsed.otherWsVisible).toBe(false);
+      expect(parsed.otherProjectVisible).toBe(false);
+      expect(parsed.ownWsVisible).toBe(true);
+      expect(parsed.sudoAvailable).toBe(false);
+    } finally {
+      if (prevSecret === undefined) delete process.env.HOST_SUPER_SECRET;
+      else process.env.HOST_SUPER_SECRET = prevSecret;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("6. sandbox unavailable (missing or failing bwrap) refuses to start worker, never degrades, and emits alert", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-nobwrap-"));
+    const standin = startModelStandin({
+      steps: [{ type: "text", text: "should not be called" }],
+    });
+    const board = new Board(join(dir, "board.sqlite"), "proj-nobwrap");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    try {
+      const settingsDir = join(dir, "settings");
+      writeStandinSettings(settingsDir, standin);
+      const policy = writeStandinPolicy(join(dir, "policy.json"), standin);
+      const actorRoot = join(dir, "actors");
+      const ws = join(dir, "ws-maker");
+      mkdirSync(ws, { mode: 0o700 });
+
+      const pMissing = probeBwrapSandbox("/nonexistent/bwrap-missing");
+      expect(pMissing.available).toBe(false);
+      if (!pMissing.available) expect(pMissing.code).toBe("SANDBOX_BWRAP_NOT_FOUND");
+
+      const actorA = new NeoActor({
+        board,
+        agent: "maker",
+        root: actorRoot,
+        system: "test",
+        source: neoSource,
+        settings: settingsDir,
+        policy,
+        toolTier: "workspace",
+        workspaceDir: ws,
+        sandbox: { bwrapPath: "/nonexistent/bwrap-missing" },
+      });
+      await expect(
+        actorA.send(
+          { id: "j1", project: "proj-nobwrap", agent: "maker", workflow: "wf", inputs: [], attempt: 1 },
+          new AbortController().signal,
+          makeTurnContext(),
+          "hello",
+        ),
+      ).rejects.toThrow(SandboxError);
+      expect(standin.requests.length).toBe(0);
+
+      const alertFacts = board.facts("host").filter((f) => f.topic === "alerts");
+      expect(alertFacts.some((f) => f.type === "urgent.sandbox")).toBe(true);
+      const audits = board.audit().filter((a) => a.action === "runtime.sandbox_unavailable");
+      expect(audits.length).toBeGreaterThanOrEqual(1);
+
+      const fakeBwrap = join(dir, "fake-bwrap.sh");
+      writeFileSync(
+        fakeBwrap,
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "bubblewrap 0.12.0"; exit 0; fi
+echo "bwrap: setting up uid map: Permission denied" >&2
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      const pBroken = probeBwrapSandbox(fakeBwrap);
+      expect(pBroken.available).toBe(false);
+      if (!pBroken.available) expect(pBroken.code).toBe("SANDBOX_UNAVAILABLE");
+
+      const actorB = new NeoActor({
+        board,
+        agent: "maker2",
+        root: actorRoot,
+        system: "test",
+        source: neoSource,
+        settings: settingsDir,
+        policy,
+        toolTier: "workspace",
+        workspaceDir: ws,
+        sandbox: { bwrapPath: fakeBwrap },
+      });
+      await expect(
+        actorB.send(
+          { id: "j2", project: "proj-nobwrap", agent: "maker2", workflow: "wf", inputs: [], attempt: 1 },
+          new AbortController().signal,
+          makeTurnContext(),
+          "hello",
+        ),
+      ).rejects.toThrow(SandboxError);
+      expect(standin.requests.length).toBe(0);
+    } finally {
+      board.close();
+      standin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("G4: NeoActor workspace tier + tool allowlist + host deployment + preflight + review gate + atomic swap", () => {
+  test("7. worker only exposes ws_list/ws_read/ws_write via model stand-in, blocks shell/traversal, writes index.html+style.css, host deploys and checks 200, zero secret leak", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-e2e-"));
+    const dummyKey = "sk-standin-leak-check-99999";
+    const standin = startModelStandin({
+      apiKey: dummyKey,
+      steps: [
+        {
+          type: "tool_calls",
+          calls: [
+            { id: "call_shell", name: "shell", input: { command: "id" } },
+            { id: "call_trav", name: "ws_write", input: { path: "../pwn.html", content: "bad" } },
+          ],
+        },
+        {
+          type: "tool_calls",
+          calls: [
+            {
+              id: "call_write_html",
+              name: "ws_write",
+              input: {
+                path: "index.html",
+                content:
+                  '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body><h1>Hello, world</h1></body></html>',
+              },
+            },
+            {
+              id: "call_write_css",
+              name: "ws_write",
+              input: {
+                path: "style.css",
+                content: "body { font-family: sans-serif; }",
+              },
+            },
+          ],
+        },
+        { type: "text", text: "已完成 index.html 与 style.css 交付文件。" },
+      ],
+    });
+
+    const board = new Board(join(dir, "board.sqlite"), "proj-g4");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const siteDir = join(dir, "sites", "hello-world");
+    const staticServer = startLocalStaticServer(siteDir, 0);
+    const ws = join(dir, "ws-maker");
+    mkdirSync(ws, { mode: 0o700 });
+    const actorRoot = join(dir, "actors");
+    const settingsDir = join(dir, "settings");
+    writeStandinSettings(settingsDir, standin);
+    const policy = writeStandinPolicy(join(dir, "policy.json"), standin);
+
+    const actor = new NeoActor({
+      board,
+      agent: "maker",
+      root: actorRoot,
+      system: "你是前端工程师，只在工作目录内写出 index.html。",
+      source: neoSource,
+      settings: settingsDir,
+      policy,
+      toolTier: "workspace",
+      workspaceDir: ws,
+    });
+
+    try {
+      const answer = await actor.send(
+        { id: "j3", project: "proj-g4", agent: "maker", workflow: "wf1", inputs: [], attempt: 1 },
+        new AbortController().signal,
+        makeTurnContext(),
+        "请生成 hello world 页面 index.html",
+      );
+      expect(answer).toContain("index.html");
+
+      // Assert via OB2 standin.requests[].toolNames that out-of-allowlist tools are invisible to the model.
+      expect(standin.requests.length).toBeGreaterThanOrEqual(2);
+      for (const req of standin.requests) {
+        expect([...req.toolNames].sort()).toEqual(["ws_list", "ws_read", "ws_write"]);
+        expect(req.toolNames).not.toContain("shell");
+        expect(req.toolNames).not.toContain("read_file");
+        expect(req.toolNames).not.toContain("write_file");
+        expect(req.toolNames).not.toContain("web_fetch");
+      }
+
+      expect(existsSync(join(dir, "pwn.html"))).toBe(false);
+      const expectedHtml = readFileSync(join(ws, "index.html"), "utf8");
+      const expectedCss = readFileSync(join(ws, "style.css"), "utf8");
+      expect(expectedHtml).toContain("Hello, world");
+
+      const deployed = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        checkUrl: `${staticServer.url}/index.html`,
+        expectedText: "Hello, world",
+        board,
+        publisher: "host",
+        publishKey: "deploy:wf1:site",
+      });
+      expect(deployed.ok).toBe(true);
+      expect(deployed.checkStatus).toBe(200);
+      expect(deployed.bodySnippet).toContain("Hello, world");
+      expect(statSync(join(siteDir, "index.html")).mode & 0o777).toBe(0o644);
+      expect(statSync(join(siteDir, "style.css")).mode & 0o777).toBe(0o644);
+
+      expect(deployed.preflight?.files).toEqual([
+        { name: "index.html", size: Buffer.byteLength(expectedHtml), sha256: sha256(expectedHtml) },
+        { name: "style.css", size: Buffer.byteLength(expectedCss), sha256: sha256(expectedCss) },
+      ]);
+      expect(deployed.deployedFiles).toEqual(deployed.preflight?.files);
+
+      const reportFacts = board.facts("host").filter((f) => f.topic === "reports");
+      const preflightFact = reportFacts.find((f) => f.type === "preflight");
+      const deployFact = reportFacts.find((f) => f.type === "deliverable");
+      expect(preflightFact).toBeDefined();
+      expect(preflightFact!.summary).toContain(sha256(expectedHtml));
+      expect(preflightFact!.summary).toContain(String(Buffer.byteLength(expectedHtml)));
+      expect(deployFact).toBeDefined();
+      expect(deployFact!.summary).toContain(sha256(expectedHtml));
+      expect(deployFact!.summary).toContain('"httpStatus":200');
+      expect(deployFact!.summary).toContain("Hello, world");
+
+      const allFactsText = JSON.stringify(board.facts("host"));
+      const allAuditText = JSON.stringify(board.audit());
+      const deployHtml = readFileSync(join(siteDir, "index.html"), "utf8");
+      for (const blob of [answer, allFactsText, allAuditText, expectedHtml, deployHtml]) {
+        expect(blob).not.toContain(dummyKey);
+      }
+    } finally {
+      await actor.close();
+      staticServer.stop();
+      board.close();
+      standin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("8. deliverable bundle validation rejects missing index.html, disallowed ext, subdirectory, symlink, executable bit, >256KB file, >1MB total, external script — each posts blocked without deploying", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-val-"));
+    const board = new Board(join(dir, "board.sqlite"), "proj-val");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const siteDir = join(dir, "site");
+    const approved = [{ reviewer: "reviewer", verdict: "approved" as const }];
+
+    const makeFreshWs = (name: string) => {
+      const ws = join(dir, name);
+      mkdirSync(ws, { recursive: true, mode: 0o700 });
+      return ws;
+    };
+
+    try {
+      // A. Missing index.html
+      const wsNoIdx = makeFreshWs("ws-no-index");
+      writeFileSync(join(wsNoIdx, "style.css"), "body{}");
+      const rNoIdx = await deployDeliverableSite({
+        workspaceDir: wsNoIdx,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-no-index",
+      });
+      expect(rNoIdx.ok).toBe(false);
+      expect(rNoIdx.code).toBe("INDEX_HTML_MISSING");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // B. Disallowed extension (.php / .txt / .sh / extra .html)
+      const wsBadExt = makeFreshWs("ws-bad-ext");
+      writeFileSync(join(wsBadExt, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(wsBadExt, "shell.sh"), "#!/bin/sh\nid");
+      const rBadExt = await deployDeliverableSite({
+        workspaceDir: wsBadExt,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-bad-ext",
+      });
+      expect(rBadExt.ok).toBe(false);
+      expect(rBadExt.code).toBe("DISALLOWED_EXTENSION");
+      expect(rBadExt.offendingFile).toBe("shell.sh");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // C. Subdirectory
+      const wsSubdir = makeFreshWs("ws-subdir");
+      writeFileSync(join(wsSubdir, "index.html"), "<h1>Hello, world</h1>");
+      mkdirSync(join(wsSubdir, "assets"));
+      const rSubdir = await deployDeliverableSite({
+        workspaceDir: wsSubdir,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-subdir",
+      });
+      expect(rSubdir.ok).toBe(false);
+      expect(rSubdir.code).toBe("SUBDIRECTORY_REJECTED");
+      expect(rSubdir.offendingFile).toBe("assets");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // D. Symlink
+      const wsSym = makeFreshWs("ws-sym");
+      writeFileSync(join(wsSym, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(dir, "outside.css"), "body{}");
+      symlinkSync(join(dir, "outside.css"), join(wsSym, "link.css"));
+      const rSym = await deployDeliverableSite({
+        workspaceDir: wsSym,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-sym",
+      });
+      expect(rSym.ok).toBe(false);
+      expect(rSym.code).toBe("SYMLINK_REJECTED");
+      expect(rSym.offendingFile).toBe("link.css");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // D2. Hard link (nlink > 1)
+      const wsHard = makeFreshWs("ws-hardlink");
+      writeFileSync(join(wsHard, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(dir, "outside-hard.css"), "body { color: blue; }");
+      linkSync(join(dir, "outside-hard.css"), join(wsHard, "hard.css"));
+      const rHard = await deployDeliverableSite({
+        workspaceDir: wsHard,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-hardlink",
+      });
+      expect(rHard.ok).toBe(false);
+      expect(rHard.code).toBe("HARDLINK_REJECTED");
+      expect(rHard.offendingFile).toBe("hard.css");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // E. Executable bit (+x)
+      const wsExec = makeFreshWs("ws-exec");
+      writeFileSync(join(wsExec, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(wsExec, "app.js"), "console.log(1);");
+      chmodSync(join(wsExec, "app.js"), 0o755);
+      const rExec = await deployDeliverableSite({
+        workspaceDir: wsExec,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-exec",
+      });
+      expect(rExec.ok).toBe(false);
+      expect(rExec.code).toBe("EXECUTABLE_BIT_REJECTED");
+      expect(rExec.offendingFile).toBe("app.js");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // F. Single file > 256 KiB
+      const wsBigFile = makeFreshWs("ws-big-file");
+      writeFileSync(join(wsBigFile, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(wsBigFile, "huge.css"), "a".repeat(MAX_DELIVERABLE_FILE_BYTES + 1));
+      const rBigFile = await deployDeliverableSite({
+        workspaceDir: wsBigFile,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-big-file",
+      });
+      expect(rBigFile.ok).toBe(false);
+      expect(rBigFile.code).toBe("FILE_TOO_LARGE");
+      expect(rBigFile.offendingFile).toBe("huge.css");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // G. Total size > 1 MiB (each file <= 256 KiB, but 5 * 220 KiB > 1 MiB)
+      const wsBigTotal = makeFreshWs("ws-big-total");
+      writeFileSync(join(wsBigTotal, "index.html"), "<h1>Hello, world</h1>");
+      const chunk = "c".repeat(220 * 1024);
+      for (let i = 0; i < 5; i++) {
+        writeFileSync(join(wsBigTotal, `part${i}.css`), chunk);
+      }
+      expect(5 * 220 * 1024).toBeGreaterThan(MAX_DELIVERABLE_TOTAL_BYTES);
+      const rBigTotal = await deployDeliverableSite({
+        workspaceDir: wsBigTotal,
+        siteDir,
+        reviews: approved,
+        board,
+        publishKey: "k-big-total",
+      });
+      expect(rBigTotal.ok).toBe(false);
+      expect(rBigTotal.code).toBe("TOTAL_SIZE_EXCEEDED");
+      expect(existsSync(siteDir)).toBe(false);
+
+      // H. External <script src="https://..."> rejected, while allowed extensions (.css, .js, .svg, .png) pass
+      const wsExtScript = makeFreshWs("ws-ext-script");
+      writeFileSync(
+        join(wsExtScript, "index.html"),
+        '<html><head><script src="https://evil.example/x.js"></script></head><body>Hello, world</body></html>',
+      );
+      const rExtScript = validateDeliverableBundle({ workspaceDir: wsExtScript });
+      expect(rExtScript.ok).toBe(false);
+      if (!rExtScript.ok) expect(rExtScript.code).toBe("EXTERNAL_SCRIPT_REJECTED");
+
+      const wsAllAllowed = makeFreshWs("ws-all-allowed");
+      writeFileSync(
+        join(wsAllAllowed, "index.html"),
+        '<!doctype html><html><head><script src="app.js"></script></head><body>Hello, world</body></html>',
+      );
+      writeFileSync(join(wsAllAllowed, "style.css"), "body{}");
+      writeFileSync(join(wsAllAllowed, "app.js"), "console.log('hi');");
+      writeFileSync(join(wsAllAllowed, "logo.svg"), "<svg></svg>");
+      writeFileSync(join(wsAllAllowed, "icon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const rAllowed = generatePreflightReport({
+        workspaceDir: wsAllAllowed,
+        board,
+        publishKey: "k-preflight-allowed",
+      });
+      expect(rAllowed.ok).toBe(true);
+      if (rAllowed.ok) expect(rAllowed.report.fileCount).toBe(5);
+
+      // Every rejected deployment posted a blocked fact on reports topic (8 rejections A..G including hardlink).
+      const blockedFacts = board.facts("host").filter((f) => f.topic === "reports" && f.type === "blocked");
+      expect(blockedFacts.length).toBe(8);
+      for (const code of [
+        "INDEX_HTML_MISSING",
+        "DISALLOWED_EXTENSION",
+        "SUBDIRECTORY_REJECTED",
+        "SYMLINK_REJECTED",
+        "HARDLINK_REJECTED",
+        "EXECUTABLE_BIT_REJECTED",
+        "FILE_TOO_LARGE",
+        "TOTAL_SIZE_EXCEEDED",
+      ]) {
+        expect(blockedFacts.some((f) => f.summary.includes(code))).toBe(true);
+      }
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("9. reviewer gate: deploys only on approved, blocks on 1st rejection, allows approval after 1st rejection, terminates on 2nd rejection", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-review-"));
+    const board = new Board(join(dir, "board.sqlite"), "proj-review");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const ws = join(dir, "ws");
+    const siteDir = join(dir, "site");
+    mkdirSync(ws, { mode: 0o700 });
+    writeFileSync(join(ws, "index.html"), "<h1>Hello, world</h1>");
+
+    try {
+      // Pending (no review yet) -> blocked, does not deploy
+      const rPending = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [],
+        board,
+        publishKey: "k-rev-pending",
+      });
+      expect(rPending.ok).toBe(false);
+      expect(rPending.code).toBe("REVIEW_PENDING");
+      expect(rPending.terminated).toBe(false);
+      expect(existsSync(siteDir)).toBe(false);
+
+      // 1st rejection -> blocked, NOT terminated, does not deploy
+      const rRej1 = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [{ reviewer: "reviewer", verdict: "rejected", round: 1, reason: "missing footer" }],
+        board,
+        publishKey: "k-rev-rej1",
+      });
+      expect(rRej1.ok).toBe(false);
+      expect(rRej1.code).toBe("REVIEW_REJECTED");
+      expect(rRej1.rejectionCount).toBe(1);
+      expect(rRej1.terminated).toBe(false);
+      expect(existsSync(siteDir)).toBe(false);
+
+      // 2nd rejection -> terminated permanently, does not deploy
+      const rRej2 = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [
+          { reviewer: "reviewer", verdict: "rejected", round: 1, reason: "missing footer" },
+          { reviewer: "reviewer", verdict: "rejected", round: 2, reason: "still broken" },
+        ],
+        board,
+        publishKey: "k-rev-rej2",
+      });
+      expect(rRej2.ok).toBe(false);
+      expect(rRej2.code).toBe("REVIEW_TERMINATED");
+      expect(rRej2.rejectionCount).toBe(2);
+      expect(rRej2.terminated).toBe(true);
+      expect(existsSync(siteDir)).toBe(false);
+
+      // Once rejected twice, a later approved entry cannot revive the terminated workflow.
+      const gAfterTerm = evaluateReviewGate([
+        { reviewer: "reviewer", verdict: "rejected", round: 1 },
+        { reviewer: "reviewer", verdict: "rejected", round: 2 },
+        { reviewer: "reviewer", verdict: "approved", round: 3 },
+      ]);
+      expect(gAfterTerm.allowed).toBe(false);
+      expect(gAfterTerm.state).toBe("terminated");
+
+      // 1st rejection followed by round-2 approval -> deploys!
+      const rPassAfter1 = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [
+          { reviewer: "reviewer", verdict: "rejected", round: 1, reason: "fix typo" },
+          { reviewer: "reviewer", verdict: "approved", round: 2 },
+        ],
+        board,
+        publishKey: "k-rev-pass",
+      });
+      expect(rPassAfter1.ok).toBe(true);
+      expect(rPassAfter1.reviewState).toBe("approved");
+      expect(rPassAfter1.rejectionCount).toBe(1);
+      expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("10. atomic site replacement: old site stays intact with zero leftover temp dirs on failure; clean full swap on success", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-atomic-"));
+    const board = new Board(join(dir, "board.sqlite"), "proj-atomic");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const sitesParent = join(dir, "sites");
+    const siteDir = join(sitesParent, "hello-world");
+    const ws = join(dir, "ws");
+    mkdirSync(siteDir, { recursive: true, mode: 0o755 });
+    mkdirSync(ws, { mode: 0o700 });
+
+    // Existing v1 site
+    writeFileSync(join(siteDir, "index.html"), "<h1>Old v1</h1>");
+    writeFileSync(join(siteDir, "old.css"), "body { color: red; }");
+
+    // New v2 bundle
+    writeFileSync(join(ws, "index.html"), "<h1>Hello, world v2</h1>");
+    writeFileSync(join(ws, "new.css"), "body { color: green; }");
+
+    const staticServer = startLocalStaticServer(siteDir, 0);
+    try {
+      // Simulate failure right before swap -> old v1 site must remain 100% intact, no leftover temp dirs.
+      const rFail = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        board,
+        publishKey: "k-atomic-fail",
+        beforeSwap: () => {
+          throw Error("simulated disk/swap failure");
+        },
+      });
+      expect(rFail.ok).toBe(false);
+      expect(rFail.code).toBe("ATOMIC_DEPLOY_FAILED");
+      expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Old v1</h1>");
+      expect(readFileSync(join(siteDir, "old.css"), "utf8")).toBe("body { color: red; }");
+      expect(existsSync(join(siteDir, "new.css"))).toBe(false);
+      expect(readdirSync(sitesParent)).toEqual(["hello-world"]);
+
+      // Now run successful atomic swap -> v2 replaces v1 completely, old.css removed, no leftover temp dirs, HTTP 200 serves v2.
+      const rOk = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir,
+        reviews: [{ reviewer: "reviewer", verdict: "approved" }],
+        checkUrl: `${staticServer.url}/index.html`,
+        expectedText: "Hello, world v2",
+        board,
+        publishKey: "k-atomic-ok",
+      });
+      expect(rOk.ok).toBe(true);
+      expect(rOk.checkStatus).toBe(200);
+      expect(rOk.bodySnippet).toContain("Hello, world v2");
+      expect(readdirSync(siteDir).sort()).toEqual(["index.html", "new.css"]);
+      expect(existsSync(join(siteDir, "old.css"))).toBe(false);
+      expect(readdirSync(sitesParent)).toEqual(["hello-world"]);
+    } finally {
+      staticServer.stop();
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("G8: cost exhausted & overrun critical urgent.cost alerts", () => {
+  test("11. exhausted and overrun each emit one critical urgent.cost alert without duplicating in the same pause cycle", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g8-cost-"));
+    const dbPath = join(dir, "board.sqlite");
+    const board = new Board(dbPath, "proj-cost");
+    board.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const ledger = CostLedger.create(costLedgerPath(dbPath), "proj-cost");
+    try {
+      ledger.configure(
+        makePolicy({
+          maxCalls: 2,
+          maxCallMicroUSD: 10_000,
+          feeLimitMicroUSD: 10_000,
+          pricing: [{ provider: "minimax", model: "DeepSeek-Flash", input: 100, output: 100 }],
+        }),
+      );
+      board.attachCost(ledger);
+
+      expect(checkCostAlerts(board).emitted).toBe(false);
+
+      const r1 = ledger.reserve({ agent: "maker", kind: "primary" });
+      expect(r1.ok).toBe(true);
+      if (!r1.ok) throw Error("unexpected reserve failure");
+      ledger.settle(r1.id, { promptTokens: 50, completionTokens: 50 });
+      expect(board.costSummary().paused).toBe(true);
+      expect(board.costSummary().pauseReason).toBe("exhausted");
+
+      const emit1 = checkCostAlerts(board, { host: "host" });
+      expect(emit1.emitted).toBe(true);
+      expect(emit1.reason).toBe("exhausted");
+
+      expect(checkCostAlerts(board, { host: "host" }).emitted).toBe(false);
+      expect(checkCostAlerts(board, { host: "host" }).emitted).toBe(false);
+
+      const alertsAfterExhausted = board
+        .facts("host")
+        .filter((f) => f.topic === "alerts" && f.type === "urgent.cost");
+      expect(alertsAfterExhausted.length).toBe(1);
+      expect(defaultTier(alertsAfterExhausted[0]!)).toBe("critical");
+      expect(alertsAfterExhausted[0]!.summary).toContain("exhausted");
+      expect(alertsAfterExhausted[0]!.summary).toContain("proj-cost");
+
+      board.costDecision("operator", "topup", { addFeeMicroUSD: 50_000, addCalls: 5 });
+      expect(board.costSummary().paused).toBe(false);
+
+      const r2 = ledger.reserve({ agent: "maker", kind: "primary" });
+      expect(r2.ok).toBe(true);
+      if (!r2.ok) throw Error("unexpected reserve failure");
+      ledger.settle(r2.id, { promptTokens: 100, completionTokens: 100 });
+      expect(board.costSummary().paused).toBe(true);
+      expect(board.costSummary().pauseReason).toBe("overrun");
+
+      const emit2 = checkCostAlerts(board, { host: "host" });
+      expect(emit2.emitted).toBe(true);
+      expect(emit2.reason).toBe("overrun");
+
+      expect(checkCostAlerts(board, { host: "host" }).emitted).toBe(false);
+
+      const alertsAfterOverrun = board
+        .facts("host")
+        .filter((f) => f.topic === "alerts" && f.type === "urgent.cost");
+      expect(alertsAfterOverrun.length).toBe(2);
+      expect(alertsAfterOverrun[1]!.summary).toContain("overrun");
+      expect(defaultTier(alertsAfterOverrun[1]!)).toBe("critical");
+    } finally {
+      board.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("12. ExecHost periodic scan emits urgent.cost critical alert automatically when ledger pauses", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g8-exechost-"));
+    const dbPath = join(dir, "board.sqlite");
+    const actorRoot = join(dir, "actors");
+    const initBoard = new Board(dbPath, "proj-eh-cost");
+    initBoard.close();
+    Board.migrate(dbPath, { to: 6 });
+    const setupBoard = new Board(dbPath, "proj-eh-cost");
+    setupBoard.register({ agent: "host", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    setupBoard.register({ agent: "manager", read: ["alerts", "reports", "room"], publish: ["alerts", "reports", "room"] });
+    const ledger = CostLedger.create(costLedgerPath(dbPath), "proj-eh-cost");
+    try {
+      ledger.configure(
+        makePolicy({
+          maxCalls: 1,
+          maxCallMicroUSD: 10_000,
+          feeLimitMicroUSD: 10_000,
+          pricing: [{ provider: "minimax", model: "DeepSeek-Flash", input: 100, output: 100 }],
+        }),
+      );
+      setupBoard.attachCost(ledger);
+      setupBoard.subscribe({ agent: "manager", name: "sub-alerts", all: [{ topic: "alerts", type: "urgent.cost" }] });
+
+      const r1 = ledger.reserve({ agent: "maker", kind: "primary" });
+      if (!r1.ok) throw Error("reserve failed");
+      ledger.settle(r1.id, { promptTokens: 50, completionTokens: 50 });
+    } finally {
+      setupBoard.close();
+    }
+
+    const eh = new ExecHost({
+      dbPath,
+      project: "proj-eh-cost",
+      host: "host",
+      actorRoot,
+      mode: "resident",
+      scanMs: 100,
+    });
+    eh.start();
+    try {
+      await Bun.sleep(250);
+    } finally {
+      await eh.stop();
+    }
+
+    const verifyBoard = new Board(dbPath, "proj-eh-cost");
+    try {
+      const alerts = verifyBoard
+        .facts("host")
+        .filter((f) => f.topic === "alerts" && f.type === "urgent.cost");
+      expect(alerts.length).toBe(1);
+      expect(alerts[0]!.summary).toContain("exhausted");
+      expect(defaultTier(alerts[0]!)).toBe("critical");
+    } finally {
+      verifyBoard.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("G4+OB2 integration: ExecHostOptions.actorFactory + onDeliverable + startModelStandin", () => {
+  test("13. ExecHost wires createSandboxedActorFactory and createDeliverableHandler end-to-end with OB2 runtimeConfig", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nb-g4-ob2-int-"));
+    const dbPath = join(dir, "board.sqlite");
+    const actorRoot = join(dir, "actors");
+    const workspaceRoot = join(dir, "workspaces");
+    const siteDir = join(dir, "sites", "hello-world");
+    const settingsDir = join(dir, "settings");
+    const policyFile = join(dir, "policy.json");
+    const dummyKey = "sk-standin-ob2-int-88888";
+
+    const standin = startModelStandin({
+      apiKey: dummyKey,
+      steps: [
+        {
+          type: "tool_use",
+          id: "call_ws_write",
+          name: "ws_write",
+          input: {
+            path: "index.html",
+            content: "<!doctype html><html><body><h1>Hello, world</h1></body></html>",
+          },
+        },
+        { type: "text", text: "index.html 已交付。" },
+      ],
+    });
+    writeStandinSettings(settingsDir, standin);
+    const policy = writeStandinPolicy(policyFile, standin);
+    const staticServer = startLocalStaticServer(siteDir, 0);
+
+    const initBoard = new Board(dbPath, "proj-ob2-int");
+    initBoard.close();
+    Board.migrate(dbPath, { to: 11 });
+
+    const setup = new Board(dbPath, "proj-ob2-int");
+    try {
+      setup.register({ agent: "host", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+      setup.contracts.createOrganization({
+        v: 2,
+        project: "proj-ob2-int",
+        org: "org1",
+        by: "host",
+        roles: { maker: ["submit"] },
+      });
+      setup.register({ agent: "maker", read: ["room", "reports"], publish: ["room", "reports"] });
+      setup.contracts.appoint({ v: 2, project: "proj-ob2-int", org: "org1", role: "maker", agent: "maker", by: "host" });
+    } finally {
+      setup.close();
+    }
+
+    let deployDone = false;
+    const eh = new ExecHost({
+      dbPath,
+      project: "proj-ob2-int",
+      host: "host",
+      actorRoot,
+      mode: "resident",
+      scanMs: 100,
+      runtimeConfig: {
+        org: "org1",
+        neoSource,
+        settingsDir,
+        policyFile,
+        policy,
+        workspaceRoot,
+        roles: {
+          maker: {
+            systemPrompt: "你是 maker，只在工作目录内写 index.html。",
+            subscriptions: [{ topic: "room", type: "task" }],
+            toolTier: "workspace",
+          },
+        },
+        deploy: {
+          dir: siteDir,
+          allowedFiles: ["index.html", "style.css", "app.js", "logo.svg", "icon.png"],
+          maxBytes: MAX_DELIVERABLE_FILE_BYTES,
+          checkUrl: `${staticServer.url}/index.html`,
+          expectedText: "Hello, world",
+        },
+      },
+      actorFactory: createSandboxedActorFactory(),
+      onDeliverable: createDeliverableHandler({
+        host: "host",
+        getReviews: () => [{ reviewer: "reviewer", verdict: "approved" }],
+        onResult: (r) => {
+          if (r.ok) deployDone = true;
+        },
+      }),
+    });
+
+    eh.start();
+    const pubBoard = new Board(dbPath, "proj-ob2-int");
+    try {
+      pubBoard.publish(
+        "host",
+        { topic: "room", type: "task", summary: "制作 Hello, world 静态页" },
+        "task-int-1",
+      );
+    } finally {
+      pubBoard.close();
+    }
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!deployDone && Date.now() < deadline) {
+        await Bun.sleep(100);
+      }
+    } finally {
+      await eh.stop();
+      staticServer.stop();
+      standin.stop();
+    }
+
+    expect(deployDone).toBe(true);
+    expect(standin.requests.length).toBeGreaterThanOrEqual(2);
+    for (const req of standin.requests) {
+      expect([...req.toolNames].sort()).toEqual(["ws_list", "ws_read", "ws_write"]);
+    }
+    const deployedHtml = readFileSync(join(siteDir, "index.html"), "utf8");
+    expect(deployedHtml).toContain("Hello, world");
+
+    const verify = new Board(dbPath, "proj-ob2-int");
+    try {
+      const reports = verify.facts("host").filter((f) => f.topic === "reports");
+      expect(reports.some((f) => f.type === "preflight" && f.summary.includes(sha256(deployedHtml)))).toBe(true);
+      expect(reports.some((f) => f.type === "deliverable" && f.summary.includes('"httpStatus":200'))).toBe(true);
+      expect(JSON.stringify(verify.facts("host"))).not.toContain(dummyKey);
+      expect(JSON.stringify(verify.audit())).not.toContain(dummyKey);
+    } finally {
+      verify.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+});

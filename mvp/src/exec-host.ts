@@ -27,6 +27,7 @@ import {
 } from "./action-journal";
 import { Board } from "./board";
 import { name, normalizeGrant } from "./contracts";
+import { checkCostAlerts } from "./cost-alert";
 import { ContractError } from "./contracts-v2";
 import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
@@ -639,6 +640,14 @@ export class ExecHost {
           );
         });
       }
+    }
+    try {
+      if (board.hasCostLedger() && board.costSummary().paused) {
+        this.ensureHostAlertsGrant(board);
+        checkCostAlerts(board, { host: this.host });
+      }
+    } catch {
+      // Best-effort cost alert check; never interrupt exec-host loop.
     }
     return emitted;
   }
@@ -1322,6 +1331,16 @@ export class ExecHost {
         onError: (err) => this.log?.({ event: "runtime_error", error: String(err) }),
       });
       const writeHeartbeat = () => {
+        if (this.board) {
+          try {
+            if (this.board.hasCostLedger() && this.board.costSummary().paused) {
+            this.ensureHostAlertsGrant(this.board);
+            checkCostAlerts(this.board, { host: this.host });
+          }
+          } catch {
+            // Best-effort periodic G8 cost alert check.
+          }
+        }
         writeHostHeartbeat(this.execDir, EXEC_HEARTBEAT_FILENAME, {
           service: "exec-host",
           pid: process.pid,

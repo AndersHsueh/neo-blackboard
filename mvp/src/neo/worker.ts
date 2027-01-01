@@ -5,6 +5,12 @@ import type { Fact } from "../types";
 import type { Command, Reply, Request } from "./wire";
 import { applyPolicyToConfig, normalizeModelPolicy, type ModelPolicy } from "../policy";
 import { trackAdvisorUsage } from "./advisor-usage";
+import {
+  WORKSPACE_TOOL_NAMES,
+  createWorkspaceToolDefs,
+  normalizeToolTier,
+  resolveWorkspaceRoot,
+} from "./workspace-tools";
 
 process.umask(0o077);
 const src = process.env.NEO_SOURCE_DIR!;
@@ -14,6 +20,12 @@ const [{ Agent }, { Console: NeoConsole }, sessions, tools, config] = await Prom
   ["agent/loop", "ui/console", "session", "tools/index", "config"].map(load),
 );
 const cwd = process.cwd();
+const configuredTier = normalizeToolTier(process.env.BOARD_TOOL_TIER);
+const workspaceDir =
+  configuredTier === "workspace"
+    ? resolveWorkspaceRoot(process.env.BOARD_WORKSPACE_DIR ?? "")
+    : undefined;
+
 const cfg = config.loadConfig({ cwd }, { settingsDir: process.env.BOARD_SETTINGS_DIR });
 // Host-fixed model policy. The direct worker must resolve the same main model
 // as the ordinary CLI, with auto model selection, advisor and failover disabled.
@@ -30,7 +42,7 @@ if (hostPolicy) {
 )
   throw Error("unknown provider");
 cfg.hooks = {};
-cfg.maxToolIterations = 4;
+cfg.maxToolIterations = configuredTier === "workspace" ? 8 : 4;
 // Internal retries bypass the board reservation ledger; keep them at 1 when hostPolicy is active.
 cfg.retry.maxAttempts = hostPolicy ? 1 : 2;
 cfg.maxTokens = Math.min(cfg.maxTokens, 2048);
@@ -59,10 +71,21 @@ tools.registerTool({
     return "工作成果已到达。下一条白板消息包含数据。";
   },
 });
+
+if (configuredTier === "workspace" && workspaceDir) {
+  for (const def of createWorkspaceToolDefs(workspaceDir)) {
+    tools.registerTool(def);
+  }
+}
+
 let gate: Promise<void>;
 async function run(req: Request) {
   if (req.advisor && (!hostPolicy || hostPolicy.advisor !== "explicit"))
     throw Error("advisor denied by host policy");
+  const requestedTier = req.toolTier ? normalizeToolTier(req.toolTier) : configuredTier;
+  if (requestedTier === "workspace" && configuredTier !== "workspace") {
+    throw Error("workspace tools denied by worker tier");
+  }
   const restored = req.checkpoint;
   const reset = !agent || current !== restored;
   let history = agent?.messages.length ?? 0;
@@ -101,6 +124,7 @@ async function run(req: Request) {
       wait = resolve;
     });
   agent.opt.toolAllowlist = [
+    ...(requestedTier === "workspace" ? WORKSPACE_TOOL_NAMES : []),
     ...(req.listen ? ["await_board"] : []),
     ...(req.advisor ? ["advisor"] : []),
   ];

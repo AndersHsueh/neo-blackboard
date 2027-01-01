@@ -1,3 +1,4 @@
+import type { ToolTier } from "./workspace-tools";
 import type { Filter, Fact, UsageReceipt } from "../types";
 export interface Request {
   kind: "turn";
@@ -7,6 +8,7 @@ export interface Request {
   listen?: Required<Filter>;
   /** Set only by an explicit host-approved advisor request. */
   advisor?: boolean;
+  toolTier?: ToolTier;
 }
 export type Command = Request | { kind: "deliver"; fact: Fact };
 export type Reply =

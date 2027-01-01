@@ -1,0 +1,23 @@
+# Example systemd unit for loopback-only static deliverable server (G4)
+# Listens ONLY on 127.0.0.1; never bind 0.0.0.0 directly.
+# UAT site directory example: /home/pi/neo-uat/sites/hello-world/
+[Unit]
+Description=neo-blackboard local static deliverable server (127.0.0.1)
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+ExecStart=/usr/bin/python3 -m http.server 18080 --bind 127.0.0.1 --directory /home/pi/neo-uat/sites/hello-world
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadOnlyPaths=/home/pi/neo-uat/sites/hello-world
+
+[Install]
+WantedBy=multi-user.target
