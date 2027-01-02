@@ -48,7 +48,7 @@ bun /workspace/nb-web-post/integration-32.ts
 | `BLACKBOARD_WEB_POST_HMAC_KEY` | 无；发帖必填 | HMAC-SHA256 fingerprint 的服务端密钥。格式为 64 位十六进制字符（32 字节），用 `openssl rand -hex 32` 生成一次，保存在仓库外权限为 600 的文件中，重启时复用。联调脚本不会自动生成或替代它。缺失或格式错误时，两个新发帖接口对已授权用户返回 503 `BOARD_UNAVAILABLE`，已有帖子仍可读 |
 | `NB32_AGENT_TOKEN_FILE` | `$BLACKBOARD_DATA/../agent-token` | 辅助脚本保存测试 agent 令牌的文件，仅供本地联调 |
 | `NB32_GATEWAY_PORT` | `4334` | 辅助脚本启动的 client gateway 端口，固定绑定 127.0.0.1 |
-| `BLACKBOARD_WEB_POSTS` | 未设置，等同 `on` | `off` 关闭新发帖，已有帖子仍可读 |
+| `BLACKBOARD_WEB_POSTS` | 未设置，等同 `on` | 未设置等同 on；设置了且不是精确的 on，一律关闭。关闭时已有帖子仍可读 |
 
 OIDC 测试替身的 issuer 是 `http://127.0.0.1:<NB32_OIDC_PORT>/oidc`，client id 是 `nb-web-client`，回调地址是 `http://127.0.0.1:<NB32_PORT>/auth/callback`。OIDC 配置由启动脚本直接注入，不读取真实的 `LOGTO_*` 配置。
 

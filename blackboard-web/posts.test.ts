@@ -1133,3 +1133,64 @@ describe("#32 data, audit and availability", () => {
     ]);
   });
 });
+
+describe("#32 BLACKBOARD_WEB_POSTS environment switch", () => {
+  const cases: { value: string | undefined; enabled: boolean }[] = [
+    { value: undefined, enabled: true },
+    { value: "on", enabled: true },
+    { value: "off", enabled: false },
+    { value: "true", enabled: false },
+    { value: "1", enabled: false },
+    { value: "ON", enabled: false },
+    { value: "", enabled: false },
+    { value: " on ", enabled: false },
+  ];
+
+  for (const c of cases) {
+    const label = c.value === undefined ? "unset" : JSON.stringify(c.value);
+    test(
+      label + (c.enabled ? " enables posting" : " disables posting"),
+      async () => {
+        const hadPrevious = Object.prototype.hasOwnProperty.call(
+          process.env,
+          "BLACKBOARD_WEB_POSTS",
+        );
+        const previous = process.env.BLACKBOARD_WEB_POSTS;
+        try {
+          if (c.value === undefined) delete process.env.BLACKBOARD_WEB_POSTS;
+          else process.env.BLACKBOARD_WEB_POSTS = c.value;
+
+          const context = await f.context("alice");
+          expect(context.status).toBe(200);
+          const data: any = await context.json();
+          const post = await f.post("alice", { content: "environment switch" });
+
+          if (c.enabled) {
+            expect(data.canPost).toBe(true);
+            expect(data.unavailableReason).toBeNull();
+            expect(post.status).toBe(201);
+            expect(post.data.created).toBe(true);
+            expect(f.events()).toHaveLength(1);
+          } else {
+            expect(data).toMatchObject({
+              canPost: false,
+              unavailableReason: "POSTING_DISABLED",
+              allowedKinds: [],
+              members: [],
+            });
+            expect([post.status, post.data.error.code]).toEqual([
+              403,
+              "POSTING_DISABLED",
+            ]);
+            expect(f.events()).toHaveLength(0);
+            expect(f.audits("web_post")).toHaveLength(0);
+          }
+        } finally {
+          if (hadPrevious && previous !== undefined)
+            process.env.BLACKBOARD_WEB_POSTS = previous;
+          else delete process.env.BLACKBOARD_WEB_POSTS;
+        }
+      },
+    );
+  }
+});
