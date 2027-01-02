@@ -1,0 +1,67 @@
+{
+  "source": {
+    "name": "Noto Sans SC (variable, wght 100-900)",
+    "release": "Sans2.004",
+    "url": "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/02_NotoSansCJK-TTF-VF.zip",
+    "member": "Variable/TTF/Subset/NotoSansSC-VF.ttf",
+    "sha256": "d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964",
+    "bytes": 17773132,
+    "license": "SIL Open Font License 1.1",
+    "licenseSha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+  },
+  "staticInstance": {
+    "wght": 400,
+    "bytes": 10596232,
+    "sha256": "e48ed5d2fb50d00f29eee4a44dc80171dc01b9bc664b2e591cc31e4359452301"
+  },
+  "tools": {
+    "python": "3.13.5",
+    "fontTools": "4.65.0"
+  },
+  "parameters": {
+    "instancer": "fontTools.varLib.instancer wght=400",
+    "subset": "--no-hinting --layout-features= --name-IDs=* --unicodes=<requested set>"
+  },
+  "coverage": {
+    "requestedCodepoints": 7736,
+    "gb2312Hanzi": 6763,
+    "cmapCodepoints": 7722,
+    "requestedButNotInSource": [
+      "U+FF00",
+      "U+FFA0",
+      "U+FFBF",
+      "U+FFC0",
+      "U+FFC1",
+      "U+FFC8",
+      "U+FFC9",
+      "U+FFD0",
+      "U+FFD1",
+      "U+FFD8",
+      "U+FFD9",
+      "U+FFDD",
+      "U+FFDE",
+      "U+FFDF",
+      "U+FFE7",
+      "U+FFEF"
+    ],
+    "extraInCmap": [
+      "U+220B",
+      "U+2245"
+    ],
+    "glyphs": 7722
+  },
+  "outputs": {
+    "post-cjk-subset.c773e4ecee.ttf": {
+      "bytes": 2247516,
+      "sha256": "c773e4ecee49a51c2b6c0ae14a61aeafa041ab95cd6766c1764323a50647bbdb"
+    },
+    "post-cjk-charset.aaeebbbfe7.json": {
+      "bytes": 45710,
+      "sha256": "aaeebbbfe719c668ede192c68cdece6317689eb9e25542f5cd08e3d82c51ca73"
+    },
+    "post-cjk-manifest.json": {
+      "bytes": 140,
+      "sha256": "45d5e7febd1013b0e90b6130474637964a033affe532fdaa228b287eaf1b3388"
+    }
+  }
+}

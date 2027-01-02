@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "bun run build && bun server.ts",
-    "build": "bun build src/index.html --outdir dist --minify",
+    "build": "bun build src/index.html --outdir dist --minify && bun scripts/copy-post-fonts.ts",
     "check": "tsc --noEmit",
     "test": "bun test"
   },

@@ -723,6 +723,37 @@ export function createAppServer(options: CreateServerOptions = {}) {
     });
   }
 
+  // #42 D4: PDF-export CJK font subset and charset, served as same-origin static assets.
+  // Only the exact hashed names (and the stable manifest) are allowed; anything else under
+  // /assets/fonts/ is 404. Hashed files are immutable; the manifest is revalidated.
+  const POST_FONT_PATH =
+    /^\/assets\/fonts\/(?:post-cjk-subset\.[0-9a-f]{10}\.ttf|post-cjk-charset\.[0-9a-f]{10}\.json|post-cjk-manifest\.json)$/;
+
+  function servePostFontAsset(distDir: string, pathname: string): Response | null {
+    if (!pathname.startsWith("/assets/")) return null;
+    const notFound = () =>
+      new Response(null, { status: 404, headers: { "Content-Security-Policy": CSP_HEADER } });
+    if (!POST_FONT_PATH.test(pathname)) return notFound();
+    const fontsDir = resolve(distDir, "assets", "fonts");
+    const file = resolve(distDir, "." + pathname);
+    if (!file.startsWith(fontsDir + "/")) return notFound();
+    try {
+      const st = lstatSync(file);
+      if (!st.isFile() || st.isSymbolicLink()) return notFound();
+    } catch {
+      return notFound();
+    }
+    const manifest = pathname.endsWith("/post-cjk-manifest.json");
+    return new Response(Bun.file(file), {
+      headers: {
+        "Content-Type": pathname.endsWith(".ttf") ? "font/ttf" : "application/json",
+        "Cache-Control": manifest ? "no-cache" : "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": CSP_HEADER,
+      },
+    });
+  }
+
   function serveIndexHtml(): Response {
     const file = join(distDir, "index.html");
     if (!existsSync(file)) {
@@ -815,6 +846,8 @@ export function createAppServer(options: CreateServerOptions = {}) {
             return new Response("读取白板失败", { status: 503 });
           }
         }
+        const fontAsset = servePostFontAsset(distDir, pathname);
+        if (fontAsset) return fontAsset;
         if (pathname !== "/" && !/^\/[\w.-]+\.(css|js|svg|html)$/.test(pathname)) {
           return new Response(null, { status: 404 });
         }
@@ -900,6 +933,12 @@ export function createAppServer(options: CreateServerOptions = {}) {
         pathname.startsWith("/api/admin/");
       if (isWrite && !allowedWrite) {
         return jsonError(403, "FORBIDDEN", "不允许的写操作");
+      }
+
+      // #42 D4 font assets (same-origin, available before login like other static assets)
+      if (req.method === "GET") {
+        const fontAsset = servePostFontAsset(distDir, pathname);
+        if (fontAsset) return fontAsset;
       }
 
       // Allow static assets from dist/ without breaking login page resources

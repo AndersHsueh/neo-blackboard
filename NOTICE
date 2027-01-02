@@ -1,0 +1,32 @@
+NOTICE
+
+This file lists third-party components distributed with neo-blackboard and their licenses.
+
+--------------------------------------------------------------------------------
+Noto Sans SC subset for PDF export (#42 D4)
+--------------------------------------------------------------------------------
+
+Files:
+  blackboard-web/assets/fonts/post-cjk-subset.c773e4ecee.ttf
+  blackboard-web/assets/fonts/post-cjk-charset.aaeebbbfe7.json (code point list derived from the font)
+  blackboard-web/assets/fonts/OFL-NotoSansSC.txt (license text, copied verbatim)
+
+Source:
+  Font:     Noto Sans SC, variable TrueType (wght 100-900), Version 2.004
+  Project:  notofonts/noto-cjk, release Sans2.004
+  Download: https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/02_NotoSansCJK-TTF-VF.zip
+  Archive sha256: b73a1f90988d6ccc3f60ce44ee3d1e82479a92710cd49cd950950c9adab50f1e
+  Member:   Variable/TTF/Subset/NotoSansSC-VF.ttf
+  Member sha256:  d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964
+  License sha256: 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2
+
+Copyright:
+  Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+
+License: SIL Open Font License, Version 1.1. See blackboard-web/assets/fonts/OFL-NotoSansSC.txt.
+
+Modification: this is a Modified Version under the OFL. It was instantiated at
+wght=400 and subset with fontTools pyftsubset (hinting dropped, OpenType layout
+features dropped) by blackboard-web/scripts/build-post-font.py. The primary font
+name "Noto Sans SC" is kept; the Reserved Font Name 'Source' is not used as the
+primary font name.
