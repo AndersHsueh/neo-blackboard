@@ -520,4 +520,7 @@ export const messages = {
   "默认管理员：{0}": ["Default administrators: {0}", "既定の管理者：{0}"],
   "定向接收者：{0}": ["Directed recipients: {0}", "指定された受信者：{0}"],
   "按 Ctrl/Cmd + Enter 快速发布": ["Press Ctrl/Cmd + Enter to post", "Ctrl/Cmd + Enter で送信"],
+  "[图片未加载：{0}]": ["[Image not loaded: {0}]", "[画像は読み込まれていません：{0}]"],
+  "[图片未加载]": ["[Image not loaded]", "[画像は読み込まれていません]"],
+  "格式显示失败，已显示原文": ["Could not format this post. Showing the original text.", "書式を表示できませんでした。原文を表示しています。"],
 } as const;

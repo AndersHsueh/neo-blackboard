@@ -1,4 +1,5 @@
 import { tr, locale, LanguagePicker, useLanguage, type Message } from "./i18n";
+import { PostBody } from "./markdown";
 import { diffLines } from "diff";
 import { useState, useEffect, useMemo } from "react";
 import { createRoot } from "react-dom/client";
@@ -29,8 +30,6 @@ import {
   Plus,
   ShieldCheck,
 } from "lucide-react";
-import Markdown from "react-markdown";
-import gfm from "remark-gfm";
 import { Mark, Art, MemberAvatar } from "./Art";
 import { Trend } from "./Trend";
 import Analytics from "./Analytics";
@@ -1302,38 +1301,8 @@ export function WebPostRecipients({ f }: { f: Fact }) {
   return <div className="post-recipients">{text}</div>;
 }
 
-export function WebPostBody({ f }: { f: Fact }) {
-  return <div className="body body-plain">{f.summary}</div>;
-}
-
-function Body({ f }: { f: Fact }) {
-  if (f.webPost || f.provenance?.contentMode === "plain-text") {
-    return <WebPostBody f={f} />;
-  }
-  try {
-    if (/^[\[{]/.test(f.summary)) return <pre>{JSON.stringify(JSON.parse(f.summary), null, 2)}</pre>;
-  } catch {}
-  return (
-    <div className="body">
-      <Markdown
-        remarkPlugins={[gfm]}
-        skipHtml
-        components={{
-          img: () => null,
-          a: ({ href, children }) =>
-            href && /^https?:/.test(href) ? (
-              <a href={href} rel="noreferrer" target="_blank">
-                {children}
-              </a>
-            ) : (
-              <span>{children}</span>
-            ),
-        }}
-      >
-        {f.summary}
-      </Markdown>
-    </div>
-  );
+export function Body({ f }: { f: Fact }) {
+  return <PostBody f={f} />;
 }
 // Guarded so the module can be imported by unit tests without a DOM root.
 const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;

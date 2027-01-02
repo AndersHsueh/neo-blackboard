@@ -42,14 +42,14 @@ test("decision 1: agent Bearer 403 FORBIDDEN is forbidden on both posting endpoi
 });
 
 test("decision 3: unmentioned discussion with targetSource none and empty mentions renders no directed recipients", async () => {
-  const { WebPostBody, WebPostRecipients } = await ui();
+  const { Body, WebPostRecipients } = await ui();
   const f = fact();
   expect(isMentioningMe(f, "human-admin")).toBeNull();
   expect(isMentioningMe(f, null)).toBeNull();
   const html = renderToStaticMarkup(createElement(WebPostRecipients, { f }));
   expect(html).toContain("未定向 @ 成员");
   expect(html).not.toContain("默认管理员");
-  expect(renderToStaticMarkup(createElement(WebPostBody, { f }))).toContain("第二行");
+  expect(renderToStaticMarkup(createElement(Body, { f }))).toContain("第二行");
   const sent: any[] = [];
   const result = await createPost(input, "csrf", "key-123456", async (_url, init) => {
     sent.push(JSON.parse(String(init?.body)));
@@ -94,17 +94,19 @@ test("decision 6: 201 and 200 responses preserve project, workflow, depth and or
   expect(text).toContain("workflow: string;");
 });
 
-test("decision 6: logged-in and observer snapshots render original summary as literal plain text", async () => {
-  const { WebPostBody, WebPostRecipients } = await ui();
+test("decision 6: logged-in and observer snapshots render human posts as Markdown", async () => {
+  const { Body, WebPostRecipients } = await ui();
   for (const summary of [original, '{"a":1}', '# 标题 [链接](https://example.com)', 'Goal G1 Task T1 DONE by worker-1. STATUS']) {
     const f = { ...fact(), summary };
     delete (f as Partial<Fact>).provenance;
-    const html = renderToStaticMarkup(createElement(WebPostBody, { f }));
-    const escaped = summary.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("'", "&#x27;").replaceAll('"', "&quot;");
-    expect(html).toBe('<div class="body body-plain">' + escaped + "</div>");
+    const html = renderToStaticMarkup(createElement(Body, { f }));
+    expect(html).not.toContain("body-plain");
     expect(isMentioningMe(f, null)).toBeNull();
     expect(renderToStaticMarkup(createElement(WebPostRecipients, { f }))).toContain("未定向 @ 成员");
   }
+  const heading = renderToStaticMarkup(createElement(Body, { f: { ...fact(), summary: "# 标题 [链接](https://example.com)" } }));
+  expect(heading).toContain("<h1>");
+  expect(heading).toContain('rel="noopener noreferrer"');
   const main = await Bun.file(new URL("./src/main.tsx", import.meta.url)).text();
   expect(main).toContain('className={f.webPost || f.provenance?.contentMode === "plain-text" ? "excerpt excerpt-plain" : "excerpt"}');
   const css = await Bun.file(new URL("./src/style.css", import.meta.url)).text();
