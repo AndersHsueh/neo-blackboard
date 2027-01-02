@@ -420,7 +420,7 @@ test("structured tags are stored as neutralized plain text and shown as original
   const project = await fetch(f.base + "/api/projects", {
     method: "POST",
     headers: await csrfHeaders(),
-    body: JSON.stringify({ topic: "采购", projectNumber: "P0001" }),
+    body: JSON.stringify({ topic: "采购", projectNumber: "P0001", board: "alpha" }),
   });
   expect(project.status).toBe(201);
 }, 60000);
