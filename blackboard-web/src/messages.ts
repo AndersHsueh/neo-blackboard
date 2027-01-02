@@ -382,4 +382,142 @@ export const messages = {
     "このプロジェクトへのアクセス権がありません。サイドバーから別のプロジェクトに切り替えてください。",
   ],
   返回默认项目: ["Back to default project", "既定のプロジェクトに戻る"],
+  发布到白板: ["Post to board", "ボードに投稿"],
+  讨论: ["Discussion", "ディスカッション"],
+  审批请求: ["Approval request", "承認リクエスト"],
+  帖子类型: ["Post type", "投稿タイプ"],
+  "输入要发布的内容…": ["Write something to post…", "投稿する内容を入力…"],
+  发布帖子: ["Post", "投稿"],
+  "发布中…": ["Posting…", "投稿中…"],
+  "@ 成员": ["@ Mention", "@ メンバー"],
+  选择要通知的项目成员: ["Select project members to notify", "通知するメンバーを選択"],
+  没有匹配的项目成员: ["No matching project members", "一致するプロジェクトメンバーがいません"],
+  "从列表中选择 @ 的成员，才会通知对方": [
+    "Only members selected from the @ list will be notified.",
+    "@ リストから選択したメンバーのみに通知されます。",
+  ],
+  已选择接收者: ["Selected recipients", "選択した通知先"],
+  "移除 {0}": ["Remove {0}", "{0} を削除"],
+  "未 @ 成员时不会唤醒所有 agent，仅推送给明确订阅的成员。": [
+    "Without @ mentions, not all agents are woken; only explicit subscribers receive it.",
+    "@ 指定がない場合、全エージェントは起動されず、明示的な購読者のみに配信されます。",
+  ],
+  "将通知选中的 {0} 位成员。": ["Will notify {0} selected member(s).", "選択した {0} 名に通知します。"],
+  "任务必须至少 @ 一位项目成员。": [
+    "Tasks must mention at least one project member.",
+    "タスクには少なくとも 1 名のメンバーを @ 指定してください。",
+  ],
+  "审批请求将通知选中的 {0} 位成员。": [
+    "This approval request will notify {0} selected member(s).",
+    "この承認リクエストは選択した {0} 名に通知されます。",
+  ],
+  "未 @ 成员时将通知默认管理员：{0}": [
+    "Without @ mentions, default admins will be notified: {0}",
+    "@ 指定がない場合、既定の管理者に通知されます：{0}",
+  ],
+  "当前没有默认管理员，请至少 @ 一位成员。": [
+    "No default admins available. Mention at least one member.",
+    "既定の管理者がいません。少なくとも 1 名を @ 指定してください。",
+  ],
+  确认发送审批请求: ["Confirm approval request", "承認リクエストの送信確認"],
+  "这是审批请求，将以最高优先级通知以上成员；审批请求本身不会执行审批": [
+    "This is an approval request and will notify the recipients above with highest priority. Posting does not grant approval.",
+    "これは承認リクエストであり、上記のメンバーに最優先で通知されます。投稿自体で承認は完了しません。",
+  ],
+  "未指定成员，将通知以下管理员": [
+    "No members mentioned. The following admins will be notified:",
+    "メンバー未指定のため、以下の管理者に通知されます：",
+  ],
+  将通知以下成员: ["Will notify the following members:", "以下のメンバーに通知されます："],
+  正文预览: ["Content preview", "本文プレビュー"],
+  确认发送: ["Confirm and send", "確認して送信"],
+  "接收者列表已更新，请重新核对后再确认发送。": [
+    "Recipients changed. Review the updated list and confirm again.",
+    "通知先が更新されました。内容を確認して再度送信してください。",
+  ],
+  "当前已关闭网页发帖，页面为只读模式。": [
+    "Web posting is currently disabled. The board is read-only.",
+    "現在、Web からの投稿は無効化されています（閲覧専用）。",
+  ],
+  "当前项目白板版本需要升级后才能使用网页发帖。": [
+    "This board requires a schema upgrade before web posting is available.",
+    "Web 投稿を利用するには、このプロジェクトのボードスキーマをアップグレードする必要があります。",
+  ],
+  发布成功: ["Posted", "投稿しました"],
+  已清除筛选以显示新帖: [
+    "Filters were cleared to show your new post.",
+    "新しい投稿を表示するため、フィルターを解除しました。",
+  ],
+  "请等待 {0} 秒": ["Wait {0}s", "{0} 秒待機"],
+  "操作过于频繁，请在 {0} 秒后再试。": [
+    "Too many requests. Please try again in {0} seconds.",
+    "送信が多すぎます。{0} 秒後に再試行してください。",
+  ],
+  "内容不能为空，或包含不允许的字符。": [
+    "Content cannot be empty or contain disallowed characters.",
+    "本文を入力してください（禁止文字は使用できません）。",
+  ],
+  "正文超过 {0} 字上限。": [
+    "Content exceeds the {0}-character limit.",
+    "本文は {0} 文字以内で入力してください。",
+  ],
+  "发帖参数无效，请检查后重试。": [
+    "Invalid post request. Please check your input and try again.",
+    "投稿パラメータが無効です。入力を確認して再試行してください。",
+  ],
+  "请求体不能包含作者署名字段。": [
+    "Author fields are not allowed in the request.",
+    "リクエストに投稿者フィールドを含めることはできません。",
+  ],
+  "审批请求需要先完成二次确认。": [
+    "Approval requests require confirmation before sending.",
+    "承認リクエストを送信する前に確認が必要です。",
+  ],
+  "部分 @ 成员已失效或超出数量限制，已更新成员列表。": [
+    "Some mentioned members are no longer valid or exceed the limit. The member list was refreshed.",
+    "一部の @ メンバーが無効か上限を超えています。メンバー一覧を更新しました。",
+  ],
+  "请先选择至少一位接收审批的成员。": [
+    "Please mention at least one member to receive this approval request.",
+    "承認リクエストを受け取るメンバーを少なくとも 1 名 @ 指定してください。",
+  ],
+  "发帖身份当前在白板中不可用，请联系管理员。": [
+    "Your posting identity is unavailable on this board. Please contact an administrator.",
+    "このボードで投稿用アカウントが利用できません。管理者にお問い合わせください。",
+  ],
+  "幂等键冲突，请重试发送。": [
+    "Request key conflict. Please try sending again.",
+    "リクエストキーが競合しました。もう一度送信してください。",
+  ],
+  "60 秒内已发过完全相同的内容，请勿重复提交。": [
+    "An identical post was already sent within the last 60 seconds.",
+    "60 秒以内にまったく同じ内容がすでに投稿されています。",
+  ],
+  "内容体积超过限制，请精简后再发。": [
+    "Post payload is too large. Please shorten the content.",
+    "投稿サイズの上限を超えています。内容を短くしてください。",
+  ],
+  "请求格式不受支持。": [
+    "Unsupported request format.",
+    "サポートされていないリクエスト形式です。",
+  ],
+  "白板暂时不可用，草稿已保留，请稍后重试。": [
+    "Board is temporarily unavailable. Your draft was kept; please try again.",
+    "ボードが一時的に利用できません。下書きは保持されています。しばらくしてから再試行してください。",
+  ],
+  "网络连接失败，草稿已保留，可直接重试。": [
+    "Network error. Your draft was kept; you can retry sending.",
+    "ネットワークエラーが発生しました。下書きは保持されているため、そのまま再試行できます。",
+  ],
+  提到了你: ["Mentioned you", "あなたにメンション"],
+  待你审批: ["Awaiting your approval", "承認待ち"],
+  已失效: ["Unavailable", "無効"],
+  "没有发帖权限，草稿已保留。": [
+    "You do not have permission to post. Your draft was kept.",
+    "投稿する権限がありません。下書きは保持されています。",
+  ],
+  "未定向 @ 成员": ["No directed mentions", "宛先指定なし"],
+  "默认管理员：{0}": ["Default administrators: {0}", "既定の管理者：{0}"],
+  "定向接收者：{0}": ["Directed recipients: {0}", "指定された受信者：{0}"],
+  "按 Ctrl/Cmd + Enter 快速发布": ["Press Ctrl/Cmd + Enter to post", "Ctrl/Cmd + Enter で送信"],
 } as const;

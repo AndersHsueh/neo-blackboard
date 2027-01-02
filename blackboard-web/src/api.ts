@@ -1,4 +1,5 @@
-import type { Agent, Source } from "./types";
+import { parseRetryAfter, type PostContext } from "./post-logic";
+import type { Agent, CreatedWebPost, Fact, PostKind, Source } from "./types";
 
 export type Me = {
   memberId: string;
@@ -281,5 +282,145 @@ export async function logout(
     return { ok: false, kind: "error" };
   } catch {
     return { ok: false, kind: "error" };
+  }
+}
+
+
+export type FetchPostContextResult =
+  | { ok: true; context: PostContext }
+  | { ok: false; kind: "unsupported" }
+  | { ok: false; kind: "forbidden" }
+  | { ok: false; kind: "unauthenticated"; loginUrl: string }
+  | { ok: false; kind: "disabled" }
+  | { ok: false; kind: "disconnected" };
+
+export async function fetchPostContext(
+  projectId: string,
+  fetchFn: FetchLike = fetch,
+): Promise<FetchPostContextResult> {
+  try {
+    const response = await fetchFn("/api/posts/context?id=" + encodeURIComponent(projectId), {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (response.status === 404) {
+      return { ok: false, kind: "unsupported" };
+    }
+    const body = await readJsonSafe(response);
+    if (response.ok) {
+      return { ok: true, context: body as PostContext };
+    }
+    const failure = classifyBoardResponse(response.status, body);
+    if (failure.kind === "unauthenticated") return { ok: false, ...failure };
+    if (failure.kind === "disabled") return { ok: false, kind: "disabled" };
+    if (failure.kind === "forbidden") return { ok: false, kind: "forbidden" };
+    return { ok: false, kind: "disconnected" };
+  } catch {
+    return { ok: false, kind: "disconnected" };
+  }
+}
+
+export type CreatePostInput = {
+  projectId: string;
+  kind: PostKind;
+  content: string;
+  mentions: string[];
+  confirmation?: { confirmed: true; recipients: string[] };
+};
+
+export type CreatePostResult =
+  | { ok: true; created: boolean; post: CreatedWebPost }
+  | { ok: false; kind: "unauthenticated"; loginUrl: string }
+  | { ok: false; kind: "disabled" }
+  | { ok: false; kind: "csrf_rejected" }
+  | { ok: false; kind: "forbidden" }
+  | { ok: false; kind: "posting_disabled" }
+  | { ok: false; kind: "rate_limited"; retryAfterSeconds: number }
+  | { ok: false; kind: "invalid_post" }
+  | { ok: false; kind: "author_not_allowed" }
+  | { ok: false; kind: "invalid_content" }
+  | { ok: false; kind: "confirmation_required" }
+  | { ok: false; kind: "invalid_mention" }
+  | { ok: false; kind: "schema_upgrade_required" }
+  | { ok: false; kind: "author_unavailable" }
+  | { ok: false; kind: "idempotency_conflict" }
+  | { ok: false; kind: "approval_recipient_required" }
+  | { ok: false; kind: "approval_targets_changed" }
+  | { ok: false; kind: "duplicate_post" }
+  | { ok: false; kind: "post_too_large" }
+  | { ok: false; kind: "unsupported_media_type" }
+  | { ok: false; kind: "board_unavailable" }
+  | { ok: false; kind: "network_error" };
+
+export async function createPost(
+  input: CreatePostInput,
+  csrfToken: string,
+  idempotencyKey: string,
+  fetchFn: FetchLike = fetch,
+): Promise<CreatePostResult> {
+  const payload: Record<string, unknown> = {
+    projectId: input.projectId,
+    kind: input.kind,
+    content: input.content,
+    mentions: input.mentions,
+  };
+  if (input.kind === "approval" && input.confirmation) {
+    payload.confirmation = input.confirmation;
+  }
+  try {
+    const response = await fetchFn("/api/posts", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrfToken,
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = await readJsonSafe(response);
+    if (response.status === 201 || response.status === 200) {
+      const data = body as { created: boolean; post: CreatedWebPost };
+      return { ok: true, created: Boolean(data.created), post: data.post };
+    }
+    const authFailure = classifyResponse(response.status, body);
+    if (authFailure.kind === "unauthenticated") return { ok: false, ...authFailure };
+    if (authFailure.kind === "disabled") return { ok: false, kind: "disabled" };
+    const code = errorCode(body);
+    if (response.status === 429 && code === "RATE_LIMITED") {
+      return { ok: false, kind: "rate_limited", retryAfterSeconds: parseRetryAfter(body, response.headers) };
+    }
+    if (response.status === 403) {
+      if (code === "CSRF_REJECTED") return { ok: false, kind: "csrf_rejected" };
+      if (code === "FORBIDDEN") return { ok: false, kind: "forbidden" };
+      if (code === "POSTING_DISABLED") return { ok: false, kind: "posting_disabled" };
+    }
+    if (response.status === 400) {
+      if (code === "INVALID_POST") return { ok: false, kind: "invalid_post" };
+      if (code === "AUTHOR_NOT_ALLOWED") return { ok: false, kind: "author_not_allowed" };
+      if (code === "INVALID_CONTENT") return { ok: false, kind: "invalid_content" };
+      if (code === "CONFIRMATION_REQUIRED") return { ok: false, kind: "confirmation_required" };
+      if (code === "INVALID_MENTION") return { ok: false, kind: "invalid_mention" };
+    }
+    if (response.status === 409) {
+      if (code === "SCHEMA_UPGRADE_REQUIRED") return { ok: false, kind: "schema_upgrade_required" };
+      if (code === "AUTHOR_UNAVAILABLE") return { ok: false, kind: "author_unavailable" };
+      if (code === "IDEMPOTENCY_CONFLICT") return { ok: false, kind: "idempotency_conflict" };
+      if (code === "APPROVAL_RECIPIENT_REQUIRED") return { ok: false, kind: "approval_recipient_required" };
+      if (code === "APPROVAL_TARGETS_CHANGED") return { ok: false, kind: "approval_targets_changed" };
+      if (code === "DUPLICATE_POST") return { ok: false, kind: "duplicate_post" };
+    }
+    if (response.status === 413 && code === "POST_TOO_LARGE") {
+      return { ok: false, kind: "post_too_large" };
+    }
+    if (response.status === 415 && code === "UNSUPPORTED_MEDIA_TYPE") {
+      return { ok: false, kind: "unsupported_media_type" };
+    }
+    if (response.status === 503 && code === "BOARD_UNAVAILABLE") {
+      return { ok: false, kind: "board_unavailable" };
+    }
+    return { ok: false, kind: "network_error" };
+  } catch {
+    return { ok: false, kind: "network_error" };
   }
 }
