@@ -130,50 +130,16 @@ export interface RuntimeHandlerOptions {
   onDeliverable?: DeliverableHandler;
   getDeliverableReviews?: DeliverableReviewsProvider;
   onWorkerStartError?: (error: unknown) => void;
-  deliverableRetries?: DeliverableRetryQueue;
+  deliverableQueue?: DeliverableQueuePort;
   onDeliverableReviewAlert?: (alert: { key: string; summary: string }) => void;
-  canRetryDeliverable?: () => boolean;
 }
 
-/** Deliveries that failed review once; each is retried at the next scan, at most once. */
-export class DeliverableRetryQueue {
-  private pending: Array<() => Promise<void>> = [];
-  private active = new Set<Promise<void>>();
-  private readonly stopWaiters = new Set<() => void>();
-  stopped = false;
-
-  add(retry: () => Promise<void>): void {
-    if (!this.stopped) this.pending.push(retry);
-  }
-
-  retryPending(): void {
-    if (this.stopped) return;
-    const batch = this.pending;
-    this.pending = [];
-    // Start independently so one slow callback cannot block other deliveries.
-    for (const retry of batch) {
-      const p = Promise.resolve()
-        .then(retry)
-        .catch(() => undefined);
-      this.active.add(p);
-      void p.finally(() => this.active.delete(p));
-    }
-  }
-
-  onStop(fn: () => void): () => void {
-    this.stopWaiters.add(fn);
-    return () => {
-      this.stopWaiters.delete(fn);
-    };
-  }
-
-  async stop(): Promise<void> {
-    this.stopped = true;
-    this.pending = [];
-    for (const fn of [...this.stopWaiters]) fn();
-    this.stopWaiters.clear();
-    await Promise.allSettled([...this.active]);
-  }
+/** Structural interface matching the public methods of the host's shared deliverable queue. */
+export interface DeliverableQueuePort {
+  /** Resolve reviews and deploy, or retain the delivery for retry. */
+  submit(ctx: DeliverableContext): Promise<void>;
+  /** Process pending deliveries for one scan cycle. */
+  scan(): Promise<void>;
 }
 
 type ReviewErrorCategory =
@@ -195,13 +161,10 @@ async function readReviews(
   provider: DeliverableReviewsProvider,
   deliverable: DeliverableContext,
   configuredTimeout: unknown,
-  queue?: DeliverableRetryQueue,
-): Promise<
-  | { ok: true; context: DeliverableContext }
-  | { ok: false; error: ReviewErrorCategory }
-> {
+  signal: AbortSignal,
+): Promise<{ ok: true; context: DeliverableContext } | { ok: false; error: ReviewErrorCategory }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let removeStop: (() => void) | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     let timeout: number;
     try {
@@ -209,18 +172,14 @@ async function readReviews(
     } catch {
       return { ok: false, error: "invalid_timeout" };
     }
-    // Isolate each attempt so a late callback cannot alter a later attempt or a delivered context.
+    if (signal.aborted) return { ok: false, error: "cancelled" };
+    // Isolate the attempt so a late callback cannot alter another context.
     const context: DeliverableContext = { ...deliverable };
     delete context.reviews;
     const interrupted = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new ReviewInterrupted("timeout")),
-        timeout,
-      );
-      if (queue)
-        removeStop = queue.onStop(() =>
-          reject(new ReviewInterrupted("cancelled")),
-        );
+      timer = setTimeout(() => reject(new ReviewInterrupted("timeout")), timeout);
+      onAbort = () => reject(new ReviewInterrupted("cancelled"));
+      signal.addEventListener("abort", onAbort, { once: true });
     });
     const reviews = await Promise.race([
       Promise.resolve().then(() => provider(context)),
@@ -231,13 +190,10 @@ async function readReviews(
     return { ok: true, context: completed };
   } catch (err) {
     // Never copy the callback's error message or arbitrary error name into audit or alerts.
-    return {
-      ok: false,
-      error: err instanceof ReviewInterrupted ? err.category : "error",
-    };
+    return { ok: false, error: err instanceof ReviewInterrupted ? err.category : "error" };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    removeStop?.();
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -266,7 +222,7 @@ function reportReviewFailure(
   key: string,
   error: ReviewErrorCategory,
   attempt: number,
-  status: "retry_pending" | "closed",
+  status: "closed",
 ): void {
   writeDeliveryAudit(ctx, "review_error", { attempt, status, error });
   try {
@@ -331,7 +287,7 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
         ? trimmed.slice(0, MAX_RESULT_SUMMARY - 3) + "..."
         : trimmed || "(empty response)";
 
-    if (opts.onDeliverable) {
+    if (opts.onDeliverable || opts.deliverableQueue) {
       const configuredDeploy = opts.runtimeConfig.deploy;
       const deliverable: DeliverableContext = {
         board: opts.board,
@@ -351,95 +307,36 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
                 maxTotalBytes: configuredDeploy.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
               },
       };
-      if (opts.getDeliverableReviews) {
-        const provider = opts.getDeliverableReviews;
-        const deliver = opts.onDeliverable;
-        const key = deliveryKey(deliverable);
+      if (opts.deliverableQueue) {
+        // The shared queue owns review resolution, reporting, and retries.
+        try {
+          await opts.deliverableQueue.submit(deliverable);
+        } catch {
+          // Do not fall back to deployment or resubmit a delivery that may already be retained.
+          reportReviewFailure(opts, deliverable, deliveryKey(deliverable), "error", 1, "closed");
+        }
+      } else if (opts.getDeliverableReviews) {
         const first = await readReviews(
-          provider,
+          opts.getDeliverableReviews,
           deliverable,
           opts.runtimeConfig.review?.timeoutMs,
-          opts.deliverableRetries,
+          signal,
         );
-        if (opts.deliverableRetries?.stopped) {
-          writeDeliveryAudit(deliverable, "review_error", {
-            attempt: 1,
-            status: "closed",
-            error: "cancelled",
-          });
-        } else if (first.ok) {
-          await deliver(first.context);
+        if (first.ok && !signal.aborted) {
+          await opts.onDeliverable!(first.context);
         } else {
-          const queue = opts.deliverableRetries;
+          // No shared queue was injected: close only this delivery and do not retry.
           reportReviewFailure(
             opts,
             deliverable,
-            key,
-            first.error,
+            deliveryKey(deliverable),
+            first.ok ? "cancelled" : first.error,
             1,
-            queue ? "retry_pending" : "closed",
+            "closed",
           );
-          queue?.add(async () => {
-            if (queue.stopped) return;
-            if (opts.canRetryDeliverable && !opts.canRetryDeliverable()) {
-              reportReviewFailure(
-                opts,
-                deliverable,
-                key,
-                "cancelled",
-                2,
-                "closed",
-              );
-              return;
-            }
-            const second = await readReviews(
-              provider,
-              deliverable,
-              opts.runtimeConfig.review?.timeoutMs,
-              queue,
-            );
-            if (queue.stopped) return;
-            if (!second.ok) {
-              reportReviewFailure(
-                opts,
-                deliverable,
-                key,
-                second.error,
-                2,
-                "closed",
-              );
-              return;
-            }
-            if (opts.canRetryDeliverable && !opts.canRetryDeliverable()) {
-              reportReviewFailure(
-                opts,
-                deliverable,
-                key,
-                "cancelled",
-                2,
-                "closed",
-              );
-              return;
-            }
-            writeDeliveryAudit(
-              deliverable,
-              "runtime.deliverable_review_retried",
-              { attempt: 2, status: "review_ok" },
-            );
-            try {
-              await deliver(second.context);
-            } catch {
-              // Delivery itself failed during the retry; do not deploy again automatically.
-              writeDeliveryAudit(deliverable, "runtime.deliverable_error", {
-                attempt: 2,
-                status: "closed",
-                error: "deliverable_error",
-              });
-            }
-          });
         }
       } else {
-        await opts.onDeliverable(deliverable);
+        await opts.onDeliverable!(deliverable);
       }
     }
 

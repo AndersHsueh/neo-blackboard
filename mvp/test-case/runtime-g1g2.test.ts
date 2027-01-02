@@ -1421,8 +1421,15 @@ async function withReviewFixture(
       detail: string;
     }[];
     alerts: () => ReturnType<Board["history"]>;
+    submitted: DeliverableContext[];
+    scans: () => number;
   }) => Promise<void>,
-  options: { timeoutMs?: number; agentScanMs?: number } = { timeoutMs: 300 },
+  options: {
+    timeoutMs?: number;
+    agentScanMs?: number;
+    injected?: "delegate" | "throw" | "reject";
+    queueOnly?: boolean;
+  } = { timeoutMs: 300 },
 ): Promise<void> {
   const { dir, cfg } = securityConfigFixture();
   const dbPath = makeMigratedBoard(dir, "demo");
@@ -1459,7 +1466,34 @@ async function withReviewFixture(
   const workerCalls: Record<string, number> = {};
   const deployed: DeliverableContext[] = [];
   const logs: Record<string, unknown>[] = [];
+  const submitted: DeliverableContext[] = [];
+  let scans = 0;
+  const deploy = (ctx: DeliverableContext) => {
+    writeFileSync(join(ctx.deploy!.dir, ctx.answer), ctx.answer);
+    deployed.push(ctx);
+  };
+  // A host-owned test double; ExecHost must only submit and request scans.
+  class InjectedQueue {
+    submit(ctx: DeliverableContext): Promise<void> {
+      submitted.push(ctx);
+      if (ctx.answer === "maker1-1") {
+        if (options.injected === "throw") throw new Error(reviewSecret);
+        if (options.injected === "reject") return Promise.reject(new Error(reviewSecret));
+        return Promise.resolve();
+      }
+      deploy(ctx);
+      return Promise.resolve();
+    }
+    scan(): Promise<void> {
+      scans++;
+      if (options.injected === "throw") throw new Error(reviewSecret);
+      return options.injected === "reject"
+        ? Promise.reject(new Error(reviewSecret))
+        : Promise.resolve();
+    }
+  }
   const host = new ExecHost({
+    ...(options.injected ? { deliverableQueue: new InjectedQueue() } : {}),
     dbPath,
     project: "demo",
     host: "boss",
@@ -1479,10 +1513,7 @@ async function withReviewFixture(
       calls[ctx.answer] = (calls[ctx.answer] ?? 0) + 1;
       return behavior(ctx, calls[ctx.answer]!);
     },
-    onDeliverable: (ctx) => {
-      writeFileSync(join(ctx.deploy!.dir, ctx.answer), ctx.answer);
-      deployed.push(ctx);
-    },
+    ...(options.queueOnly ? {} : { onDeliverable: deploy }),
   });
   let n = 0;
   try {
@@ -1500,6 +1531,8 @@ async function withReviewFixture(
       deployed,
       workerCalls,
       logs,
+      submitted,
+      scans: () => scans,
       publish: (name) => {
         board.publish(
           "boss",
@@ -1529,199 +1562,169 @@ async function withReviewFixture(
 const reviewSecret = "callback-private-content-do-not-record";
 
 for (const mode of ["throw", "reject", "timeout"] as const) {
-  test(
-    "#33 review callback " +
-      mode +
-      " blocks only its delivery, audits and alerts without interrupting other work",
-    async () => {
-      let releaseLate: ((reviews: DeliverableReview[]) => void) | undefined;
-      await withReviewFixture(
-        (ctx, attempt) => {
-          if (ctx.answer !== "maker1-1" || attempt > 1) {
-            return [{ verdict: "pass", reviewer: "boss", at: Date.now() }];
-          }
-          const err = new Error(reviewSecret);
-          err.name = reviewSecret;
-          if (mode === "throw") throw err;
-          if (mode === "reject") return Promise.reject(err);
-          return new Promise<DeliverableReview[]>((resolveLate) => {
-            releaseLate = resolveLate;
-          });
-        },
-        async (f) => {
-          f.publish("first");
-          await waitFor(
-            () => f.audits().length === 1 && f.deployed.length === 1,
-          );
-          expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(false);
-          expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
-          const first = f.audits()[0]!;
-          expect(first.action).toBe("review_error");
-          expect(first.agent).toBe("maker1");
-          expect(JSON.parse(first.detail)).toMatchObject({
-            attempt: 1,
-            status: "retry_pending",
-            error: mode === "timeout" ? "timeout" : "error",
-          });
-          expect(f.alerts()).toHaveLength(1);
-          expect(defaultTier(f.alerts()[0]!)).toBe("critical");
+  test("#33 review callback " + mode + " blocks only its delivery, audits and alerts without interrupting other work", async () => {
+    let releaseLate: ((reviews: DeliverableReview[]) => void) | undefined;
+    await withReviewFixture(
+      (ctx, attempt) => {
+        if (ctx.answer !== "maker1-1" || attempt > 1) {
+          return [{ verdict: "pass", reviewer: "boss", at: Date.now() }];
+        }
+        const err = new Error(reviewSecret);
+        err.name = reviewSecret;
+        if (mode === "throw") throw err;
+        if (mode === "reject") return Promise.reject(err);
+        return new Promise<DeliverableReview[]>((resolveLate) => {
+          releaseLate = resolveLate;
+        });
+      },
+      async (f) => {
+        f.publish("first");
+        await waitFor(() => f.audits().length === 1 && f.deployed.length === 1);
+        expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(false);
+        expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
+        const first = f.audits()[0]!;
+        expect(first.action).toBe("review_error");
+        expect(first.agent).toBe("maker1");
+        expect(JSON.parse(first.detail)).toMatchObject({
+          attempt: 1,
+          status: "closed",
+          error: mode === "timeout" ? "timeout" : "error",
+        });
+        expect(f.alerts()).toHaveLength(1);
+        expect(defaultTier(f.alerts()[0]!)).toBe("critical");
 
-          releaseLate?.([
-            { verdict: "pass", reviewer: "late", at: Date.now() },
-          ]);
-          await Bun.sleep(80);
-          expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
-          expect(f.calls["maker1-1"]).toBe(1);
+        releaseLate?.([{ verdict: "pass", reviewer: "late", at: Date.now() }]);
+        f.publish("second");
+        await waitFor(() => f.deployed.length === 3);
+        expect(f.deployed.map((d) => d.answer).sort()).toEqual(["maker1-2", "maker2-1", "maker2-2"]);
 
-          // Both employees continue to process later tasks before the retry scan.
-          f.publish("second");
-          await waitFor(() => f.deployed.length === 3);
-          expect(f.deployed.map((d) => d.answer).sort()).toEqual([
-            "maker1-2",
-            "maker2-1",
-            "maker2-2",
-          ]);
-
+        for (let i = 0; i < 3; i++) {
           f.host.scanAgentsNow();
-          f.host.scanAgentsNow();
-          await waitFor(() => f.deployed.length === 4);
-          const retried = f.deployed.find((d) => d.answer === "maker1-1")!;
-          expect(retried.reviews?.[0]?.reviewer).toBe("boss");
-          expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(true);
-          expect(f.calls["maker1-1"]).toBe(2);
-          expect(f.workerCalls).toEqual({ maker1: 2, maker2: 2 });
-
-          f.host.scanAgentsNow();
-          await Bun.sleep(80);
-          expect(f.deployed).toHaveLength(4);
-          expect(f.calls["maker1-1"]).toBe(2);
-          expect(f.alerts()).toHaveLength(1);
-          const recorded = JSON.stringify({
-            audits: f.board.storeHandle().all("SELECT * FROM audit_log"),
-            history: f.board.history(),
-            logs: f.logs,
-          });
-          expect(recorded).not.toContain(reviewSecret);
-        },
-      );
-    },
-  );
+          await Bun.sleep(30);
+        }
+        expect(f.calls["maker1-1"]).toBe(1);
+        expect(f.workerCalls).toEqual({ maker1: 2, maker2: 2 });
+        expect(f.deployed).toHaveLength(3);
+        expect(f.audits()).toHaveLength(1);
+        expect(f.alerts()).toHaveLength(1);
+        const recorded = JSON.stringify({
+          audits: f.board.storeHandle().all("SELECT * FROM audit_log"),
+          history: f.board.history(),
+          logs: f.logs,
+        });
+        expect(recorded).not.toContain(reviewSecret);
+      },
+    );
+  });
 }
 
-test("#33 a second review failure keeps only that delivery closed and does not retry again", async () => {
+test("#33 without an injected queue every failed review closes its own delivery with one alert each", async () => {
   await withReviewFixture(
-    (ctx, attempt) => {
+    (ctx) => {
       if (!ctx.answer.endsWith("-1")) return [];
-      const err = new Error(reviewSecret + attempt);
-      if (attempt === 1) throw err;
-      return Promise.reject(err);
+      if (ctx.agent === "maker1") throw new Error(reviewSecret);
+      return Promise.reject(new Error(reviewSecret));
     },
     async (f) => {
       f.publish("first");
       await waitFor(() => f.audits().length === 2);
+      await Bun.sleep(250);
+      expect(f.calls).toEqual({ "maker1-1": 1, "maker2-1": 1 });
       expect(f.deployed).toHaveLength(0);
-      expect(f.alerts()).toHaveLength(2);
-
-      f.host.scanAgentsNow();
-      await waitFor(() => f.audits().length === 4);
-      const final = f.audits().slice(2);
-      for (const a of final) {
-        expect(a.action).toBe("review_error");
-        expect(JSON.parse(a.detail)).toMatchObject({
-          attempt: 2,
-          status: "closed",
-          error: "error",
-        });
+      expect(f.audits()).toHaveLength(2);
+      for (const a of f.audits()) {
+        expect(JSON.parse(a.detail)).toMatchObject({ attempt: 1, status: "closed", error: "error" });
       }
-      for (let i = 0; i < 3; i++) {
-        f.host.scanAgentsNow();
-        await Bun.sleep(40);
-      }
-      expect(f.calls).toEqual({ "maker1-1": 2, "maker2-1": 2 });
-      expect(f.deployed).toHaveLength(0);
-      expect(f.audits()).toHaveLength(4);
-      // One alert per delivery, deduplicated across both failed attempts.
       expect(f.alerts()).toHaveLength(2);
       expect(new Set(f.alerts().map((a) => a.summary)).size).toBe(2);
-      expect(JSON.stringify([f.audits(), f.alerts(), f.logs])).not.toContain(
-        reviewSecret,
-      );
+      expect(f.board.history().some((e) => e.topic === "alerts" && e.type === "review_error")).toBe(false);
+      expect(JSON.stringify([f.audits(), f.alerts(), f.logs])).not.toContain(reviewSecret);
 
       f.publish("later");
       await waitFor(() => f.deployed.length === 2);
-      expect(f.deployed.map((d) => d.answer).sort()).toEqual([
-        "maker1-2",
-        "maker2-2",
-      ]);
+      expect(f.deployed.map((d) => d.answer).sort()).toEqual(["maker1-2", "maker2-2"]);
     },
+    { timeoutMs: 300, agentScanMs: 100 },
   );
 });
 
-test("#33 a hung retry does not block other retries and periodic scanning retries only once", async () => {
+test("#33 injected deliverable queue receives deliveries and host scans without local review resolution", async () => {
   await withReviewFixture(
-    (ctx, attempt) => {
-      if (ctx.agent === "maker1") {
-        if (attempt === 1) throw new Error(reviewSecret);
-        return new Promise<DeliverableReview[]>(() => {});
-      }
-      if (attempt === 1) return Promise.reject(reviewSecret);
-      return [{ verdict: "pass", reviewer: "boss", at: Date.now() }];
+    () => {
+      throw new Error("ExecHost must not resolve reviews when a queue is injected");
     },
     async (f) => {
       f.publish("first");
-      await waitFor(
-        () =>
-          f.deployed.some((d) => d.answer === "maker2-1") &&
-          f
-            .audits()
-            .some(
-              (a) =>
-                a.agent === "maker1" &&
-                JSON.parse(a.detail).status === "closed",
-            ),
-      );
-      await Bun.sleep(450);
-      expect(f.calls).toEqual({ "maker1-1": 2, "maker2-1": 2 });
-      expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
-      expect(f.alerts()).toHaveLength(2);
-      expect(JSON.stringify([f.audits(), f.alerts(), f.logs])).not.toContain(
-        reviewSecret,
-      );
+      await waitFor(() => f.submitted.length === 2);
+      expect(f.submitted.map((d) => d.answer).sort()).toEqual(["maker1-1", "maker2-1"]);
+      for (const d of f.submitted) {
+        expect(d.reviews).toBeUndefined();
+        expect(d.board).toBeDefined();
+        expect(d.deploy?.maxTotalBytes).toBe(1_048_576);
+      }
+      const before = f.scans();
+      f.host.scanAgentsNow();
+      await waitFor(() => f.scans() >= before + 2);
+      expect(f.calls).toEqual({});
+      // Reporting and retrying belong to the injected queue.
+      expect(f.audits()).toHaveLength(0);
+      expect(f.alerts()).toHaveLength(0);
+      expect(f.submitted).toHaveLength(2);
+
+      await f.host.stop();
+      const after = f.scans();
+      f.host.scanAgentsNow();
+      await Bun.sleep(150);
+      expect(f.scans()).toBe(after);
     },
-    { timeoutMs: 150, agentScanMs: 100 },
+    { agentScanMs: 100, injected: "delegate", queueOnly: true },
   );
 });
+
+for (const mode of ["throw", "reject"] as const) {
+  test("#33 injected deliverable queue " + mode + " closes only that delivery without fallback deployment", async () => {
+    await withReviewFixture(
+      () => [],
+      async (f) => {
+        f.publish("first");
+        await waitFor(() => f.audits().length === 1 && f.deployed.length === 1);
+        expect(f.audits()[0]!.agent).toBe("maker1");
+        expect(f.alerts()).toHaveLength(1);
+        expect(defaultTier(f.alerts()[0]!)).toBe("critical");
+
+        f.host.scanAgentsNow();
+        await waitFor(() => f.logs.some((l) => l.event === "deliverable_scan_error"));
+        f.publish("second");
+        await waitFor(() => f.deployed.length === 3);
+        expect(f.deployed.map((d) => d.answer).sort()).toEqual(["maker1-2", "maker2-1", "maker2-2"]);
+        expect(f.submitted).toHaveLength(4);
+        expect(f.calls).toEqual({});
+        expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(false);
+        expect(JSON.stringify([f.audits(), f.alerts(), f.logs, f.board.history()])).not.toContain(reviewSecret);
+      },
+      { injected: mode },
+    );
+  });
+}
 
 test("#33 runtime config review.timeoutMs defaults to 5000 and rejects invalid values", () => {
   const { dir, cfg } = securityConfigFixture();
   const load = (review?: unknown) =>
-    loadRuntimeConfig(
-      writeConfigFile(
-        dir,
-        "runtime.json",
-        review === undefined ? cfg : { ...cfg, review },
-      ),
-    );
+    loadRuntimeConfig(writeConfigFile(dir, "runtime.json", review === undefined ? cfg : { ...cfg, review }));
   expect(load().review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS).toBe(5000);
   expect(load({}).review).toEqual({ timeoutMs: 5000 });
   expect(load({ timeoutMs: 120 }).review).toEqual({ timeoutMs: 120 });
   for (const review of [
-    null,
-    [],
-    5,
-    { timeoutMs: 0 },
-    { timeoutMs: -1 },
-    { timeoutMs: 1.5 },
-    { timeoutMs: "5000" },
-    { timeoutMs: null },
-    { timeoutMs: 2_147_483_648 },
+    null, [], 5,
+    { timeoutMs: 0 }, { timeoutMs: -1 }, { timeoutMs: 1.5 },
+    { timeoutMs: "5000" }, { timeoutMs: null }, { timeoutMs: 2_147_483_648 },
     { unknown: 1 },
   ]) {
     expect(() => normalizeRuntimeConfig({ ...cfg, review })).toThrow();
   }
 });
 
-test("#33 stopping the host discards pending review retries without deploying", async () => {
+test("#33 stopping the host does not retry closed deliveries or deploy them", async () => {
   await withReviewFixture(
     () => {
       throw new Error(reviewSecret);
