@@ -29,7 +29,7 @@ import { Board } from "./board";
 import { name, normalizeGrant } from "./contracts";
 import { checkCostAlerts } from "./cost-alert";
 import { checkRuntimeDeployLimits, isStandardDeliverableHandler } from "./deliverable";
-import { DeliverableQueue } from "./deliverable-queue";
+import { createDeliverableQueue, type DeliverableQueue } from "./deliverable-queue";
 import { ContractError } from "./contracts-v2";
 import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
@@ -1320,7 +1320,7 @@ export class ExecHost {
         isStandardDeliverableHandler(this.onDeliverable)
       ) {
         const board = this.board;
-        this.deliveryQueue = new DeliverableQueue({
+        this.deliveryQueue = createDeliverableQueue({
           board,
           project: this.project,
           host: this.host,

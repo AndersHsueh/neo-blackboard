@@ -780,7 +780,7 @@ function recordReviewError(
     publisher,
     {
       topic: "alerts",
-      type: "review_error",
+      type: "urgent.review_error",
       summary:
         "复核回调异常，交付未部署 [" +
         failure.code +

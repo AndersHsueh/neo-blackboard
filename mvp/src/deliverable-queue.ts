@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 import type { Board } from "./board";
 import {
+  createDeliverableHandler,
   getDeliverableReviewFailure,
   inspectPendingDeliverable,
   isReviewCallbackError,
@@ -37,10 +38,22 @@ export interface DeliverableQueueOptions {
   host: string;
   statePath: string;
   config: RuntimeConfig;
-  handler: DeliverableHandler;
+  /** Deployment handler created by createDeliverableHandler(). Defaults to that handler. */
+  handler?: DeliverableHandler;
   provider?: DeliverableReviewsProvider;
-  isAvailable: (agent: string) => boolean;
+  /** Return false while the agent is working or unavailable. Default: always available. */
+  isAvailable?: (agent: string) => boolean;
   log?: (entry: Record<string, unknown>) => void;
+}
+
+type ResolvedDeliverableQueueOptions = DeliverableQueueOptions & {
+  handler: DeliverableHandler;
+  isAvailable: (agent: string) => boolean;
+};
+
+/** Create the shared review and deferred-deployment queue. Use one instance per host and state file. */
+export function createDeliverableQueue(options: DeliverableQueueOptions): DeliverableQueue {
+  return new DeliverableQueue(options);
 }
 
 const PENDING_REVIEW_CODES = new Set([
@@ -54,14 +67,22 @@ const PENDING_REVIEW_CODES = new Set([
 
 /** Host-owned queue for deferred review retries and automatic deployment after approval. */
 export class DeliverableQueue {
+  private readonly options: ResolvedDeliverableQueueOptions;
   private readonly pending = new Map<string, PendingDelivery>();
   private lock: Promise<void> = Promise.resolve();
   private scanning: Promise<void> | null = null;
   private stopped = false;
 
+  /** Adapter for callers that have already resolved reviews with resolveDeliverableReviews(). */
   readonly initialHandler: DeliverableHandler;
+  private readonly submissions = new Set<Promise<void>>();
 
-  constructor(private readonly options: DeliverableQueueOptions) {
+  constructor(options: DeliverableQueueOptions) {
+    this.options = {
+      ...options,
+      handler: options.handler ?? createDeliverableHandler({ host: options.host }),
+      isAvailable: options.isAvailable ?? (() => true),
+    };
     this.load();
     this.initialHandler = async (ctx) => {
       if (!ctx.deploy) {
@@ -112,10 +133,59 @@ export class DeliverableQueue {
     registerDeliverableReportingHandler(this.initialHandler);
   }
 
+  /**
+   * Submit a new deliverable. This method reads the reviews itself using review.timeoutMs,
+   * deploys approved content, or retains the deliverable for scan().
+   * Review callback errors and timeouts are recorded and do not reject this promise.
+   * Other validation/deployment or reporting errors may still reject.
+   */
+  submit(ctx: DeliverableContext): Promise<void> {
+    if (this.stopped) return Promise.reject(new Error("deliverable queue is stopped"));
+    const promise = this.submitDelivery(ctx);
+    this.submissions.add(promise);
+    void promise.finally(() => this.submissions.delete(promise)).catch(() => {});
+    return promise;
+  }
+
+  private async submitDelivery(input: DeliverableContext): Promise<void> {
+    const config = this.options.config;
+    const ctx: DeliverableContext = { ...input };
+    delete ctx.reviews;
+    if (ctx.deploy === undefined && config.deploy !== undefined) ctx.deploy = { ...config.deploy };
+    if (ctx.deploy === undefined) {
+      await this.initialHandler(ctx);
+      return;
+    }
+    ctx.deploy = {
+      ...ctx.deploy,
+      maxTotalBytes:
+        ctx.deploy.maxTotalBytes === undefined
+          ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES
+          : ctx.deploy.maxTotalBytes,
+    };
+    let resolveError: { error: unknown } | undefined;
+    try {
+      await resolveDeliverableReviews(
+        ctx,
+        this.initialHandler,
+        this.options.provider,
+        config.review?.timeoutMs,
+        this.options.host,
+      );
+    } catch (error) {
+      resolveError = { error };
+    }
+    await this.initialHandler(ctx);
+    if (resolveError && !isReviewCallbackError(getDeliverableReviewFailure(ctx))) {
+      throw resolveError.error;
+    }
+  }
+
   pendingCount(): number {
     return this.pending.size;
   }
 
+  /** Call once per host scan cycle. Retries callback errors once and deploys newly approved deliveries. */
   scan(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     if (this.scanning) return this.scanning;
@@ -125,8 +195,11 @@ export class DeliverableQueue {
     return this.scanning;
   }
 
+  /** Stop this queue before closing its Board. Persisted pending deliveries remain for restart. */
   async stop(): Promise<void> {
     this.stopped = true;
+    // Submissions waiting on review callbacks must finish before the Board is closed.
+    await Promise.allSettled([...this.submissions]);
     await this.scanning;
     await this.lock;
   }

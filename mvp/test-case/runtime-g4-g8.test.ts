@@ -1,3 +1,4 @@
+import { createDeliverableQueue } from "../src/deliverable-queue";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -2382,7 +2383,12 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
     const workspace = (agent = "maker") => join(dir, "workspaces", agent);
     const currentHash = (agent = "maker") => computeDeliverableHash(workspace(agent), config.deploy!.allowedFiles);
     const reports = (type: string) => board.history().filter((f) => f.topic === "reports" && f.type === type);
-    const alerts = () => board.history().filter((f) => f.topic === "alerts" && f.type === "review_error");
+    const alerts = () => {
+      const facts = board.history().filter((f) => f.topic === "alerts" && f.type === "urgent.review_error");
+      for (const fact of facts) expect(defaultTier(fact)).toBe("critical");
+      expect(board.history().some((f) => f.topic === "alerts" && f.type === "review_error")).toBe(false);
+      return facts;
+    };
 
     const waitFor = async (condition: () => boolean, timeout = 8000) => {
       const deadline = Date.now() + timeout;
@@ -2785,5 +2791,54 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
     ], { stdout: "pipe", stderr: "pipe" });
     expect(await missing.exited).toBe(1);
     expect(await new Response(missing.stderr).text()).toContain("--host");
+  });
+
+  test("39. exported queue submits deliveries, resolves reviews, and retries through the public entry", async () => {
+    await using(["maker", "maker2"], async (f) => {
+      const calls: Record<string, number> = {};
+      const queue = createDeliverableQueue({
+        board: f.board,
+        project: f.project,
+        host: "host",
+        statePath: join(f.dir, "public-queue.json"),
+        config: f.config,
+        provider: (ctx) => {
+          calls[ctx.agent] = (calls[ctx.agent] ?? 0) + 1;
+          if (ctx.agent === "maker" && calls[ctx.agent] === 1) throw Error("temporary");
+          return f.approvalFor(ctx);
+        },
+      });
+      try {
+        for (const agent of ["maker", "maker2"]) {
+          const ws = f.workspace(agent);
+          mkdirSync(ws, { recursive: true, mode: 0o700 });
+          writeFileSync(join(ws, "index.html"), "<h1>Hello, world from " + agent + "</h1>");
+          const task = f.task(agent);
+          await queue.submit({
+            board: f.board, project: f.project, org: "org1", agent, role: agent,
+            roleConfig: role(agent), workspaceDir: ws,
+            input: {
+              id: "public-" + agent, project: f.project, agent,
+              workflow: task.workflow, inputs: [task], attempt: 1,
+            },
+            answer: "done",
+            deploy: f.config.deploy,
+          });
+        }
+        expect(queue.pendingCount()).toBe(1);
+        expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("maker2");
+        expect(f.alerts()).toHaveLength(1);
+        expect(defaultTier(f.alerts()[0]!)).toBe("critical");
+        expect(f.board.audit().filter((e) => e.action === "review_error")).toHaveLength(1);
+
+        await queue.scan();
+        expect(calls).toEqual({ maker: 2, maker2: 1 });
+        expect(queue.pendingCount()).toBe(0);
+        expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("from maker</h1>");
+        expect(f.alerts()).toHaveLength(1);
+      } finally {
+        await queue.stop();
+      }
+    });
   });
 });
