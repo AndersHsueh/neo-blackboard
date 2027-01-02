@@ -914,11 +914,11 @@ export class Store {
   read<T>(fn: () => T): T {
     return this.db.transaction(fn).deferred();
   }
-  record(action: string, agent: string | null, ref: string | null, detail = "") {
+  record(action: string, agent: string | null, ref: string | null, detail = "", at = Date.now()) {
     this.run(
       "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
       this.project,
-      Date.now(),
+      at,
       action,
       agent,
       ref,

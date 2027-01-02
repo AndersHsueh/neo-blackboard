@@ -60,7 +60,11 @@ export function demoRuntime(board: Board, onError?: (error: unknown) => void) {
 }
 
 // Build a client contract and a stub route independently from one OpenAPI operation.
-function build(agent: string, source: Fact): Result {
+function build(agent: string, source: Fact): Result | void {
+  if (source.provenance?.source === "web-human") {
+    console.error("网页普通文字：", source.summary);
+    return;
+  }
   const document = JSON.parse(source.summary);
   const [path] = Object.keys(document.paths);
   const operation = document.paths[path].get;
@@ -79,7 +83,12 @@ function build(agent: string, source: Fact): Result {
   return { topic: "implementation", type: "implementation.ready", summary: JSON.stringify(output) };
 }
 
-async function verify(inputs: Fact[]): Promise<Result> {
+async function verify(inputs: Fact[]): Promise<Result | void> {
+  if (inputs.some((f) => f.provenance?.source === "web-human")) {
+    for (const f of inputs)
+      if (f.provenance?.source === "web-human") console.error("网页普通文字：", f.summary);
+    return;
+  }
   const read = (author: string) => {
     const fact = inputs.find((item) => item.author === author);
     if (!fact) throw new Error("缺少 " + author + " 产物");
@@ -109,8 +118,9 @@ async function verify(inputs: Fact[]): Promise<Result> {
 
 if (import.meta.main) {
   const input: Input = await Bun.stdin.json();
-  if (input.agent === "qa") console.log(JSON.stringify(await verify(input.inputs)));
-  else if (developers.includes(input.agent))
-    console.log(JSON.stringify(build(input.agent, input.inputs[0])));
+  let result: Result | void;
+  if (input.agent === "qa") result = await verify(input.inputs);
+  else if (developers.includes(input.agent)) result = build(input.agent, input.inputs[0]);
   else throw new Error("未知演示角色");
+  console.log(JSON.stringify(result ?? null));
 }

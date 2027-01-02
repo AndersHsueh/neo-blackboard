@@ -1,5 +1,7 @@
 import type { Fact, Grant, Mode, Result, Subscription } from "./types";
 import type { Store } from "./storage";
+import { isValidWebPostProof } from "./identity";
+import { isReservedWebPostType, trustedWebPost, type WebProvenance } from "./web-post";
 
 export function name(s: string) {
   if (typeof s !== "string" || !/^[\p{L}\p{N}_.:@/-]{1,160}$/u.test(s))
@@ -72,6 +74,12 @@ export function normalizeResult(g: Grant, r: Result): Result {
   }
   return result;
 }
+export interface WebAppendOptions {
+  proof: symbol;
+  provenance: WebProvenance;
+  at: number;
+}
+
 export function append(
   s: Store,
   agent: string,
@@ -80,9 +88,36 @@ export function append(
   parents: Fact[] = [],
   previousId?: string,
   goal = parents[0]?.goal,
+  web?: WebAppendOptions,
 ): Fact {
+  if (web && !isValidWebPostProof(web.proof))
+    throw Error("FORBIDDEN: 不能伪造网页帖子来源");
+  if (!web && typeof key === "string" && key.startsWith("webpost:"))
+    throw Error("FORBIDDEN: 保留的网页帖子请求");
   const { grant, mode } = principal(s, agent);
   const body = normalizeResult(grant, r);
+  if (!web) {
+    if (previousId !== undefined) {
+      const priorRow = s.one<{ fact: string }>(
+        "SELECT fact FROM events WHERE project=? AND id=?",
+        s.project,
+        name(previousId),
+      );
+      if (priorRow && trustedWebPost(s, JSON.parse(priorRow.fact) as Fact))
+        throw Error("FORBIDDEN: 不能修订网页帖子");
+    }
+    if (isReservedWebPostType(body.type)) {
+      const historical = s.one<{ fact: string }>(
+        "SELECT fact FROM events WHERE project=? AND author=? AND request=?",
+        s.project,
+        agent,
+        string(key, 512),
+      );
+      // Historical facts written before these types were reserved remain idempotently readable.
+      if (!historical || trustedWebPost(s, JSON.parse(historical.fact) as Fact))
+        throw Error("FORBIDDEN: 保留的网页帖子类型");
+    }
+  }
   const existing = s.one<{ fact: string }>(
     "SELECT fact FROM events WHERE project=? AND author=? AND request=?",
     s.project,
@@ -129,7 +164,8 @@ export function append(
     workflow: parents[0]?.workflow ?? id,
     parents: parents.map((x) => x.id),
     depth: Math.max(-1, ...parents.map((x) => x.depth)) + 1,
-    createdAt: Date.now(),
+    createdAt: web ? web.at : Date.now(),
+    ...(web ? { provenance: { ...web.provenance } } : {}),
   };
   s.run(
     "INSERT INTO events(project,id,author,workflow,request,fact) VALUES (?,?,?,?,?,?)",
@@ -141,6 +177,7 @@ export function append(
     JSON.stringify(fact),
   );
   if (previousId) s.run("INSERT INTO revisions VALUES (?,?)", previousId, id);
-  s.record("publish", agent, id, fact.type);
+  if (web) s.record("publish", agent, id, fact.type, web.at);
+  else s.record("publish", agent, id, fact.type);
   return fact;
 }

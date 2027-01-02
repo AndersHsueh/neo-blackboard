@@ -14,6 +14,13 @@ import { openReadOnlyDatabase } from "../mvp/src/sqlite-readonly";
 import { formatMemberDisplayName } from "../mvp/src/member-labels";
 import { Board } from "../mvp/src/board";
 import {
+  bearerRejected,
+  createWebPostHandler,
+  postError,
+  type WebPostServerOptions,
+} from "./posts-api";
+import { webSnapshotFacts } from "../mvp/src/web-post";
+import {
   IdentityError,
   IdentityStore,
   MAX_AVATAR_BYTES,
@@ -384,9 +391,13 @@ export function snapshot(
       usage,
       goals,
       revisions,
-      facts: all("select fact,routed from events where project=? order by seq").map(
-        ({ fact, routed }) => ({ version: 1, ...JSON.parse(fact), routed }),
-      ),
+      facts: webSnapshotFacts(
+        {
+          all: <T>(sql: string, ...args: any[]) => db.query(sql).all(...args) as T[],
+          one: <T>(sql: string, ...args: any[]) => (db.query(sql).get(...args) as T | null) ?? null,
+        },
+        project,
+      ).facts,
       agents,
       jobs: all(
         "select id,agent,workflow,inputs,attempt,state,reason,due,expires from jobs where project=? order by due,id",
@@ -397,7 +408,9 @@ export function snapshot(
       arrivals: all(
         "select a.* from arrivals a join rules r on r.id=a.rule where r.project=? and r.through_seq is null",
       ),
-      audit: all("select at,action,agent,ref,detail from audit_log where project=? order by rowid"),
+      audit: all(
+        "select at,action,agent,ref,detail from audit_log where project=? and action<>'web_post_original' order by rowid",
+      ),
     };
   });
 }
@@ -568,6 +581,7 @@ export interface CreateServerOptions {
   publicOrigin?: string;
   allowedHosts?: string[];
   auth?: AuthServerConfig;
+  webPosts?: WebPostServerOptions;
 }
 
 export function createAppServer(options: CreateServerOptions = {}) {
@@ -728,6 +742,16 @@ export function createAppServer(options: CreateServerOptions = {}) {
     });
   }
 
+  const webPostHandler = options.auth
+    ? createWebPostHandler({
+        identityStore: options.auth.identityStore,
+        entries: (member) => authorizedEntriesFor(member, refreshEntries()),
+        readBody: readBodyLimited,
+        stopReading: stopReadingBody,
+        options: options.webPosts,
+      })
+    : null;
+
   const server = Bun.serve({
     hostname,
     port: options.port ?? boundPort,
@@ -754,8 +778,20 @@ export function createAppServer(options: CreateServerOptions = {}) {
         );
       }
 
+      const isPostEndpoint =
+        pathname === "/api/posts" || pathname === "/api/posts/context";
+
+      // Reject agent credentials on human posting endpoints before reading any session.
+      if (
+        ((pathname === "/api/posts/context" && req.method === "GET") ||
+          (pathname === "/api/posts" && req.method === "POST")) &&
+        bearerRejected(req)
+      )
+        return postError(403, "FORBIDDEN", "发帖接口只接受人类登录会话");
+
       // --- Legacy read-only mode (no auth configured) ---
       if (!options.auth) {
+        if (isPostEndpoint) return postError(403, "FORBIDDEN", "只读模式不支持发帖");
         if (req.method !== "GET") return new Response(null, { status: 403 });
         if (pathname === "/api/me") return new Response(null, { status: 404 });
         if (pathname === "/api/board") {
@@ -860,6 +896,7 @@ export function createAppServer(options: CreateServerOptions = {}) {
         (req.method === "PATCH" && pathname === "/api/me") ||
         (req.method === "PUT" && pathname === "/api/me/avatar") ||
         (req.method === "POST" && pathname === "/api/projects") ||
+        (req.method === "POST" && pathname === "/api/posts") ||
         pathname.startsWith("/api/admin/");
       if (isWrite && !allowedWrite) {
         return jsonError(403, "FORBIDDEN", "不允许的写操作");
@@ -907,6 +944,15 @@ export function createAppServer(options: CreateServerOptions = {}) {
         if (!isSameOrigin(req) || !csrfHeader || !safeEqual(csrfHeader, session.csrfToken)) {
           return jsonError(403, "CSRF_REJECTED", "CSRF 或 Origin 校验失败");
         }
+      }
+
+      // #32 human web posts
+      if (
+        webPostHandler &&
+        ((pathname === "/api/posts" && req.method === "POST") ||
+          (pathname === "/api/posts/context" && req.method === "GET"))
+      ) {
+        return webPostHandler(req, url, member);
       }
 
       // 3. Logout

@@ -6,6 +6,7 @@ import { ContractError } from "../contracts-v2";
 import type { ActivePeer, Membership } from "./membership";
 import { formatWakeSummary } from "../handover";
 import type { Job } from "../types";
+import { isReservedWebPostType } from "../web-post";
 
 export async function neoMailbox() {
   const source = resolve(process.env.NEO_SOURCE_DIR ?? join(import.meta.dir, "../../../../neo"));
@@ -332,7 +333,16 @@ ${protocol}
       const parent = this.board.facts(agent).find((f) => f.id === topic);
       if (!parent || parent.author === this.id || parent.goal !== goal)
         throw Error("invalid parent");
-      this.board.reply(agent, parent.id, { topic: "room", type: parent.type, summary: body! }, env.id);
+      this.board.reply(
+        agent,
+        parent.id,
+        {
+          topic: "room",
+          type: isReservedWebPostType(parent.type) ? "discussion" : parent.type,
+          summary: body!,
+        },
+        env.id,
+      );
     } else if (op === "PUB") {
       if (topic.startsWith("goal.") || topic === "knowledge.updated" || topic === "supervisor")
         throw Error("reserved topic");
@@ -523,7 +533,7 @@ ${protocol}
       const body = facts
         .map(
           (f) =>
-            `[白板 ${f.type}] ${this.label(f.author)} · ${f.summary}\n事件 ${f.id}`,
+            `[白板 ${f.type}${f.provenance?.source === "web-human" ? " · 网页普通文字" : ""}] ${this.label(f.author)} · ${f.summary}\n事件 ${f.id}`,
         )
         .join("。\n");
       try {
