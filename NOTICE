@@ -7,8 +7,8 @@ Noto Sans SC subset for PDF export (#42 D4)
 --------------------------------------------------------------------------------
 
 Files:
-  blackboard-web/assets/fonts/post-cjk-subset.c773e4ecee.ttf
-  blackboard-web/assets/fonts/post-cjk-charset.aaeebbbfe7.json (code point list derived from the font)
+  blackboard-web/assets/fonts/post-cjk-subset.ce36c260b7.ttf
+  blackboard-web/assets/fonts/post-cjk-charset.4e1620e320.json (code point list derived from the font)
   blackboard-web/assets/fonts/OFL-NotoSansSC.txt (license text, copied verbatim)
 
 Source:
@@ -30,3 +30,9 @@ wght=400 and subset with fontTools pyftsubset (hinting dropped, OpenType layout
 features dropped) by blackboard-web/scripts/build-post-font.py. The primary font
 name "Noto Sans SC" is kept; the Reserved Font Name 'Source' is not used as the
 primary font name.
+
+Current subset:
+  post-cjk-subset.ce36c260b7.ttf: Noto Sans SC subset, based on Version 2.004, wght=400,
+  2251092 bytes, 7758 code points, sha256 ce36c260b726dd39d8d2098cc8a65abfca01c39705e8c5147c8afd2a75630566
+  post-cjk-charset.4e1620e320.json: 45904 bytes, sha256 4e1620e32038ffe516606d554f58caf2517a519da1b317d05cdf7448f2c856cf
+  Reproduction: blackboard-web/scripts/post-font/README.md

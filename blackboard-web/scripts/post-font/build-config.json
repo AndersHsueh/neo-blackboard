@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "source": {
+    "name": "Noto Sans SC",
+    "fontVersion": "2.004",
+    "release": "Sans2.004",
+    "weight": 400,
+    "url": "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/02_NotoSansCJK-TTF-VF.zip",
+    "archiveSha256": "b73a1f90988d6ccc3f60ce44ee3d1e82479a92710cd49cd950950c9adab50f1e",
+    "archiveBytes": 277113645,
+    "member": "Variable/TTF/Subset/NotoSansSC-VF.ttf",
+    "sha256": "d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964",
+    "bytes": 17773132,
+    "license": "SIL Open Font License 1.1",
+    "licenseMember": "LICENSE",
+    "licenseSha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    "codepoints": 30890
+  },
+  "tools": {
+    "fontTools": "4.65.0"
+  },
+  "instancer": {
+    "function": "fontTools.varLib.instancer.instantiateVariableFont",
+    "axes": {
+      "wght": 400
+    },
+    "inplace": false,
+    "updateFontNames": false,
+    "recalcTimestamp": false
+  },
+  "pyftsubset": {
+    "arguments": [
+      "<static-regular.ttf>",
+      "--unicodes=<comma-separated U+XXXX from codepoints.json>",
+      "--no-hinting",
+      "--layout-features=",
+      "--name-IDs=*",
+      "--output-file=<subset.ttf>"
+    ],
+    "effectiveOptions": {
+      "drop_tables": [
+        "JSTF",
+        "DSIG",
+        "EBDT",
+        "EBLC",
+        "EBSC",
+        "PCLT",
+        "LTSH",
+        "Feat",
+        "Glat",
+        "Gloc",
+        "Silf",
+        "Sill"
+      ],
+      "no_subset_tables": [
+        "avar",
+        "BASE",
+        "fvar",
+        "gasp",
+        "head",
+        "hhea",
+        "maxp",
+        "vhea",
+        "OS/2",
+        "loca",
+        "name",
+        "cvt",
+        "fpgm",
+        "prep",
+        "VDMX",
+        "DSIG",
+        "CPAL",
+        "MVAR",
+        "cvar",
+        "STAT"
+      ],
+      "passthrough_tables": false,
+      "hinting_tables": [
+        "cvt",
+        "cvar",
+        "fpgm",
+        "prep",
+        "hdmx",
+        "VDMX"
+      ],
+      "legacy_kern": false,
+      "layout_closure": true,
+      "layout_features": [],
+      "layout_scripts": [
+        "*"
+      ],
+      "ignore_missing_glyphs": false,
+      "ignore_missing_unicodes": true,
+      "hinting": false,
+      "glyph_names": false,
+      "legacy_cmap": false,
+      "symbol_cmap": false,
+      "name_IDs": "*",
+      "name_legacy": false,
+      "name_languages": [
+        1033
+      ],
+      "obfuscate_names": false,
+      "retain_gids": false,
+      "notdef_glyph": true,
+      "notdef_outline": false,
+      "recommended_glyphs": false,
+      "recalc_bounds": false,
+      "recalc_timestamp": false,
+      "prune_unicode_ranges": true,
+      "prune_codepage_ranges": true,
+      "recalc_average_width": false,
+      "recalc_max_context": false,
+      "canonical_order": null,
+      "flavor": null,
+      "with_zopfli": false,
+      "desubroutinize": false,
+      "harfbuzz_repacker": null,
+      "verbose": false,
+      "timing": false,
+      "xml": false,
+      "font_number": -1,
+      "pretty_svg": false,
+      "lazy": true,
+      "bidi_closure": true
+    }
+  },
+  "filenameHashLength": 10,
+  "prdBasis": [
+    {
+      "version": "r3.4",
+      "sha256": "2d89df53064f438ea7a5306e3e9d96d3fefc4a7548d0a86f435457a07a24564c"
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "description": "Input code points for the #42 D4 PDF font subset. Ranges are inclusive. Code points absent from the source font are skipped; all others must be present in the output.",
+  "gb2312": {
+    "enabled": true,
+    "highBytes": [
+      "0xA1",
+      "0xF7"
+    ],
+    "lowBytes": [
+      "0xA1",
+      "0xFE"
+    ],
+    "encoding": "gb2312",
+    "hanziRange": [
+      "U+4E00",
+      "U+9FFF"
+    ],
+    "expectedHanzi": 6763
+  },
+  "ranges": [
+    {
+      "name": "ASCII printable",
+      "start": "U+0020",
+      "end": "U+007E"
+    },
+    {
+      "name": "General Punctuation",
+      "start": "U+2000",
+      "end": "U+206F"
+    },
+    {
+      "name": "CJK Symbols and Punctuation",
+      "start": "U+3000",
+      "end": "U+303F"
+    },
+    {
+      "name": "Hiragana",
+      "start": "U+3040",
+      "end": "U+309F"
+    },
+    {
+      "name": "Katakana",
+      "start": "U+30A0",
+      "end": "U+30FF"
+    },
+    {
+      "name": "Halfwidth and Fullwidth Forms",
+      "start": "U+FF00",
+      "end": "U+FFEF"
+    }
+  ],
+  "characters": [
+    {
+      "name": "Common Chinese punctuation (F-03)",
+      "text": "，。！？；：“”‘’（）《》〈〉【】…—～、"
+    },
+    {
+      "name": "Missing-glyph placeholder",
+      "text": "□"
+    },
+    {
+      "name": "Additional kanji specified by PRD r3.4 (U+8A9E, U+6642)",
+      "text": "語時"
+    },
+    {
+      "name": "AC-PR-12 samples (PRD r3.4)",
+      "text": "語時ーコーヒー"
+    },
+    {
+      "name": "F-03 no-missing-glyph sample (PRD r3.4)",
+      "text": "ASCII abc 123，中文标点！（全角）中文汉字：啊、座。日本語：ひらがな、カタカナ。語時ー。コーヒー"
+    },
+    {
+      "name": "F-03 missing-glyph sample without emoji (PRD r3.4)",
+      "text": "开始語時ー中间结束"
+    },
+    {
+      "name": "All non-ASCII characters in PRD r3.4 3.5, excluding the two intentionally missing emoji",
+      "text": "—‘’“”…□、。「」【】ェクジトプロー一上下不与丢两个中串为主义之也事二于些交产京仅仍从仓他代以件伪位体作使例供便保值假允元兜入全共关其具内再写准出击分列则刚删别到制刷前功加务动包北区单占原去参及发取受变叠口另只可号同名后向含和响器四回围固图在地址均坏块基增复外多失头如始子字安完定实容宽对导将小少尚尽尾屉屏展嵌工已帖带常平并序库应底度建开式引当录形影径必快态息慢成或户所执扩把投折抽拆拖择持按损换据掉排接控提搜操改数整文断新方无日时是显時普暂替最有服期未末本条来构析某标栏样格次止正步段每求汉没法浅浏消深清源滚点照片版物状现理生用由界留白的盖目直相眉码确示禁种称程稍空站端符等筛算索级纵线组结络续编缩缺网置翻者能脚自致色节若英范行补表被裁要覆见规览角解触言語计认记许设词译试询该语请读负责败贴走超跨路轮载过返这进连述选逐递通造部都配里重量钮链长间附际限随隔集需面韩页顶项须预题额首高齐（），：；～"
+    },
+    {
+      "name": "All non-ASCII characters in PRD r3.4 A.2, excluding the two intentionally missing emoji",
+      "text": "、。一上下不两于人代以件但体作供值入具内写决出分别制刷剪功加动包化历及发取变只可史同名后含和回图在地块境处复外失好子字定实容导尚屉已布帖常并度延开强录恢恰成或手打抽拒拟括指捕提效文新无时显本条板构染样格模次正每测消渲片环现生用由登白的目码示离等系络绝统网者能获行表被要视解触试询该读败贴超轮载返迟造部重量钩长间阈除隔需项高（），；～"
+    },
+    {
+      "name": "All non-ASCII characters in PRD r3.4 A.3, excluding the two intentionally missing emoji",
+      "text": "×—‘’“”…→□、。〈〉《》「」【】いがきせたてでなはひまみむらりれをんェエカキクコジスタテトナヒピプポレロンー一丁三上下不与专且两个中串临为主之也二于些交产京人仅从仓他付代以件任会位体余作使例供依保信候值假像允元充先兜入全公六共关其具内再写况准出击分列则创删别到制前剩加务动包北区协单占原去参及发取变叠口另只可号各合同名后向否含听启员和品响唯啊器四回因围固图在地址均块基境增处备复外失头夹如始子字存安完定实审害容宽察对导射小少尖尾屉展属嵌工已布帖带常平并序库应底度座延建开式引张当录形影径得必志忽态性总息情成或截户所打执扩扫把投折抽拉拟拦括指按换据授掉接控掩描提插撤收改放效数整文断新方无日时明映是显時普替有服期未末本机权束条来板构析果染查标校样核格档检模横次止正此段每比求汉没沿法注浅测浏消深清渐渲源溢点片版物状独环现生用由甲画界留略番登白的监盖目直相眉着码确示离种称稿空立站端符第等筛签简粗素紧级纯纵线组结绝续编缩缺网置署考者能脚自至致航色节若范落行补表被装要覆见观规视览角解触言語読计认议记许设访证评词译试询该语说请读调象败账贴资起超路轮载较输边込过近返这进连迟述退选逐通造部都配释重量钩钮链销锚长门闭问间阅阈阻附际限除隐隔集需静面页顶项顺须预题首验高默齐！（），：；？～"
+    }
+  ],
+  "required": [
+    "U+25A1"
+  ]
+}

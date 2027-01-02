@@ -363,3 +363,96 @@ test("charset JSON lists exactly the code points in the subset cmap, including U
   expect(set.has(0x1f600)).toBe(false);
   expect(set.has(0x1f44d)).toBe(false);
 });
+
+test("regenerated font and charset contain the complete kana ranges, punctuation and F-03 samples (#42)", () => {
+  const charset = JSON.parse(
+    readFileSync(join(assetsDir, CHARSET.split("/").pop()!), "utf8"),
+  ) as { codepoints: number[] };
+  const script =
+    "import json,sys\n" +
+    "from fontTools.ttLib import TTFont\n" +
+    "f=TTFont(sys.argv[1])\n" +
+    "g=f['glyf']\n" +
+    "m=f.getBestCmap()\n" +
+    "print(json.dumps({'cmap':sorted(m.keys()),'glyph':sorted(c for c,n in m.items() if n!='.notdef' and n in g.glyphs)}))\n";
+  const py = Bun.spawnSync([
+    "python3",
+    "-c",
+    script,
+    join(assetsDir, FONT.split("/").pop()!),
+  ]);
+  expect(py.exitCode, py.stderr.toString()).toBe(0);
+  const info = JSON.parse(py.stdout.toString()) as {
+    cmap: number[];
+    glyph: number[];
+  };
+
+  const noMissing =
+    "ASCII abc 123，中文标点！（全角）中文汉字：啊、座。日本語：ひらがな、カタカナ。語時ー。コーヒー";
+  const missingSample = "开始😀語時ー中间👍结束😀";
+  const required = [
+    0x30fc, // prolonged sound mark
+    0x30fb, // katakana middle dot
+    0x8a9e, // 語
+    0x6642, // 時
+    0x25a1, // placeholder
+    ...[...noMissing].map((ch) => ch.codePointAt(0)!),
+    ...[...missingSample]
+      .map((ch) => ch.codePointAt(0)!)
+      .filter((cp) => cp !== 0x1f600 && cp !== 0x1f44d),
+  ];
+  for (let cp = 0x3041; cp <= 0x3096; cp++) required.push(cp);
+  for (let cp = 0x30a1; cp <= 0x30fa; cp++) required.push(cp);
+
+  const definition = JSON.parse(
+    readFileSync(join(webDir, "scripts", "post-font", "codepoints.json"), "utf8"),
+  ) as {
+    ranges: { start: string; end: string }[];
+    characters: { name: string; text: string }[];
+  };
+  const record = JSON.parse(readFileSync(join(assetsDir, "build-record.json"), "utf8")) as {
+    source: { sha256: string };
+    inputs: Record<string, string>;
+    coverage: { requestedButNotInSource: string[]; cmapCodepoints: number };
+  };
+  const absentFromSource = new Set(
+    record.coverage.requestedButNotInSource.map((v) => parseInt(v.slice(2), 16)),
+  );
+  const rangePoints: number[] = [];
+  for (const r of definition.ranges)
+    for (let cp = parseInt(r.start.slice(2), 16); cp <= parseInt(r.end.slice(2), 16); cp++)
+      if (!absentFromSource.has(cp)) rangePoints.push(cp);
+  const definedCharacters = definition.characters.flatMap((e) =>
+    [...e.text].map((ch) => ch.codePointAt(0)!),
+  );
+
+  for (const [label, values] of [
+    ["charset", charset.codepoints],
+    ["ttf cmap", info.cmap],
+    ["ttf glyphs", info.glyph],
+  ] as const) {
+    const have = new Set<number>(values);
+    const missing = [...new Set(required)].filter((cp) => !have.has(cp));
+    expect(missing.map((cp) => cp.toString(16)), label).toEqual([]);
+    expect(rangePoints.filter((cp) => !have.has(cp)), label + " ranges").toEqual([]);
+    expect(definedCharacters.filter((cp) => !have.has(cp)), label + " input characters").toEqual([]);
+    expect(have.has(0x1f600), label).toBe(false);
+    expect(have.has(0x1f44d), label).toBe(false);
+  }
+
+  for (const [name, hash] of Object.entries(record.inputs))
+    expect(sha(readFileSync(join(webDir, "scripts", "post-font", name))), name).toBe(hash);
+  expect(record.coverage.cmapCodepoints).toBe(charset.codepoints.length);
+
+  // When the full source font is supplied, independently verify the recorded omissions.
+  const source = process.env.POST_FONT_SOURCE;
+  if (source) {
+    expect(sha(readFileSync(source))).toBe(record.source.sha256);
+    const sp = Bun.spawnSync(["python3", "-c", script, source]);
+    expect(sp.exitCode, sp.stderr.toString()).toBe(0);
+    const sourceSet = new Set<number>((JSON.parse(sp.stdout.toString()) as { cmap: number[] }).cmap);
+    for (const r of definition.ranges)
+      for (let cp = parseInt(r.start.slice(2), 16); cp <= parseInt(r.end.slice(2), 16); cp++)
+        expect(absentFromSource.has(cp), "U+" + cp.toString(16)).toBe(!sourceSet.has(cp));
+  }
+});

@@ -1,13 +1,23 @@
 {
   "source": {
-    "name": "Noto Sans SC (variable, wght 100-900)",
+    "name": "Noto Sans SC",
+    "fontVersion": "2.004",
     "release": "Sans2.004",
+    "weight": 400,
     "url": "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/02_NotoSansCJK-TTF-VF.zip",
+    "archiveSha256": "b73a1f90988d6ccc3f60ce44ee3d1e82479a92710cd49cd950950c9adab50f1e",
+    "archiveBytes": 277113645,
     "member": "Variable/TTF/Subset/NotoSansSC-VF.ttf",
     "sha256": "d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964",
     "bytes": 17773132,
     "license": "SIL Open Font License 1.1",
-    "licenseSha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+    "licenseMember": "LICENSE",
+    "licenseSha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    "codepoints": 30890
+  },
+  "inputs": {
+    "codepoints.json": "4e6d4d3c0bdbad45de9e605fd3d2a6ba720bb70b3cab3ab425372af321faa149",
+    "build-config.json": "aaa985364c361d500347c0ab3f2cee6b138531503bb92b942a967822f47a3cd6"
   },
   "staticInstance": {
     "wght": 400,
@@ -19,14 +29,110 @@
     "fontTools": "4.65.0"
   },
   "parameters": {
-    "instancer": "fontTools.varLib.instancer wght=400",
-    "subset": "--no-hinting --layout-features= --name-IDs=* --unicodes=<requested set>"
+    "instancer": {
+      "function": "fontTools.varLib.instancer.instantiateVariableFont",
+      "axes": {
+        "wght": 400
+      },
+      "inplace": false,
+      "updateFontNames": false,
+      "recalcTimestamp": false
+    },
+    "pyftsubset": [
+      "<static-regular.ttf>",
+      "--unicodes=<comma-separated U+XXXX from codepoints.json>",
+      "--no-hinting",
+      "--layout-features=",
+      "--name-IDs=*",
+      "--output-file=<subset.ttf>"
+    ]
   },
   "coverage": {
-    "requestedCodepoints": 7736,
+    "requestedCodepoints": 7853,
     "gb2312Hanzi": 6763,
-    "cmapCodepoints": 7722,
+    "cmapCodepoints": 7758,
     "requestedButNotInSource": [
+      "U+2000",
+      "U+2001",
+      "U+2004",
+      "U+2005",
+      "U+2006",
+      "U+2007",
+      "U+2008",
+      "U+2009",
+      "U+200A",
+      "U+200B",
+      "U+200C",
+      "U+200D",
+      "U+200E",
+      "U+200F",
+      "U+2017",
+      "U+201B",
+      "U+201F",
+      "U+2023",
+      "U+2024",
+      "U+2028",
+      "U+2029",
+      "U+202A",
+      "U+202B",
+      "U+202C",
+      "U+202D",
+      "U+202E",
+      "U+202F",
+      "U+2031",
+      "U+2034",
+      "U+2036",
+      "U+2037",
+      "U+2038",
+      "U+203D",
+      "U+203E",
+      "U+203F",
+      "U+2040",
+      "U+2041",
+      "U+2043",
+      "U+2044",
+      "U+2045",
+      "U+2046",
+      "U+204A",
+      "U+204B",
+      "U+204C",
+      "U+204D",
+      "U+204E",
+      "U+204F",
+      "U+2050",
+      "U+2052",
+      "U+2053",
+      "U+2054",
+      "U+2055",
+      "U+2056",
+      "U+2057",
+      "U+2058",
+      "U+2059",
+      "U+205A",
+      "U+205B",
+      "U+205C",
+      "U+205D",
+      "U+205E",
+      "U+205F",
+      "U+2060",
+      "U+2061",
+      "U+2062",
+      "U+2063",
+      "U+2064",
+      "U+2065",
+      "U+2066",
+      "U+2067",
+      "U+2068",
+      "U+2069",
+      "U+206A",
+      "U+206B",
+      "U+206C",
+      "U+206D",
+      "U+206E",
+      "U+206F",
+      "U+3040",
+      "U+3097",
+      "U+3098",
       "U+FF00",
       "U+FFA0",
       "U+FFBF",
@@ -48,20 +154,20 @@
       "U+220B",
       "U+2245"
     ],
-    "glyphs": 7722
+    "glyphs": 7752
   },
   "outputs": {
-    "post-cjk-subset.c773e4ecee.ttf": {
-      "bytes": 2247516,
-      "sha256": "c773e4ecee49a51c2b6c0ae14a61aeafa041ab95cd6766c1764323a50647bbdb"
+    "post-cjk-subset.ce36c260b7.ttf": {
+      "bytes": 2251092,
+      "sha256": "ce36c260b726dd39d8d2098cc8a65abfca01c39705e8c5147c8afd2a75630566"
     },
-    "post-cjk-charset.aaeebbbfe7.json": {
-      "bytes": 45710,
-      "sha256": "aaeebbbfe719c668ede192c68cdece6317689eb9e25542f5cd08e3d82c51ca73"
+    "post-cjk-charset.4e1620e320.json": {
+      "bytes": 45904,
+      "sha256": "4e1620e32038ffe516606d554f58caf2517a519da1b317d05cdf7448f2c856cf"
     },
     "post-cjk-manifest.json": {
       "bytes": 140,
-      "sha256": "45d5e7febd1013b0e90b6130474637964a033affe532fdaa228b287eaf1b3388"
+      "sha256": "45306a8c0c6c025cb2a8a30654fdfbd0ab120387e28ad74b0191ef93f66c882b"
     }
   }
 }
