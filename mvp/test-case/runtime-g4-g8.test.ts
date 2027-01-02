@@ -1555,7 +1555,7 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
           workspaceRoot: join(dir, "workspaces"),
           roles: { maker: roleConfig },
           ...(options.timeoutMs !== undefined
-            ? { limits: { deliverableReviewsTimeoutMs: options.timeoutMs } }
+            ? { review: { timeoutMs: options.timeoutMs } }
             : {}),
           deploy: options.deploy ?? {
             dir: siteDir,
@@ -1702,7 +1702,8 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       const total = readdirSync(f.ws).reduce((sum, n) => sum + statSync(join(f.ws, n)).size, 0);
       expect(total).toBe(1.5 * 1024 * 1024);
 
-      const one = f.loadDeploy(1024 * 1024);
+      const allowedFiles = ["index.html", ...Array.from({ length: 5 }, (_, i) => "part" + i + ".css")];
+      const one = { ...f.loadDeploy(1024 * 1024), allowedFiles };
       const rejected = await f.run({ provider: () => [pass(1)], deploy: one });
       expect(one.maxTotalBytes).toBe(1024 * 1024);
       expect(rejected.result.ok).toBe(false);
@@ -1711,15 +1712,15 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
 
       const defaulted = f.loadDeploy();
       expect(defaulted.maxTotalBytes).toBe(1024 * 1024);
-      expect((await f.run({ provider: () => [pass(1)], deploy: defaulted })).result.code).toBe("TOTAL_SIZE_EXCEEDED");
+      expect((await f.run({ provider: () => [pass(1)], deploy: { ...defaulted, allowedFiles } })).result.code).toBe("TOTAL_SIZE_EXCEEDED");
 
       // Direct callers that omit the field still get the defensive 1 MiB fallback.
       const missing = { ...one };
       delete missing.maxTotalBytes;
-      expect((await f.direct([pass(1)])).code).toBe("TOTAL_SIZE_EXCEEDED");
+      expect((await f.run({ provider: () => [pass(1)], deploy: missing })).result.code).toBe("TOTAL_SIZE_EXCEEDED");
       expect(existsSync(f.siteDir)).toBe(false);
 
-      const two = f.loadDeploy(2 * 1024 * 1024);
+      const two = { ...f.loadDeploy(2 * 1024 * 1024), allowedFiles };
       const accepted = await f.run({ provider: () => [pass(1)], deploy: two });
       expect(accepted.ctx.deploy?.maxTotalBytes).toBe(2 * 1024 * 1024);
       expect(accepted.result.ok).toBe(true);
@@ -1930,10 +1931,10 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       f.loadDeploy();
       const configPath = join(f.dir, "runtime.json");
       const raw = JSON.parse(readFileSync(configPath, "utf8"));
-      expect(normalizeRuntimeConfig({ ...raw, limits: { deliverableReviewsTimeoutMs: 250 } }, f.dir)
-        .limits?.deliverableReviewsTimeoutMs).toBe(250);
+      expect(normalizeRuntimeConfig({ ...raw, review: { timeoutMs: 250 } }, f.dir)
+        .review?.timeoutMs).toBe(250);
       for (const bad of [0, -1, 1.5, "100", 2_147_483_648]) {
-        expect(() => normalizeRuntimeConfig({ ...raw, limits: { deliverableReviewsTimeoutMs: bad } }, f.dir))
+        expect(() => normalizeRuntimeConfig({ ...raw, review: { timeoutMs: bad } }, f.dir))
           .toThrow();
       }
 
@@ -1998,6 +1999,11 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       // Content changed after the callback returned is also rejected.
       const changedDuringCallback = await f.run({
         raw: true,
+        deploy: {
+          dir: f.siteDir,
+          allowedFiles: ["index.html", "extra.css"],
+          maxBytes: MAX_DELIVERABLE_FILE_BYTES,
+        },
         provider: () => {
           writeFileSync(join(f.ws, "extra.css"), "body{}");
           return [{ ...pass(1), deliverableHash: newHash }];
@@ -2006,8 +2012,13 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
       expect(changedDuringCallback.result.code).toBe("REVIEW_STALE");
       expect(existsSync(f.siteDir)).toBe(false);
 
-      f.post("pass");
-      const current = await f.run({ raw: true, provider });
+      const allowedFiles = ["index.html", "extra.css"];
+      f.post("pass", { deliverableHash: computeDeliverableHash(f.ws, allowedFiles) });
+      const current = await f.run({
+        raw: true,
+        provider,
+        deploy: { dir: f.siteDir, allowedFiles, maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+      });
       expect(current.result.ok).toBe(true);
       expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, changed world</h1>");
     });
@@ -2176,15 +2187,13 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
 
       const recordFile = join(dir, "entry-records.jsonl");
       const preload = join(dir, "preload.ts");
-      // The CLI currently does not wire onDeliverable. Attach only the deployment handler
-      // and a local test worker here; always preserve the review provider supplied by the CLI.
+      // Preserve both deployment hooks supplied by the CLI; replace only the worker.
       writeFileSync(preload, [
         'import { mock } from "bun:test";',
         'import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";',
         'import { join } from "node:path";',
         'const hostPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/exec-host.ts")) + ';',
         'const mod = await import(hostPath);',
-        'const deliverable = await import(' + JSON.stringify(resolve(import.meta.dir, "../src/deliverable.ts")) + ');',
         'const record = (value: unknown) => appendFileSync(' + JSON.stringify(recordFile) + ', JSON.stringify(value) + String.fromCharCode(10));',
         'const Original = mod.ExecHost;',
         'class TestHost extends Original {',
@@ -2209,7 +2218,6 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
         '        },',
         '        close() {},',
         '      }),',
-        '      onDeliverable: options.onDeliverable ?? deliverable.createDeliverableHandler({ host: options.host }),',
         '    });',
         '  }',
         '}',
@@ -2275,6 +2283,7 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
       await waitFor(() => completed(1));
       expect(records()[0]?.event).toBe("constructed");
       expect(records()[0]?.provider).toBe("function");
+      expect(records()[0]?.cliOnDeliverable).toBe("function");
       expect(records().some((r) => r.event === "reviews" && r.reviews === null)).toBe(true);
       expect(reports("blocked").some((f) => f.summary.includes("REVIEW_PENDING"))).toBe(true);
       expect(existsSync(siteDir)).toBe(false);
@@ -2309,4 +2318,472 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+});
+
+
+describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", () => {
+  const role = (agent = "maker") => ({
+    systemPrompt: agent,
+    subscriptions: [{ topic: "room", type: agent === "maker" ? "task" : "task-" + agent }],
+    toolTier: "workspace" as const,
+    mode: "resident" as const,
+  });
+
+  function fixture(agents = ["maker"], allowedFiles = ["index.html", "style.css"]) {
+    const parent = resolve(import.meta.dir, "../.data");
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(parent, "nb-g4-decision-"));
+    chmodSync(dir, 0o700);
+    const project = "proj-decision";
+    const dbPath = join(dir, "board.sqlite");
+    new Board(dbPath, project).close();
+    Board.migrate(dbPath, { to: 11 });
+    const board = new Board(dbPath, project);
+    board.register({ agent: "host", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+    board.register({ agent: "reviewer", read: ["reports", "review"], publish: ["review"] });
+    const roles: Record<string, string[]> = { reviewer: ["accept"] };
+    for (const agent of agents) {
+      board.register({ agent, read: ["room", "reports"], publish: ["room", "reports"] });
+      roles[agent] = ["submit"];
+    }
+    board.contracts.createOrganization({ v: 2, project, org: "org1", by: "host", roles: { ...Object.fromEntries(Object.keys(roles).map((r) => [r, r === "reviewer" ? ["accept"] : ["submit"]])) } });
+    board.contracts.appoint({ v: 2, project, org: "org1", role: "reviewer", agent: "reviewer", by: "host" });
+    for (const agent of agents) {
+      board.contracts.appoint({ v: 2, project, org: "org1", role: agent, agent, by: "host" });
+    }
+
+    const standin = startModelStandin();
+    const settingsDir = makeSettingsDir(dir, Number(new URL(standin.url).port));
+    const policyFile = join(dir, "policy.json");
+    writeStandinPolicy(policyFile, standin);
+    const siteDir = join(dir, "sites", "hello-world");
+    const configFile = join(dir, "runtime.json");
+    const rawConfig = {
+      org: "org1",
+      neoSource,
+      settingsDir,
+      policyFile,
+      workspaceRoot: join(dir, "workspaces"),
+      roles: Object.fromEntries(agents.map((a) => [a, role(a)])),
+      deploy: { dir: siteDir, allowedFiles, maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+      limits: { scanIntervalMs: 80 },
+      review: { timeoutMs: 500 },
+    };
+    writeFileSync(configFile, JSON.stringify(rawConfig), { mode: 0o600 });
+    const config = loadRuntimeConfig(configFile);
+    let seq = 0;
+    const logs: Record<string, unknown>[] = [];
+    const results: { agent: string; result: DeployDeliverableResult }[] = [];
+    let host: ExecHost | undefined;
+    let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    let output = "";
+    let readers: Promise<void>[] = [];
+
+    const workspace = (agent = "maker") => join(dir, "workspaces", agent);
+    const currentHash = (agent = "maker") => computeDeliverableHash(workspace(agent), config.deploy!.allowedFiles);
+    const reports = (type: string) => board.history().filter((f) => f.topic === "reports" && f.type === type);
+    const alerts = () => board.history().filter((f) => f.topic === "alerts" && f.type === "review_error");
+
+    const waitFor = async (condition: () => boolean, timeout = 8000) => {
+      const deadline = Date.now() + timeout;
+      while (!condition()) {
+        if (Date.now() > deadline) {
+          throw Error(
+            "timed out\nCLI:\n" + output +
+            "\nLogs:\n" + JSON.stringify(logs) +
+            "\nBoard:\n" + JSON.stringify(board.history()),
+          );
+        }
+        await Bun.sleep(20);
+      }
+    };
+
+    const startHost = (provider?: DeliverableReviewsProvider, interval = 60_000) => {
+      host = new ExecHost({
+        dbPath, project, host: "host", actorRoot: join(dir, "actors"), mode: "resident",
+        scanMs: 30, runtimeConfig: { ...config, limits: { ...config.limits, scanIntervalMs: interval } },
+        actorFactory: (ctx) => ({
+          async send() {
+            writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world from " + ctx.agent + "</h1>");
+            writeFileSync(join(ctx.workspaceDir, "notes.txt"), "internal notes");
+            return "done";
+          },
+          close() {},
+        }),
+        onDeliverable: createDeliverableHandler({
+          host: "host",
+          onResult: (result, ctx) => { results.push({ agent: ctx.agent, result }); },
+        }),
+        ...(provider ? { getDeliverableReviews: provider } : {}),
+        log: (entry) => { logs.push(entry); },
+      });
+      host.start();
+      return host;
+    };
+
+    const task = (agent = "maker") =>
+      board.publish(
+        "host",
+        { topic: "room", type: agent === "maker" ? "task" : "task-" + agent, summary: "make page" },
+        "task-" + ++seq,
+      );
+
+    const approve = (ctxTask: Fact, agent = "maker", hash?: string) =>
+      board.publish( "reviewer", {
+        topic: DELIVERABLE_REVIEW_TOPIC,
+        type: DELIVERABLE_REVIEW_TYPE,
+        summary: JSON.stringify({
+          taskId: ctxTask.id,
+          agent,
+          verdict: "pass",
+          deliverableHash: hash ?? currentHash(agent),
+        }),
+      }, "approval-" + ++seq);
+
+    const approvalFor = (ctx: Pick<DeliverableContext, "workspaceDir" | "deploy">): DeliverableReview[] => [{
+      verdict: "pass",
+      reviewer: "reviewer",
+      at: Date.now(),
+      deliverableHash: computeDeliverableHash(ctx.workspaceDir, ctx.deploy?.allowedFiles),
+    }];
+
+    const startCli = (missing?: "review" | "deploy" | "both", noDeploy = false) => {
+      if (noDeploy) {
+        const { deploy: _deploy, ...rest } = rawConfig;
+        writeFileSync(configFile, JSON.stringify(rest), { mode: 0o600 });
+      }
+      const preload = join(dir, "preload-" + ++seq + ".ts");
+      const lines = [
+        'import { mock } from "bun:test";',
+        'import { writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const hostPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/exec-host.ts")) + ';',
+        'const deliveryPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/deliverable.ts")) + ';',
+        'const hostModule = { ...(await import(hostPath)) };',
+        'const deliveryModule = { ...(await import(deliveryPath)) };',
+        'const Original = hostModule.ExecHost;',
+        'class TestHost extends Original {',
+        ' constructor(options: any) {',
+        '  super({ ...options, scanMs: 30, actorFactory: (ctx: any) => ({',
+        '   async send() { writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>"); return "done"; },',
+        '   close() {},',
+        '  }) });',
+        ' }',
+        '}',
+        'mock.module(hostPath, () => ({ ...hostModule, ExecHost: TestHost }));',
+      ];
+      if (missing) {
+        lines.push(
+          'mock.module(deliveryPath, () => ({ ...deliveryModule,' +
+          (missing === "review" || missing === "both" ? ' createBoardDeliverableReviewsProvider: () => undefined,' : '') +
+          (missing === "deploy" || missing === "both" ? ' createDeliverableHandler: () => undefined,' : '') +
+          ' }));',
+        );
+      }
+      writeFileSync(preload, lines.join("\n"));
+      const p = Bun.spawn([
+        process.execPath, "--preload", preload,
+        resolve(import.meta.dir, "../exec-host.ts"), "serve",
+        "--db", dbPath, "--project", project, "--host", "host",
+        "--mode", "resident", "--actor-root", join(dir, "actors"),
+        "--runtime-config", configFile,
+      ], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      child = p;
+      const collect = async (stream: ReadableStream<Uint8Array>) => {
+        const decoder = new TextDecoder();
+        for await (const chunk of stream) output += decoder.decode(chunk, { stream: true });
+      };
+      readers = [collect(p.stdout), collect(p.stderr)];
+      return p;
+    };
+
+    const cleanup = async () => {
+      if (child) {
+        const p = child;
+        child = undefined;
+        if (p.exitCode === null) p.kill("SIGTERM");
+        const timer = setTimeout(() => { if (p.exitCode === null) p.kill("SIGKILL"); }, 3000);
+        await p.exited;
+        clearTimeout(timer);
+        await Promise.all(readers);
+      }
+      if (host) await host.stop();
+      host = undefined;
+      board.close();
+      standin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    };
+
+    return {
+      dir, board, dbPath, project, siteDir, configFile, rawConfig, config, logs, results,
+      workspace, currentHash, reports, alerts, waitFor, startHost, task, approve,
+      approvalFor, startCli, cleanup,
+      output: () => output,
+      stopHost: async () => { if (host) await host.stop(); host = undefined; },
+    };
+  }
+
+  type Fixture = ReturnType<typeof fixture>;
+  async function using(agents: string[], fn: (f: Fixture) => Promise<void>, allowedFiles?: string[]) {
+    const f = fixture(agents, allowedFiles);
+    try {
+      await fn(f);
+    } finally {
+      await f.cleanup();
+    }
+  }
+
+  test("30. review callback errors and timeouts affect only one delivery and retry once on the next scan", async () => {
+    for (const mode of ["error", "timeout"] as const) {
+      await using(["maker", "maker2"], async (f) => {
+        const calls: Record<string, number> = { maker: 0, maker2: 0 };
+        const host = f.startHost(async (ctx) => {
+          calls[ctx.agent] = (calls[ctx.agent] ?? 0) + 1;
+          if (ctx.agent === "maker" && (mode === "error" || calls.maker === 1)) {
+            if (mode === "error") throw Error("review service unavailable");
+            return await new Promise<DeliverableReview[]>(() => {});
+          }
+          return f.approvalFor(ctx);
+        });
+
+        f.task("maker");
+        await f.waitFor(() => (calls.maker ?? 0) >= 1);
+        f.task("maker2");
+        await f.waitFor(() => f.results.some((r) => r.agent === "maker2" && r.result.ok));
+        if (mode === "timeout") {
+          // The other delivery completed before the hanging callback timed out.
+          expect(f.results.some((r) => r.agent === "maker")).toBe(false);
+        }
+        await f.waitFor(() => f.results.some((r) => r.agent === "maker"));
+        await f.waitFor(() => f.reports("result").length >= 2);
+
+        expect(f.results.find((r) => r.agent === "maker")!.result.ok).toBe(false);
+        const errors = () => f.board.audit().filter((e) => e.action === "review_error");
+        expect(errors()).toHaveLength(1);
+        expect(f.alerts()).toHaveLength(1);
+        expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("maker2");
+        expect(existsSync(join(f.dbPath + ".exec", "pending-deliverables-" + f.project + ".json"))).toBe(true);
+
+        await host.scanDeliverablesNow();
+        expect(calls.maker).toBe(2);
+        if (mode === "timeout") {
+          expect(f.results.filter((r) => r.agent === "maker").at(-1)!.result.ok).toBe(true);
+          expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("maker</h1>");
+        } else {
+          expect(errors()).toHaveLength(2);
+          expect(f.alerts()).toHaveLength(1);
+          expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("maker2");
+          expect(existsSync(join(f.dbPath + ".exec", "pending-deliverables-" + f.project + ".json"))).toBe(true);
+        }
+        await host.scanDeliverablesNow();
+        await host.scanDeliverablesNow();
+        expect(calls.maker).toBe(2);
+      });
+    }
+  }, 20_000);
+
+  test("31. pending review error retries automatically during the next host scan cycle", async () => {
+    await using(["maker"], async (f) => {
+      let calls = 0;
+      f.startHost((ctx) => {
+        calls++;
+        if (calls === 1) throw Error("temporary failure");
+        return f.approvalFor(ctx);
+      }, 80);
+      f.task();
+      await f.waitFor(() => f.reports("deliverable").length === 1);
+      expect(calls).toBe(2);
+      expect(f.alerts()).toHaveLength(1);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toContain("Hello, world");
+    });
+  });
+
+  test("32. exec-host CLI refuses to start when deploy is missing either required injection", async () => {
+    await using(["maker"], async (f) => {
+      const p = f.startCli("review");
+      const code = await Promise.race([p.exited, Bun.sleep(8000).then(() => "timeout")]);
+      expect(code).toBe(1);
+      await f.waitFor(() => f.output().includes("拒绝启动"));
+      expect(f.output()).toContain("getDeliverableReviews");
+      expect(f.output()).not.toContain('"event":"started"');
+    });
+    for (const missing of ["deploy", "both"] as const) {
+      await using(["maker"], async (f) => {
+        const p = f.startCli(missing);
+        const code = await Promise.race([p.exited, Bun.sleep(8000).then(() => "timeout")]);
+        expect(code).toBe(1);
+        await f.waitFor(() => f.output().includes("拒绝启动"));
+        expect(f.output()).toContain("onDeliverable");
+        if (missing === "both") expect(f.output()).toContain("getDeliverableReviews");
+        expect(f.output()).not.toContain('"event":"started"');
+      });
+    }
+    await using(["maker"], async (f) => {
+      f.startCli("both", true);
+      await f.waitFor(() => f.output().includes('"event":"started"'));
+    });
+  }, 30_000);
+
+  test("33. CLI automatically deploys a pending delivery after reviewer approval without another task", async () => {
+    await using(["maker"], async (f) => {
+      f.startCli();
+      await f.waitFor(() => f.output().includes('"event":"started"'));
+      const task = f.task();
+      await f.waitFor(() => f.reports("result").length === 1);
+      expect(existsSync(f.siteDir)).toBe(false);
+      await Bun.sleep(200);
+      const count = f.board.history().length;
+      await Bun.sleep(200);
+      expect(f.board.history().length).toBe(count);
+
+      f.approve(task);
+      await f.waitFor(() => f.reports("deliverable").length === 1);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+      expect(f.reports("result")).toHaveLength(1);
+      await Bun.sleep(200);
+      expect(f.reports("deliverable")).toHaveLength(1);
+    });
+  }, 20_000);
+
+  test("34. changed content is not deployed with an old review and deploys after a new review", async () => {
+    await using(["maker"], async (f) => {
+      f.startCli();
+      await f.waitFor(() => f.output().includes('"event":"started"'));
+      const task = f.task();
+      await f.waitFor(() => f.reports("result").length === 1);
+      const oldHash = f.currentHash();
+      writeFileSync(join(f.workspace(), "index.html"), "<h1>Hello, changed world</h1>");
+      const newHash = f.currentHash();
+      expect(newHash).not.toBe(oldHash);
+
+      f.approve(task, "maker", oldHash);
+      await f.waitFor(() => f.reports("blocked").some((r) => r.summary.includes("REVIEW_STALE")));
+      await Bun.sleep(200);
+      expect(existsSync(f.siteDir)).toBe(false);
+      expect(f.reports("deliverable")).toHaveLength(0);
+      expect(f.reports("preflight").some((r) => r.summary.includes(newHash))).toBe(true);
+
+      f.approve(task, "maker", newHash);
+      await f.waitFor(() => f.reports("deliverable").length === 1);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, changed world</h1>");
+    });
+  }, 20_000);
+
+  test("35. deployment rechecks content before swapping and restores pending deliveries after host restart", async () => {
+    await using(["maker"], async (f) => {
+      f.startHost(createBoardDeliverableReviewsProvider());
+      const task = f.task();
+      await f.waitFor(() => f.reports("result").length === 1);
+      await f.stopHost();
+
+      const restarted = f.startHost(createBoardDeliverableReviewsProvider());
+      f.approve(task);
+      await restarted.scanDeliverablesNow();
+      expect(f.reports("deliverable")).toHaveLength(1);
+
+      const ws = f.workspace();
+      const approved = f.currentHash();
+      const before = readFileSync(join(f.siteDir, "index.html"), "utf8");
+      const result = await deployDeliverableSite({
+        workspaceDir: ws,
+        siteDir: f.siteDir,
+        allowedFiles: ["index.html", "style.css"],
+        bindReviewsToContent: true,
+        reviews: [{ verdict: "pass", reviewer: "reviewer", at: Date.now(), deliverableHash: approved }],
+        beforeSwap: () => writeFileSync(join(ws, "index.html"), "<h1>changed during staging</h1>"),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("REVIEW_STALE");
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe(before);
+      expect(readdirSync(resolve(f.siteDir, "..")).sort()).toEqual(["hello-world"]);
+    });
+  });
+
+  test("36. deployment publishes only deploy.allowedFiles and records filtered files", async () => {
+    await using(["maker"], async (f) => {
+      f.startHost((ctx) => f.approvalFor(ctx));
+      f.task();
+      await f.waitFor(() => f.reports("deliverable").length === 1);
+      expect(readdirSync(f.siteDir)).toEqual(["index.html"]);
+      const preflight = f.results[0]!.result.preflight!;
+      expect(preflight.filteredFiles).toEqual(["notes.txt"]);
+      expect(preflight.files.map((file) => file.name)).toEqual(["index.html"]);
+      expect(preflight.deliverableHash).toBe(f.currentHash());
+      expect(f.reports("preflight")[0]!.summary).toContain('"filteredFiles":["notes.txt"]');
+      expect(
+        f.board.audit().some(
+          (e) => e.action === "runtime.deliverable_files_filtered" && String(e.detail).includes("notes.txt"),
+        ),
+      ).toBe(true);
+      expect(existsSync(join(f.workspace(), "notes.txt"))).toBe(true);
+    });
+  });
+
+  test("37. deployment visibly rejects missing index.html permission and invalid allowedFiles", async () => {
+    await using(["maker"], async (f) => {
+      const ws = f.workspace();
+      mkdirSync(ws, { recursive: true, mode: 0o700 });
+      writeFileSync(join(ws, "index.html"), "<h1>Hello, world</h1>");
+      writeFileSync(join(ws, "style.css"), "body{}");
+      const task = f.task();
+      let seq = 0;
+      const invalid: { value: unknown; code: string }[] = [
+        { value: ["style.css"], code: "INDEX_HTML_NOT_ALLOWED" },
+        { value: undefined, code: "INVALID_ALLOWED_FILES" },
+        { value: null, code: "INVALID_ALLOWED_FILES" },
+        { value: [], code: "INVALID_ALLOWED_FILES" },
+        { value: "index.html", code: "INVALID_ALLOWED_FILES" },
+        { value: ["index.html", "../secret.css"], code: "INVALID_ALLOWED_FILES" },
+        { value: ["index.html", "dir/style.css"], code: "INVALID_ALLOWED_FILES" },
+        { value: ["index.html", "*.css"], code: "INVALID_ALLOWED_FILES" },
+        { value: ["index.html", "."], code: "INVALID_ALLOWED_FILES" },
+        { value: ["index.html", 1], code: "INVALID_ALLOWED_FILES" },
+      ];
+      for (const item of invalid) {
+        let result: DeployDeliverableResult | undefined;
+        const handler = createDeliverableHandler({ onResult: (r) => { result = r; } });
+        await handler({
+          board: f.board,
+          project: f.project,
+          org: "org1",
+          agent: "maker",
+          role: "maker",
+          roleConfig: role(),
+          workspaceDir: ws,
+          input: { id: "invalid-" + ++seq, project: f.project, agent: "maker", workflow: task.workflow, inputs: [task], attempt: 1 },
+          answer: "done",
+          deploy: {
+            ...f.config.deploy!,
+            allowedFiles: item.value as string[],
+          },
+          reviews: [{ verdict: "pass", reviewer: "reviewer", at: Date.now(), deliverableHash: computeDeliverableHash(ws) }],
+        });
+        expect(result?.ok).toBe(false);
+        expect(result?.code).toBe(item.code);
+        expect(existsSync(f.siteDir)).toBe(false);
+        expect(f.reports("blocked").some((r) => r.summary.includes("[" + item.code + "]"))).toBe(true);
+      }
+    });
+  });
+
+  test("38. systemd exec-host example includes the required --host flag", async () => {
+    const unit = readFileSync(
+      resolve(import.meta.dir, "../../deploy/systemd/neo-blackboard-exec-host.service.example"),
+      "utf8",
+    ).replace(/\\\n\s*/g, " ");
+    const line = unit.split("\n").find((l) => l.startsWith("ExecStart="));
+    expect(line).toBeDefined();
+    const args = line!.slice("ExecStart=".length).trim().split(/\s+/);
+    const hostIndex = args.indexOf("--host");
+    expect(hostIndex).toBeGreaterThan(0);
+    expect(args[hostIndex + 1]).toBeTruthy();
+    expect(args[hostIndex + 1]!.startsWith("--")).toBe(false);
+
+    const missing = Bun.spawn([
+      process.execPath, resolve(import.meta.dir, "../exec-host.ts"), "serve",
+      "--db", "/nonexistent/board.sqlite", "--project", "project",
+    ], { stdout: "pipe", stderr: "pipe" });
+    expect(await missing.exited).toBe(1);
+    expect(await new Response(missing.stderr).text()).toContain("--host");
+  });
 });

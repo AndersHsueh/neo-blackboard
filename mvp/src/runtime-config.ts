@@ -55,8 +55,11 @@ export interface RuntimeLimitsConfig {
   maxConcurrency?: number;
   workerIdleMs?: number;
   scanIntervalMs?: number;
-  /** Separate timeout in milliseconds for getDeliverableReviews. Default: 5000 ms (5 seconds). */
-  deliverableReviewsTimeoutMs?: number;
+}
+
+export interface RuntimeReviewConfig {
+  /** Timeout in milliseconds for getDeliverableReviews. Default: 5000 ms (5 seconds). */
+  timeoutMs?: number;
 }
 
 export interface RuntimeConfig {
@@ -69,6 +72,7 @@ export interface RuntimeConfig {
   workspaceRoot: string;
   roles: Record<string, RuntimeRoleConfig>;
   deploy?: RuntimeDeployConfig;
+  review?: RuntimeReviewConfig;
   manager?: string;
   limits?: RuntimeLimitsConfig;
 }
@@ -147,6 +151,7 @@ const ALLOWED_TOP_KEYS = new Set([
   "workspaceRoot",
   "roles",
   "deploy",
+  "review",
   "manager",
   "limits",
 ]);
@@ -163,12 +168,7 @@ const ALLOWED_SUB_KEYS = new Set(["name", "topic", "type", "from"]);
 
 const ALLOWED_DEPLOY_KEYS = new Set(["dir", "allowedFiles", "maxBytes", "maxTotalBytes", "checkUrl", "expectedText"]);
 
-const ALLOWED_LIMIT_KEYS = new Set([
-  "maxConcurrency",
-  "workerIdleMs",
-  "scanIntervalMs",
-  "deliverableReviewsTimeoutMs",
-]);
+const ALLOWED_LIMIT_KEYS = new Set(["maxConcurrency", "workerIdleMs", "scanIntervalMs"]);
 
 const FORBIDDEN_SECRET_KEYS = new Set([
   "apikey",
@@ -523,16 +523,23 @@ function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
   if (obj.scanIntervalMs !== undefined) {
     limits.scanIntervalMs = positiveInt(obj.scanIntervalMs, "limits.scanIntervalMs");
   }
-  if (obj.deliverableReviewsTimeoutMs !== undefined) {
-    limits.deliverableReviewsTimeoutMs = positiveInt(
-      obj.deliverableReviewsTimeoutMs,
-      "limits.deliverableReviewsTimeoutMs",
-    );
-    if (limits.deliverableReviewsTimeoutMs > 2_147_483_647) {
-      throw new ContractError("INVALID_CONTRACT", "invalid runtime config limits.deliverableReviewsTimeoutMs");
-    }
-  }
   return limits;
+}
+
+function normalizeReview(raw: unknown): RuntimeReviewConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ContractError("INVALID_CONTRACT", "invalid runtime config review");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (k !== "timeoutMs") throw new ContractError("INVALID_CONTRACT", "unknown field review." + k);
+  }
+  if (obj.timeoutMs === undefined) return {};
+  const timeoutMs = positiveInt(obj.timeoutMs, "review.timeoutMs");
+  if (timeoutMs > 2_147_483_647) {
+    throw new ContractError("INVALID_CONTRACT", "invalid runtime config review.timeoutMs");
+  }
+  return { timeoutMs };
 }
 
 /** Validate that settingsDir/settings.json exists, is a regular file, and has mode 0600 on POSIX. */
@@ -612,6 +619,7 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
   if (raw.deploy !== undefined) config.deploy = normalizeDeploy(raw.deploy, baseDir);
   if (raw.manager !== undefined) config.manager = name(nonEmptyString(raw.manager, "manager"));
   if (raw.limits !== undefined) config.limits = normalizeLimits(raw.limits);
+  if (raw.review !== undefined) config.review = normalizeReview(raw.review);
   return config;
 }
 

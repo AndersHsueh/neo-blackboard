@@ -14,6 +14,7 @@ WorkingDirectory=/opt/neo-blackboard/mvp
 ExecStart=/usr/local/bin/bun /opt/neo-blackboard/mvp/exec-host.ts serve \
   --db /var/lib/neo-blackboard/project/board.sqlite \
   --project project \
+  --host host \
   --runtime-config /etc/neo-blackboard/runtime.json
 Restart=on-failure
 RestartSec=3

@@ -4,7 +4,7 @@ import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
-import { resolveDeliverableReviews } from "./deliverable";
+import { getDeliverableReviewFailure, resolveDeliverableReviews } from "./deliverable";
 import type {
   DeliverableContext,
   DeliverableHandler,
@@ -199,20 +199,23 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
                     : configuredDeploy.maxTotalBytes,
               },
       };
-      // Resolve reviews with a separate timeout (default 5000 ms).
+      // Resolve reviews with review.timeoutMs (default 5000 ms).
       // Failures are recorded and the deliverable handler is still invoked.
       try {
         await resolveDeliverableReviews(
           deliverable,
           opts.onDeliverable,
           opts.getDeliverableReviews,
-          opts.runtimeConfig.limits?.deliverableReviewsTimeoutMs,
+          opts.runtimeConfig.review?.timeoutMs,
           opts.host ?? "host",
         );
       } catch (err) {
         // Even if reporting fails, invoke the handler with the blocked decision recorded.
         await opts.onDeliverable(deliverable);
-        throw err;
+        const failure = getDeliverableReviewFailure(deliverable);
+        if (failure?.code !== "REVIEW_CALLBACK_ERROR" && failure?.code !== "REVIEW_TIMEOUT") {
+          throw err;
+        }
       }
       await opts.onDeliverable(deliverable);
     }

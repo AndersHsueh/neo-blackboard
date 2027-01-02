@@ -28,7 +28,8 @@ import {
 import { Board } from "./board";
 import { name, normalizeGrant } from "./contracts";
 import { checkCostAlerts } from "./cost-alert";
-import { checkRuntimeDeployLimits } from "./deliverable";
+import { checkRuntimeDeployLimits, isStandardDeliverableHandler } from "./deliverable";
+import { DeliverableQueue } from "./deliverable-queue";
 import { ContractError } from "./contracts-v2";
 import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
@@ -347,6 +348,7 @@ export class ExecHost {
   private hostIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lockFd: number | null = null;
+  private deliveryQueue: DeliverableQueue | null = null;
   private board: Board | null = null;
   private runtime: Runtime | null = null;
   private running = false;
@@ -1275,7 +1277,7 @@ export class ExecHost {
           workspaceDir,
           runtimeConfig: rc,
           actor,
-          onDeliverable: this.onDeliverable,
+          onDeliverable: this.deliveryQueue?.initialHandler ?? this.onDeliverable,
           getDeliverableReviews: this.getDeliverableReviews,
           host: this.host,
           onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
@@ -1313,6 +1315,29 @@ export class ExecHost {
     this.acquireLock();
     try {
       this.board = new Board(this.dbPath, this.project);
+      if (
+        this.runtimeConfig?.deploy &&
+        isStandardDeliverableHandler(this.onDeliverable)
+      ) {
+        const board = this.board;
+        this.deliveryQueue = new DeliverableQueue({
+          board,
+          project: this.project,
+          host: this.host,
+          statePath: join(this.execDir, "pending-deliverables-" + this.project + ".json"),
+          config: this.runtimeConfig,
+          handler: this.onDeliverable,
+          provider: this.getDeliverableReviews,
+          isAvailable: (agent) =>
+            this.running &&
+            this.board === board &&
+            this.dynamicAgents.has(agent) &&
+            !this.activeAgents.has(agent) &&
+            !this.isSealed(board, agent).sealed &&
+            !this.getQuarantine(agent),
+          log: this.log,
+        });
+      }
       // 3. Startup recovery before launching Runtime.
       const report = this.recover();
       if (this.actionsDbPath && existsSync(this.actionsDbPath)) {
@@ -1375,6 +1400,9 @@ export class ExecHost {
           } catch (err) {
             this.log?.({ event: "agent_scan_error", error: String(err) });
           }
+          void this.deliveryQueue?.scan().catch((err) =>
+            this.log?.({ event: "deliverable_scan_error", error: String(err) }),
+          );
         }, this.agentScanMs);
         this.agentScanTimer.unref?.();
       }
@@ -1387,11 +1415,17 @@ export class ExecHost {
       });
       return report;
     } catch (err) {
+      this.deliveryQueue = null;
       this.board?.close();
       this.board = null;
       this.releaseLock();
       throw err;
     }
+  }
+
+  /** Process pending deliverables now; also runs automatically on each agent scan cycle. */
+  async scanDeliverablesNow(): Promise<void> {
+    await this.deliveryQueue?.scan();
   }
 
   /** Wait until this exec-host stops (either via on-demand idle exit or explicit stop()). */
@@ -1423,6 +1457,8 @@ export class ExecHost {
     try {
       await this.runtime?.stop();
     } finally {
+      await this.deliveryQueue?.stop();
+      this.deliveryQueue = null;
       this.runtime = null;
       const closePromises = [...this.agentConfigs.keys()].map((a) => this.closeAgentWorker(a));
       for (const closer of this.pendingDeregisterCloses.values()) {

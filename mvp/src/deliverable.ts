@@ -31,6 +31,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import type { Board } from "./board";
+import { normalizeGrant } from "./contracts";
 import { MAX_WORKSPACE_FILE_BYTES, VALID_SEGMENT_RE } from "./neo/workspace-tools";
 
 export const DEFAULT_DELIVERABLE_FILENAME = "index.html";
@@ -61,6 +62,8 @@ export interface DeliverableValidationOptions {
   maxTotalBytes?: number;
   /** Optional allowlist of extra extensions besides index.html (default: .css, .js, .svg, .png). */
   allowedExtensions?: readonly string[];
+  /** Exact top-level file names to publish. Other regular files are filtered out. */
+  allowedFiles?: readonly string[];
 }
 
 export type DeliverableBundleValidationResult =
@@ -69,6 +72,7 @@ export type DeliverableBundleValidationResult =
       workspaceDir: string;
       totalBytes: number;
       files: ValidatedDeliverableFile[];
+      filteredFiles?: string[];
     }
   | {
       ok: false;
@@ -84,6 +88,8 @@ export interface PreflightReport {
   /** Content version that reviewers must include in review posts. */
   deliverableHash: string;
   files: DeliverableFileMeta[];
+  /** Workspace files excluded because they are not listed in deploy.allowedFiles. */
+  filteredFiles?: string[];
 }
 
 /**
@@ -98,11 +104,15 @@ export function hashDeliverableFiles(files: readonly DeliverableFileMeta[]): str
 }
 
 /** Compute the current bundle version using safe file reads. Returns an error if the bundle is unsafe. */
-export function computeDeliverableHash(workspaceDir: string): string {
+export function computeDeliverableHash(
+  workspaceDir: string,
+  allowedFiles?: readonly string[],
+): string {
   const result = validateDeliverableBundle({
     workspaceDir,
     maxFileBytes: MAX_DELIVERABLE_FILE_BYTES,
     maxTotalBytes: MAX_DEPLOY_MAX_TOTAL_BYTES,
+    ...(allowedFiles !== undefined ? { allowedFiles } : {}),
   });
   if (!result.ok) throw Error("cannot hash deliverable: " + result.code);
   return hashDeliverableFiles(result.files);
@@ -147,6 +157,39 @@ export function checkRuntimeDeployLimits(
     deploy.maxBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : deploy.maxBytes,
     deploy.maxTotalBytes === undefined ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES : deploy.maxTotalBytes,
   );
+}
+
+/** Validate deploy.allowedFiles using the same single-level file name rules as the config loader. */
+export function checkDeployAllowedFiles(
+  allowedFiles: unknown,
+): { code: string; reason: string; offendingFile?: string } | undefined {
+  if (!Array.isArray(allowedFiles) || allowedFiles.length === 0) {
+    return { code: "INVALID_ALLOWED_FILES", reason: "deploy.allowedFiles must be a non-empty array" };
+  }
+  for (let i = 0; i < allowedFiles.length; i++) {
+    const fn: unknown = allowedFiles[i];
+    if (
+      typeof fn !== "string" ||
+      !fn.trim() ||
+      !/^[A-Za-z0-9._-]+$/.test(fn) ||
+      fn === "." ||
+      fn === ".." ||
+      fn.includes("..")
+    ) {
+      return {
+        code: "INVALID_ALLOWED_FILES",
+        reason: "invalid filename in deploy.allowedFiles[" + i + "]: expected a single-level file name",
+      };
+    }
+  }
+  if (!allowedFiles.includes(DEFAULT_DELIVERABLE_FILENAME)) {
+    return {
+      code: "INDEX_HTML_NOT_ALLOWED",
+      offendingFile: DEFAULT_DELIVERABLE_FILENAME,
+      reason: "deploy.allowedFiles must include index.html",
+    };
+  }
+  return undefined;
 }
 
 export interface ReviewGateResult {
@@ -203,6 +246,12 @@ export function validateDeliverableBundle(
 
   const limitError = checkDeploySizeLimits(maxFileBytes, maxTotalBytes);
   if (limitError) return { ok: false, ...limitError };
+  if (options.allowedFiles !== undefined) {
+    const allowedError = checkDeployAllowedFiles(options.allowedFiles);
+    if (allowedError) return { ok: false, ...allowedError };
+  }
+  const selectedFiles = options.allowedFiles === undefined ? undefined : new Set(options.allowedFiles);
+  const filteredFiles: string[] = [];
 
   let wsRoot: string;
   try {
@@ -264,6 +313,11 @@ export function validateDeliverableBundle(
         offendingFile: entryName,
         reason: "hard link is not allowed in deliverable: " + entryName,
       };
+    }
+    if (selectedFiles && !selectedFiles.has(entryName)) {
+      // Never read or publish files outside the allowlist.
+      filteredFiles.push(entryName);
+      continue;
     }
     if ((st.mode & 0o111) !== 0) {
       return {
@@ -442,7 +496,13 @@ export function validateDeliverableBundle(
     };
   }
 
-  return { ok: true, workspaceDir: wsRoot, totalBytes, files };
+  return {
+    ok: true,
+    workspaceDir: wsRoot,
+    totalBytes,
+    files,
+    ...(filteredFiles.length ? { filteredFiles } : {}),
+  };
 }
 
 /**
@@ -591,7 +651,7 @@ export async function resolveDeliverableReviews(
   if (!validTimeout(timeout)) {
     failure = {
       code: "REVIEW_TIMEOUT",
-      reason: "invalid limits.deliverableReviewsTimeoutMs; expected a positive integer",
+      reason: "invalid review.timeoutMs; expected a positive integer",
     };
   } else if (provider) {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -634,7 +694,7 @@ export async function resolveDeliverableReviews(
       if (!reviewReportingHandlers.has(handler) && ctx.deploy) {
         let hash: string | undefined;
         try {
-          hash = computeDeliverableHash(ctx.workspaceDir);
+          hash = computeDeliverableHash(ctx.workspaceDir, ctx.deploy.allowedFiles);
         } catch {
           hash = undefined;
         }
@@ -656,11 +716,112 @@ export async function resolveDeliverableReviews(
 
   if (failure) {
     reviewFailures.set(ctx, failure);
+    let reviewError: unknown;
+    let reviewErrorFailed = false;
+    if (failure.code === "REVIEW_CALLBACK_ERROR" || failure.code === "REVIEW_TIMEOUT") {
+      try {
+        recordReviewError(ctx, publisher, failure);
+      } catch (err) {
+        reviewErrorFailed = true;
+        reviewError = err;
+      }
+    }
     if (!reviewReportingHandlers.has(handler)) {
       // Record before invoking custom handlers, and still invoke them.
       publishReviewFailure(ctx, publisher, failure);
     }
+    if (reviewErrorFailed) throw reviewError;
   }
+}
+
+export interface ReviewAlertState {
+  alerted: boolean;
+}
+const reviewAlertStates = new WeakMap<object, ReviewAlertState>();
+
+export function setReviewAlertState(ctx: DeliverableContext, state: ReviewAlertState): void {
+  reviewAlertStates.set(ctx, state);
+}
+
+function recordReviewError(
+  ctx: DeliverableContext,
+  publisher: string,
+  failure: ReviewFailure,
+): void {
+  const store = ctx.board.storeHandle();
+  store.write(() =>
+    store.record(
+      "review_error",
+      ctx.agent,
+      ctx.input.id,
+      JSON.stringify({ code: failure.code, reason: failure.reason, state: "pending" }),
+    ),
+  );
+  const state = reviewAlertStates.get(ctx);
+  if (state?.alerted) return;
+  store.write(() => {
+    const row = store.one<{ config: string }>(
+      "SELECT config FROM agents WHERE project=? AND agent=?",
+      ctx.board.project,
+      publisher,
+    );
+    if (!row) return;
+    const grant = JSON.parse(row.config) as { agent: string; read: string[]; publish: string[]; runLimit?: number };
+    if (!grant.publish.includes("alerts")) {
+      store.run(
+        "UPDATE agents SET config=? WHERE project=? AND agent=?",
+        JSON.stringify(normalizeGrant({ ...grant, publish: [...grant.publish, "alerts"] })),
+        ctx.board.project,
+        publisher,
+      );
+    }
+  });
+  ctx.board.publish(
+    publisher,
+    {
+      topic: "alerts",
+      type: "review_error",
+      summary:
+        "复核回调异常，交付未部署 [" +
+        failure.code +
+        "] agent=" +
+        ctx.agent +
+        " task=" +
+        ctx.input.id +
+        ": " +
+        failure.reason,
+    },
+    "review-error:" + randomUUID(),
+  );
+  if (state) state.alerted = true;
+}
+
+/** Register a host wrapper around the standard deployment handler. */
+export function registerDeliverableReportingHandler(handler: DeliverableHandler): void {
+  reviewReportingHandlers.add(handler);
+}
+
+interface DeliveryTracking {
+  result?: DeployDeliverableResult;
+  retry: boolean;
+  canDeploy?: () => boolean;
+}
+const deliveryTracking = new WeakMap<object, DeliveryTracking>();
+
+export function trackDelivery(
+  ctx: DeliverableContext,
+  options: { retry?: boolean; canDeploy?: () => boolean } = {},
+): DeliveryTracking {
+  const tracking: DeliveryTracking = {
+    retry: options.retry ?? false,
+    ...(options.canDeploy ? { canDeploy: options.canDeploy } : {}),
+  };
+  deliveryTracking.set(ctx, tracking);
+  return tracking;
+}
+
+export function isStandardDeliverableHandler(handler: DeliverableHandler | undefined): handler is DeliverableHandler {
+  return !!handler && reviewReportingHandlers.has(handler);
 }
 
 /** Returns the review failure recorded for this delivery, if any. */
@@ -784,6 +945,22 @@ export type PreflightResult =
   | { ok: true; report: PreflightReport; factId?: string }
   | { ok: false; code: string; reason: string; offendingFile?: string; factId?: string };
 
+function recordFilteredFiles(
+  options: { board?: Board; publisher?: string; publishKey?: string; preflightPublishKey?: string },
+  filteredFiles: string[] | undefined,
+): void {
+  if (!options.board || !filteredFiles?.length) return;
+  const store = options.board.storeHandle();
+  store.write(() =>
+    store.record(
+      "runtime.deliverable_files_filtered",
+      options.publisher ?? "host",
+      options.publishKey ?? null,
+      JSON.stringify({ filteredFiles }),
+    ),
+  );
+}
+
 function publishReportFact(
   options: {
     board?: Board;
@@ -836,7 +1013,9 @@ export function generatePreflightReport(options: PreflightPublishOptions): Prefl
     totalBytes: validation.totalBytes,
     deliverableHash: hashDeliverableFiles(validation.files),
     files: validation.files.map(({ name, size, sha256 }) => ({ name, size, sha256 })),
+    ...(validation.filteredFiles ? { filteredFiles: validation.filteredFiles } : {}),
   };
+  recordFilteredFiles(options, validation.filteredFiles);
   const summary =
     "交付预检报告 (" +
     report.fileCount +
@@ -848,6 +1027,7 @@ export function generatePreflightReport(options: PreflightPublishOptions): Prefl
       totalBytes: report.totalBytes,
       deliverableHash: report.deliverableHash,
       files: report.files,
+      ...(report.filteredFiles ? { filteredFiles: report.filteredFiles } : {}),
     });
   const factId = publishReportFact(options, "preflight", summary);
   return { ok: true, report, factId };
@@ -880,6 +1060,8 @@ export interface DeployDeliverableOptions extends DeliverableValidationOptions {
   previousId?: string;
   /** Optional goal id. */
   goal?: string;
+  /** Final host check before replacing the site; return false to abort deployment. */
+  canDeploy?: () => boolean;
   /** Optional test hook invoked after staging files into temp dir and before atomic swap. */
   beforeSwap?: (stageDir: string) => void;
 }
@@ -970,7 +1152,9 @@ export async function deployDeliverableSite(
     totalBytes: validation.totalBytes,
     deliverableHash: hashDeliverableFiles(validation.files),
     files: validation.files.map(({ name, size, sha256 }) => ({ name, size, sha256 })),
+    ...(validation.filteredFiles ? { filteredFiles: validation.filteredFiles } : {}),
   };
+  recordFilteredFiles(options, validation.filteredFiles);
   const preflightFactId = publishReportFact(
     {
       ...options,
@@ -989,6 +1173,7 @@ export async function deployDeliverableSite(
         totalBytes: preflight.totalBytes,
         deliverableHash: preflight.deliverableHash,
         files: preflight.files,
+        ...(preflight.filteredFiles ? { filteredFiles: preflight.filteredFiles } : {}),
       }),
   );
 
@@ -1061,6 +1246,7 @@ export async function deployDeliverableSite(
   const backupDir = join(parentDir, "." + siteBase + ".prev." + randomUUID());
   let movedOldToBackup = false;
   let swappedStageIn = false;
+  let contentChanged: { code: string; reason: string } | undefined;
 
   try {
     mkdirSync(stageDir, { mode: 0o755 });
@@ -1070,6 +1256,23 @@ export async function deployDeliverableSite(
       chmodSync(dst, 0o644);
     }
     options.beforeSwap?.(stageDir);
+
+    if (options.bindReviewsToContent) {
+      const current = validateDeliverableBundle(options);
+      if (!current.ok || hashDeliverableFiles(current.files) !== preflight.deliverableHash) {
+        contentChanged = {
+          code: current.ok ? "REVIEW_STALE" : current.code,
+          reason: current.ok
+            ? "deliverable content changed after review; a new Reviewer decision is required"
+            : current.reason,
+        };
+        throw new Error(contentChanged.reason);
+      }
+    }
+    if (options.canDeploy && !options.canDeploy()) {
+      contentChanged = { code: "DEPLOYMENT_CANCELLED", reason: "host stopped or worker unavailable before deployment" };
+      throw new Error(contentChanged.reason);
+    }
 
     if (existsSync(siteAbs)) {
       renameSync(siteAbs, backupDir);
@@ -1098,6 +1301,30 @@ export async function deployDeliverableSite(
       rmSync(stageDir, { recursive: true, force: true });
     } catch {
       // ignore
+    }
+    if (contentChanged) {
+      if (options.board) {
+        writeReviewAudit(options.board, options.publisher ?? "host", options.publishKey ?? null, {
+          code: "REVIEW_STALE",
+          reason: contentChanged.reason,
+        });
+      }
+      const factId = publishReportFact(
+        options,
+        "blocked",
+        "交付未部署 [" + contentChanged.code + "]: " + contentChanged.reason,
+      );
+      return {
+        ok: false,
+        siteDir: siteAbs,
+        code: contentChanged.code,
+        reason: contentChanged.reason,
+        reviewState: "pending",
+        rejectionCount: gate.rejectionCount,
+        preflight,
+        preflightFactId,
+        factId,
+      };
     }
     const reason = "atomic site deployment failed: " + String(err);
     const factId = publishReportFact(options, "blocked", "交付部署失败 [ATOMIC_DEPLOY_FAILED]: " + reason);
@@ -1307,6 +1534,8 @@ export function createDeliverableHandler(
     if (!siteDir) return;
     const publisher = options.host ?? "host";
     const failure = reviewFailures.get(ctx);
+    const tracking = deliveryTracking.get(ctx);
+    const retryKey = tracking?.retry ? ":" + randomUUID() : "";
     let result: DeployDeliverableResult;
     try {
       result = await deployDeliverableSite({
@@ -1315,6 +1544,10 @@ export function createDeliverableHandler(
         reviews: ctx.reviews,
         bindReviewsToContent: true,
         ...(failure ? { reviewFailure: failure } : {}),
+        ...(ctx.deploy !== undefined
+          ? { allowedFiles: ctx.deploy.allowedFiles === undefined ? [] : ctx.deploy.allowedFiles }
+          : {}),
+        ...(tracking?.canDeploy ? { canDeploy: tracking.canDeploy } : {}),
         maxFileBytes:
           ctx.deploy?.maxBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : ctx.deploy.maxBytes,
         maxTotalBytes:
@@ -1325,8 +1558,8 @@ export function createDeliverableHandler(
         expectedText: ctx.deploy?.expectedText,
         board: ctx.board,
         publisher,
-        publishKey: "deliverable:" + ctx.input.id + ":" + ctx.agent,
-        preflightPublishKey: "preflight:" + ctx.input.id + ":" + ctx.agent,
+        publishKey: "deliverable:" + ctx.input.id + ":" + ctx.agent + retryKey,
+        preflightPublishKey: "preflight:" + ctx.input.id + ":" + ctx.agent + retryKey,
       });
     } catch (err) {
       if (failure) {
@@ -1343,8 +1576,65 @@ export function createDeliverableHandler(
     ) {
       publishReviewFailure(ctx, publisher, failure);
     }
+    if (tracking) tracking.result = result;
     options.onResult?.(result, ctx);
   };
   reviewReportingHandlers.add(handler);
   return handler;
+}
+
+/** Read-only snapshot used by the pending queue to avoid republishing unchanged blocked reports. */
+export function inspectPendingDeliverable(ctx: DeliverableContext): {
+  signature: string;
+  approved: boolean;
+  terminated: boolean;
+} {
+  const deploy = ctx.deploy;
+  const validation = deploy
+    ? validateDeliverableBundle({
+        workspaceDir: ctx.workspaceDir,
+        maxFileBytes: deploy.maxBytes === undefined ? MAX_DELIVERABLE_FILE_BYTES : deploy.maxBytes,
+        maxTotalBytes: deploy.maxTotalBytes === undefined ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES : deploy.maxTotalBytes,
+        allowedFiles: deploy.allowedFiles === undefined ? [] : deploy.allowedFiles,
+      })
+    : undefined;
+  const content = validation
+    ? validation.ok
+      ? { hash: hashDeliverableFiles(validation.files), filteredFiles: validation.filteredFiles ?? [] }
+      : { code: validation.code, reason: validation.reason }
+    : { code: "NO_DEPLOY_CONFIG" };
+  const failure = reviewFailures.get(ctx);
+  const gate = validation?.ok
+    ? evaluateVersionedReviewGate(ctx.reviews, hashDeliverableFiles(validation.files))
+    : undefined;
+  return {
+    signature: JSON.stringify({
+      content,
+      reviews: ctx.reviews ?? null,
+      failure: failure ?? null,
+    }),
+    approved: !failure && !!gate?.allowed,
+    terminated: gate?.state === "terminated",
+  };
+}
+
+export function isReviewCallbackError(failure: ReviewFailure | undefined): boolean {
+  return failure?.code === "REVIEW_CALLBACK_ERROR" || failure?.code === "REVIEW_TIMEOUT";
+}
+
+/** Refuse to start a deploying CLI unless both required deployment hooks are injected. */
+export function assertCliDeploymentInjection(
+  deploy: unknown,
+  options: {
+    getDeliverableReviews?: DeliverableReviewsProvider;
+    onDeliverable?: DeliverableHandler;
+  },
+): void {
+  if (deploy === undefined) return;
+  const missing: string[] = [];
+  if (typeof options.getDeliverableReviews !== "function") missing.push("getDeliverableReviews（复核回调）");
+  if (typeof options.onDeliverable !== "function") missing.push("onDeliverable（部署处理器）");
+  if (missing.length) {
+    throw new Error("exec-host 拒绝启动：已配置 deploy，但缺少 " + missing.join("、"));
+  }
 }
