@@ -142,14 +142,18 @@ function facts(board: Board) {
   return board.history().filter((f) => f.type === "project.new");
 }
 
-async function setup(names: string[]) {
+async function setup(
+  names: string[],
+  beforeStart?: (dir: string) => Record<string, ReturnType<typeof makeBoard>>,
+) {
   const dir = tempDir();
   const distDir = join(dir, "dist");
   mkdirSync(distDir, { recursive: true });
   writeFileSync(join(distDir, "index.html"), "<!doctype html><html><body>APP</body></html>");
   const boards = Object.fromEntries(names.map((n) => [n, makeBoard(dir, n)]));
+  Object.assign(boards, beforeStart?.(dir) ?? {});
   const store = IdentityStore.open(join(dir, "identity.sqlite"), {
-    boardPaths: names.map((n) => boards[n]!.path),
+    boardPaths: Object.values(boards).map((b) => b.path),
     adminSubs: ["sub-anders"],
   });
   cleanups.push(() => store.close());
@@ -309,4 +313,106 @@ test("G6: dialog asks for a target board only when several boards are visible", 
     }),
   );
   expect(one).not.toContain('id="new-project-board"');
+});
+
+test("G6: board accepts both project name and board id for an authorized member", async () => {
+  const { dir, boards, store, appBase, admin, member } = await setup(["alpha", "beta"]);
+  const entries = discover(dir, "");
+  const alpha = entries.find((e) => e.project === "alpha")!;
+  const beta = entries.find((e) => e.project === "beta")!;
+  store.grantProject(admin.me.memberId, member.me.memberId, alpha.id);
+  store.grantProject(admin.me.memberId, member.me.memberId, beta.id);
+
+  const byName = await post(appBase, member, { topic: "按项目名", projectNumber: "P0100", board: "alpha" });
+  expect(byName.status).toBe(201);
+  expect(facts(boards.alpha!.board)).toHaveLength(1);
+  expect(facts(boards.beta!.board)).toHaveLength(0);
+
+  const byId = await post(appBase, member, { topic: "按 id", projectNumber: "P0101", board: beta.id });
+  expect(byId.status).toBe(201);
+  expect(facts(boards.alpha!.board)).toHaveLength(1);
+  expect(facts(boards.beta!.board)).toHaveLength(1);
+});
+
+test("G6: duplicate project names return 400 BOARD_AMBIGUOUS and only list visible matches", async () => {
+  const { dir, boards, store, appBase, admin, member } = await setup(["alpha", "beta"], (root) => {
+    const folder = join(root, "rooms", "second");
+    mkdirSync(folder, { recursive: true });
+    const path = join(folder, "board.sqlite");
+    const init = new Board(path, "alpha");
+    init.close();
+    Board.migrate(path, { to: 11 });
+    const board = new Board(path, "alpha");
+    cleanups.push(() => board.close());
+    board.register({ agent: "host", read: ["room"], publish: ["room"] });
+    return { second: { board, path } };
+  });
+  const entries = discover(dir, "");
+  const first = entries.find((e) => e.file === boards.alpha!.path)!;
+  const second = entries.find((e) => e.file === boards.second!.path)!;
+  const pick = ({ id, project, label }: { id: string; project: string; label: string }) => ({ id, project, label });
+
+  const ambiguous = await post(appBase, admin, { topic: "重名", projectNumber: "P0110", board: "alpha" });
+  expect(ambiguous.status).toBe(400);
+  expect(ambiguous.json.error.code).toBe("BOARD_AMBIGUOUS");
+  expect([...ambiguous.json.boards].sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+    [pick(first), pick(second)].sort((a, b) => a.id.localeCompare(b.id)),
+  );
+
+  store.grantProject(admin.me.memberId, member.me.memberId, first.id);
+  const partial = await post(appBase, member, { topic: "重名但只见一个", projectNumber: "P0111", board: "alpha" });
+  expect(partial.status).toBe(400);
+  expect(partial.json.error.code).toBe("BOARD_AMBIGUOUS");
+  expect(partial.json.boards).toEqual([pick(first)]);
+
+  const hidden = await post(appBase, member, { topic: "不可见 id", projectNumber: "P0112", board: second.id });
+  expect(hidden.status).toBe(403);
+  expect(hidden.json.error.code).toBe("FORBIDDEN");
+  for (const b of Object.values(boards)) expect(facts(b.board)).toHaveLength(0);
+
+  const chosen = await post(appBase, admin, { topic: "用 id 区分", projectNumber: "P0113", board: second.id });
+  expect(chosen.status).toBe(201);
+  expect(facts(boards.second!.board)).toHaveLength(1);
+  expect(facts(boards.alpha!.board)).toHaveLength(0);
+  expect(facts(boards.beta!.board)).toHaveLength(0);
+});
+
+test("G6: member who sees no boards gets 403 FORBIDDEN", async () => {
+  for (const names of [["alpha"], ["alpha", "beta"]]) {
+    const { dir, boards, appBase, member } = await setup(names);
+    const alpha = discover(dir, "").find((e) => e.project === "alpha")!;
+    for (const target of [{}, { board: null }, { board: "alpha" }, { board: alpha.id }]) {
+      const res = await post(appBase, member, { topic: "看不到白板", projectNumber: "P0120", ...target });
+      expect(res.status).toBe(403);
+      expect(res.json.error.code).toBe("FORBIDDEN");
+      expect(res.json.boards).toBeUndefined();
+    }
+    for (const b of Object.values(boards)) expect(facts(b.board)).toHaveLength(0);
+  }
+});
+
+test("G6: TARGET_BOARD_REQUIRED lists only the boards visible to the member", async () => {
+  const { dir, boards, store, appBase, admin, member } = await setup(["alpha", "beta", "gamma"]);
+  const entries = discover(dir, "");
+  const visible = entries.filter((e) => e.project !== "gamma");
+  for (const e of visible) store.grantProject(admin.me.memberId, member.me.memberId, e.id);
+
+  const res = await post(appBase, member, { topic: "多个可见白板", projectNumber: "P0130" });
+  expect(res.status).toBe(400);
+  expect(res.json.error.code).toBe("TARGET_BOARD_REQUIRED");
+  const sort = (xs: { id: string }[]) => [...xs].sort((a, b) => a.id.localeCompare(b.id));
+  expect(sort(res.json.boards)).toEqual(
+    sort(visible.map(({ id, project, label }) => ({ id, project, label }))),
+  );
+  for (const b of Object.values(boards)) expect(facts(b.board)).toHaveLength(0);
+});
+
+test("G6: invalid board values return 400 INVALID_PROJECT", async () => {
+  const { boards, appBase, admin } = await setup(["alpha"]);
+  for (const board of ["", "   ", 1, false, [], {}]) {
+    const res = await post(appBase, admin, { topic: "无效字段", projectNumber: "P0140", board });
+    expect(res.status).toBe(400);
+    expect(res.json.error.code).toBe("INVALID_PROJECT");
+  }
+  expect(facts(boards.alpha!.board)).toHaveLength(0);
 });

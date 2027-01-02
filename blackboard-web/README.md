@@ -27,6 +27,40 @@ bun start
 - 适用于当前单机 MVP。每次读取完整项目快照，白板库、目标库和日志之间没有统一事务。大规模历史数据应增加分页和增量索引。没有提供人工发布、审批、控制 Agent 或导出执行功能。
 
 
+## API：POST /api/projects
+
+已登录的人类成员用此接口发布 `#新项目#`。请求需带会话 Cookie `nb_session`，并满足同源校验；`X-CSRF-Token` 使用 `GET /api/me` 返回的 CSRF token。`Content-Type` 为 `application/json`。
+
+| 字段 | 说明 |
+|---|---|
+| `topic` | 必填，项目主题，1–40 个字符，不能包含 `#`、`:`、控制字符或格式字符 |
+| `projectNumber` | 必填，项目编号，`P` 加至少 4 位数字，例如 `P0001` |
+| `board` | 可选字符串，指定目标白板。可以是目标白板的项目名，也可以是白板 id。去掉首尾空白后先匹配 id，再匹配项目名。省略或为 `null` 时视为未指定 |
+
+选择规则：
+
+- 指定 `board` 时，目标必须是当前成员有权查看的白板。
+- 未指定时，只按当前成员能看到的白板计数。可见白板只有一个时写入该白板；有多个时返回 400 `TARGET_BOARD_REQUIRED`，网页此时显示目标白板下拉框。管理员能看到全部白板，普通成员能看到被授权的白板。
+- 系统中完全没有白板且未指定 `board` 时，项目只登记记录，不写入白板事实。
+
+成功时，新建返回 201；相同项目编号和相同主题的重复请求返回 200，不再写入。响应为 `{ project: { id, projectNumber, topic, createdAt, createdBy }, created }`。
+
+错误响应为 `{"error":{"code":"...","message":"..."}}`，部分错误另带顶层字段。`boards` 列表中的每一项为 `{ id, project, label }`。
+
+| 状态码 | 错误码 | 触发条件 | 附加返回内容 |
+|---|---|---|---|
+| 400 | `INVALID_PROJECT` | 请求不是 JSON、JSON 解析失败、`board` 不是非空字符串（`null` 除外），或 `topic`、`projectNumber` 无效 | 无 |
+| 400 | `TARGET_BOARD_REQUIRED` | 未指定 `board`，且当前成员能看到多个白板 | 顶层 `boards`：当前成员可见的全部白板 |
+| 400 | `BOARD_NOT_FOUND` | 指定的 `board` 既不匹配任何白板 id，也不匹配任何项目名 | 无 |
+| 400 | `BOARD_AMBIGUOUS` | 指定的项目名对应多个白板；应改用白板 id | 顶层 `boards`：同名白板中当前成员可见的部分，可能为空 |
+| 401 | `UNAUTHENTICATED` | 未登录或会话无效 | 顶层 `loginUrl`：`"/auth/login"` |
+| 403 | `FORBIDDEN` | 指定的白板对当前成员不可见；或未指定 `board`、系统中有白板但当前成员一个都看不到；或发布者不是启用状态的已登记人类成员 | 无 |
+| 403 | `CSRF_REJECTED` | Origin 或同源校验失败，或缺少、传入错误的 CSRF token | 无 |
+| 403 | `MEMBER_DISABLED` | 账号已停用 | 无 |
+| 409 | `PROJECT_NUMBER_CONFLICT` | 同一项目编号已被另一个主题使用 | 顶层 `existing`：`{ projectNumber, topic }` |
+
+另有两种请求会被拒绝并返回空响应体：Host 不在允许范围内，或服务处于未配置认证的只读旧模式，均为 403。跨站请求（`sec-fetch-site: cross-site`）以及缺少 `Origin` 的写请求也会返回 403 `CSRF_REJECTED`。未映射的异常由 Bun 返回 500，没有本接口定义的错误码。
+
 ## 界面语言
 
 在侧栏底部选择简体中文、English 或日本語。首次打开默认使用 English，选择保存在浏览器的 `blackboard.locale` 中。切换无需刷新，不翻译白板正文、作者名、交付物、审计原文或代码。日期使用浏览器本地时区。
