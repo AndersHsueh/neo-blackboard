@@ -526,8 +526,14 @@ export function defaultTier(fact: TierFact): Tier {
   }
   if (workType.test(fact.type)) return "work";
   if (fact.topic === "room") return "discussion";
-  // Replies of a discussion type are discussion on every topic; top-level events elsewhere remain work.
-  if (Array.isArray(fact.parents) && fact.parents.length > 0) return "discussion";
+  // Non-room replies and agent outputs are discussion only for discussion-class types.
+  // Custom and unknown types stay work, including agent outputs that carry parents.
+  if (
+    Array.isArray(fact.parents) &&
+    fact.parents.length > 0 &&
+    /^(discussion|note)([._-]|$)/i.test(fact.type)
+  )
+    return "discussion";
   return "work";
 }
 

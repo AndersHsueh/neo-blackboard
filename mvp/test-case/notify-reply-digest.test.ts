@@ -265,3 +265,39 @@ for (const topic of ["delivery", "room"]) {
     ).toHaveLength(1);
   });
 }
+
+test("non-room agent output with parents and a custom type is still delivered as work", () => {
+  const { board, jobsFor } = setup();
+  board.subscribe({
+    agent: "listener",
+    name: "custom",
+    all: [{ topic: "delivery", type: "totals.ready", from: "worker" }],
+  });
+  const task = board.publish(
+    "host",
+    { topic: "delivery", type: "task", summary: "自定义结果" },
+    "custom-task",
+    undefined,
+    "g",
+  );
+  board.dispatch();
+  const job = board.claim("worker");
+  expect(job).not.toBeNull();
+  expect(job!.inputs[0]!.id).toBe(task.id);
+  expect(board.complete(job!, { topic: "delivery", type: "totals.ready", summary: "自定义类型结果" })).toBeTrue();
+  const stored = board
+    .storeHandle()
+    .one<{ fact: string }>(
+      "SELECT fact FROM events WHERE project='p' AND request=?",
+      "job:" + job!.id,
+    )!;
+  const fact = JSON.parse(stored.fact);
+  expect(fact.parents).toEqual([task.id]);
+  expect(fact.type).toBe("totals.ready");
+  expect(notify.defaultTier(fact)).toBe("work");
+  board.dispatch();
+  const jobs = jobsFor(fact.id);
+  expect(jobs).toHaveLength(1);
+  expect(jobs[0]!.agent).toBe("listener");
+  expect(jobs[0]!.dedup).toBe("event:" + fact.id);
+});
