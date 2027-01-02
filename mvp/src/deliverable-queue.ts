@@ -5,6 +5,7 @@ import type { Board } from "./board";
 import {
   createDeliverableHandler,
   getDeliverableReviewFailure,
+  recordReviewResolutionError,
   inspectPendingDeliverable,
   isReviewCallbackError,
   registerDeliverableReportingHandler,
@@ -253,9 +254,10 @@ export class DeliverableQueue {
         config.review?.timeoutMs,
         this.options.host,
       );
-    } catch (err) {
-      callbackReportingError = err;
-      if (!isReviewCallbackError(getDeliverableReviewFailure(ctx))) throw err;
+    } catch {
+      callbackReportingError = new Error("resolveDeliverableReviews failed");
+      // A resolver exception on retry is also a review error and consumes that retry.
+      recordReviewResolutionError(ctx, this.options.host);
     }
 
     if (!this.available(entry)) {

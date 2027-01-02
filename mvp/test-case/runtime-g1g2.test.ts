@@ -24,7 +24,7 @@ import {
   type ModelStandin,
 } from "../src/model-standin";
 import { defaultTier } from "../src/notify";
-import { computeDeliverableHash, createDeliverableHandler } from "../src/deliverable";
+import { computeDeliverableHash, createDeliverableHandler, getDeliverableReviewFailure } from "../src/deliverable";
 import { Runtime } from "../src/runtime";
 import {
   loadRuntimeConfig,
@@ -1645,3 +1645,141 @@ test("#33 runtime config review.timeoutMs defaults to 5000 and rejects invalid v
     expect(() => normalizeRuntimeConfig({ ...cfg, review })).toThrow();
   }
 });
+
+for (const second of ["success", "failure"] as const) {
+  test("#33 resolver exception hands the blocked delivery to the internal queue once and retries once (" + second + ")", async () => {
+    let handoffs: DeliverableContext[] = [];
+    let resolverExceptions = 0;
+    await withReviewFixture(
+      (ctx, attempt) => {
+        if (ctx.agent !== "maker1") return approveReview(ctx);
+        if (attempt === 1 || second === "failure") {
+          const review = approveReview(ctx)[0]!;
+          Object.defineProperty(review, "reviewer", {
+            get() {
+              resolverExceptions++;
+              throw new Error(reviewSecret);
+            },
+          });
+          return [review];
+        }
+        return approveReview(ctx);
+      },
+      async (f) => {
+        // Count calls into the host's existing queue and its deployment handler.
+        const internal = f.host as unknown as {
+          deliveryQueue: {
+            options: { handler: import("../src/runtime-config").DeliverableHandler };
+            pendingCount(): number;
+          };
+        };
+        const queue = internal.deliveryQueue;
+        const original = queue.options.handler;
+        queue.options.handler = async (ctx) => {
+          if (ctx.agent === "maker1") {
+            handoffs.push(ctx);
+          }
+          await original(ctx);
+        };
+
+        f.publish("first");
+        await waitFor(() =>
+          f.board.history().filter((e) => e.topic === "reports" && e.type === "result").length >= 2,
+        );
+        expect(resolverExceptions).toBe(1);
+        expect(handoffs).toHaveLength(1);
+        expect(getDeliverableReviewFailure(handoffs[0]!)?.code).toBe("REVIEW_CALLBACK_ERROR");
+        expect(handoffs[0]!.reviews).toBeUndefined();
+        expect(f.deployed.filter((d) => d.agent === "maker1")).toHaveLength(0);
+        expect(existsSync(join(f.dir, "deployed", "index.html"))
+          ? readFileSync(join(f.dir, "deployed", "index.html"), "utf8")
+          : "").not.toContain("maker1-1");
+        expect(f.audits()).toHaveLength(1);
+        expect(f.audits()[0]!.agent).toBe("maker1");
+        expect(f.alerts()).toHaveLength(1);
+        expect(defaultTier(f.alerts()[0]!)).toBe("critical");
+        expect(queue.pendingCount()).toBe(1);
+        await Bun.sleep(80);
+        expect(f.calls["maker1-1"]).toBe(1);
+
+        await f.host.scanDeliverablesNow();
+        expect(f.calls["maker1-1"]).toBe(2);
+        expect(handoffs).toHaveLength(2);
+        if (second === "success") {
+          expect(f.deployed.filter((d) => d.agent === "maker1").map((d) => d.answer)).toEqual(["maker1-1"]);
+          expect(f.audits()).toHaveLength(1);
+        } else {
+          expect(f.deployed.filter((d) => d.agent === "maker1")).toHaveLength(0);
+          expect(f.audits()).toHaveLength(2);
+        }
+        expect(f.alerts()).toHaveLength(1);
+
+        for (let i = 0; i < 3; i++) await f.host.scanDeliverablesNow();
+        expect(f.calls["maker1-1"]).toBe(2);
+        expect(handoffs).toHaveLength(2);
+        expect(f.alerts()).toHaveLength(1);
+        expect(JSON.stringify([f.audits(), f.board.history(), f.logs])).not.toContain(reviewSecret);
+        handoffs = [];
+      },
+    );
+  });
+}
+
+for (const failing of ["audit", "alert"] as const) {
+  test("#33 resolver exception after partial " + failing + " reporting completes one audit and alert and hands off once", async () => {
+    await withReviewFixture(
+      (ctx, attempt) => {
+        if (ctx.agent === "maker1" && attempt === 1) throw new Error(reviewSecret);
+        return approveReview(ctx);
+      },
+      async (f) => {
+        const hostBoard = f.host.boardHandle();
+        let injectedFailures = 0;
+        const store = hostBoard.storeHandle();
+        const originalRecord = store.record.bind(store);
+        const originalPublish = hostBoard.publish.bind(hostBoard);
+        if (failing === "audit") {
+          store.record = (...args: Parameters<typeof store.record>) => {
+            if (args[0] === "review_error" && injectedFailures === 0) {
+              injectedFailures++;
+              throw new Error(reviewSecret);
+            }
+            return originalRecord(...args);
+          };
+        } else {
+          hostBoard.publish = (...args: Parameters<typeof hostBoard.publish>) => {
+            if (args[1].topic === "alerts" && args[1].type === "urgent.review_error" && injectedFailures === 0) {
+              injectedFailures++;
+              throw new Error(reviewSecret);
+            }
+            return originalPublish(...args);
+          };
+        }
+        try {
+          f.publish("first");
+          await waitFor(() =>
+            f.board.history().filter((e) => e.topic === "reports" && e.type === "result").length >= 2,
+          );
+          expect(injectedFailures).toBe(1);
+          const initial = f.results.filter((r) => r.ctx.agent === "maker1");
+          expect(initial).toHaveLength(1);
+          expect(initial[0]!.ok).toBe(false);
+          expect(f.deployed.filter((d) => d.agent === "maker1")).toHaveLength(0);
+          expect(f.audits()).toHaveLength(1);
+          expect(f.alerts()).toHaveLength(1);
+        } finally {
+          store.record = originalRecord;
+          hostBoard.publish = originalPublish;
+        }
+        await Bun.sleep(80);
+        await f.host.scanDeliverablesNow();
+        await f.host.scanDeliverablesNow();
+        expect(f.calls["maker1-1"]).toBe(2);
+        expect(f.results.filter((r) => r.ctx.agent === "maker1").map((r) => r.ok)).toEqual([false, true]);
+        expect(f.deployed.filter((d) => d.agent === "maker1")).toHaveLength(1);
+        expect(f.audits()).toHaveLength(1);
+        expect(f.alerts()).toHaveLength(1);
+      },
+    );
+  });
+}

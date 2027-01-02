@@ -743,22 +743,30 @@ export function setReviewAlertState(ctx: DeliverableContext, state: ReviewAlertS
   reviewAlertStates.set(ctx, state);
 }
 
+const reviewErrorReports = new WeakMap<object, { audited: boolean; alerted: boolean }>();
+
 function recordReviewError(
   ctx: DeliverableContext,
   publisher: string,
   failure: ReviewFailure,
+  resume = false,
 ): void {
   const store = ctx.board.storeHandle();
-  store.write(() =>
-    store.record(
-      "review_error",
-      ctx.agent,
-      ctx.input.id,
-      JSON.stringify({ code: failure.code, reason: failure.reason, state: "pending" }),
-    ),
-  );
+  const progress = (resume ? reviewErrorReports.get(ctx) : undefined) ?? { audited: false, alerted: false };
+  reviewErrorReports.set(ctx, progress);
+  if (!progress.audited) {
+    store.write(() =>
+      store.record(
+        "review_error",
+        ctx.agent,
+        ctx.input.id,
+        JSON.stringify({ code: failure.code, reason: failure.reason, state: "pending" }),
+      ),
+    );
+    progress.audited = true;
+  }
   const state = reviewAlertStates.get(ctx);
-  if (state?.alerted) return;
+  if (progress.alerted || state?.alerted) return;
   store.write(() => {
     const row = store.one<{ config: string }>(
       "SELECT config FROM agents WHERE project=? AND agent=?",
@@ -793,7 +801,24 @@ function recordReviewError(
     },
     "review-error:" + randomUUID(),
   );
+  progress.alerted = true;
   if (state) state.alerted = true;
+}
+
+/** Convert an unexpected resolver exception into an existing, retryable review error. */
+export function recordReviewResolutionError(ctx: DeliverableContext, publisher = "host"): void {
+  const existing = reviewFailures.get(ctx);
+  const failure: ReviewFailure =
+    existing && (existing.code === "REVIEW_CALLBACK_ERROR" || existing.code === "REVIEW_TIMEOUT")
+      ? existing
+      : { code: "REVIEW_CALLBACK_ERROR", reason: "resolveDeliverableReviews failed" };
+  reviewFailures.set(ctx, failure);
+  delete ctx.reviews;
+  try {
+    recordReviewError(ctx, publisher, failure, true);
+  } catch {
+    // Keep the blocked decision so the context is still handed to the queue once.
+  }
 }
 
 /** Register a host wrapper around the standard deployment handler. */

@@ -4,7 +4,7 @@ import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
-import { getDeliverableReviewFailure, isStandardDeliverableHandler, resolveDeliverableReviews } from "./deliverable";
+import { isStandardDeliverableHandler, recordReviewResolutionError, resolveDeliverableReviews } from "./deliverable";
 import type {
   DeliverableContext,
   DeliverableHandler,
@@ -233,13 +233,9 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
           opts.runtimeConfig.review?.timeoutMs,
           opts.host ?? "host",
         );
-      } catch (err) {
-        // Even if reporting fails, invoke the handler with the blocked decision recorded.
-        await opts.onDeliverable(deliverable);
-        const failure = getDeliverableReviewFailure(deliverable);
-        if (failure?.code !== "REVIEW_CALLBACK_ERROR" && failure?.code !== "REVIEW_TIMEOUT") {
-          throw err;
-        }
+      } catch {
+        // Mark the delivery as a review error before the single handoff below.
+        recordReviewResolutionError(deliverable, opts.host ?? "host");
       }
       await opts.onDeliverable(deliverable);
     }
