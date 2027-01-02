@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../src/board";
+import * as notify from "../src/notify";
 import { ClientRegistry } from "../src/client-auth";
 import { Membership } from "../src/neo/membership";
 import { IdentityStore, identityStorePath } from "../src/identity";
@@ -206,6 +207,65 @@ test("G5: internal manager new-project job is claimed ahead of an earlier work j
       expect(claimed!.inputs[0]!.id).toBe(factId);
       const notified = audits(board).filter((a) => a.agent === "mgr-int");
       expect(notified.map((a) => a.ref)).toEqual(["new-project:" + factId + ":mgr-int"]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    board.close();
+  }
+});
+
+test("G5: internal manager new-project:<factId>:<member> job is critical", async () => {
+  const { dbPath, board } = setup();
+  try {
+    board.subscribe({ agent: "mgr-int", name: "np", all: [{ topic: "room", type: "project.new" }] });
+    board.subscribe({ agent: "mgr-int", name: "tasks", all: [{ topic: "room", type: "task" }] });
+    board.publish("maker1", { topic: "room", type: "task", summary: "先到的工作" }, "work-first");
+    const store = IdentityStore.open(identityStorePath(dbPath), { boardPath: dbPath, adminSubs: ["sub-a"] });
+    try {
+      const human = store.upsertFromOidc({ sub: "sub-a", email: "a@example.com", name: "A" });
+      const created = store.createOrGetNewProject(human, { topic: "hello", projectNumber: "P0200" }, board);
+      const factId = created.project.factId!;
+      const key = "new-project:" + factId + ":mgr-int";
+      board.dispatch();
+
+      const jobs = board
+        .storeHandle()
+        .all<{ dedup: string; state: string }>(
+          "SELECT dedup,state FROM jobs WHERE project=? AND agent=? ORDER BY dedup",
+          "shop",
+          "mgr-int",
+        );
+      expect(jobs.some((j) => j.dedup === key && j.state === "ready")).toBe(true);
+      expect(jobs.some((j) => j.dedup.startsWith("digest:"))).toBe(false);
+
+      const detail = board
+        .storeHandle()
+        .one<{ detail: string }>(
+          "SELECT detail FROM audit_log WHERE project=? AND action='project.new_notified' AND agent=? AND ref=?",
+          "shop",
+          "mgr-int",
+          key,
+        );
+      expect(JSON.parse(detail!.detail)).toEqual({ event: factId, channel: "job", tier: "critical" });
+
+      const before = notify.report(board.storeHandle());
+      expect(before.critical.total).toBe(1);
+      expect(before.critical.undelivered).toBe(1);
+
+      const claimed = board.claim("mgr-int");
+      expect(claimed).not.toBeNull();
+      expect(claimed!.inputs[0]!.id).toBe(factId);
+      const row = board
+        .storeHandle()
+        .one<{ dedup: string }>("SELECT dedup FROM jobs WHERE project=? AND id=?", "shop", claimed!.id);
+      expect(row!.dedup).toBe(key);
+
+      const after = notify.report(board.storeHandle());
+      const delivery = after.deliveries.find((d) => d.job === claimed!.id);
+      expect(delivery?.tier).toBe("critical");
+      expect(after.critical.total).toBe(1);
+      expect(after.critical.delivered).toBe(1);
     } finally {
       store.close();
     }

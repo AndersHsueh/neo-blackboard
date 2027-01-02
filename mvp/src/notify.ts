@@ -805,6 +805,20 @@ export function routeEvent(s: Store, event: Fact, agents: string[]) {
       );
   }
   for (const agent of agents) {
+    // G5 already created the internal manager's critical new-project job for this event.
+    // Do not also fold that same event into a discussion digest.
+    if (
+      event.topic === "room" &&
+      event.type === "project.new" &&
+      qOne(
+        s,
+        "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup=? LIMIT 1",
+        s.project,
+        agent,
+        "new-project:" + event.id + ":" + agent,
+      )
+    )
+      continue;
     if (duplicate) {
       s.record("suppress", agent, event.id, "duplicate");
       continue;
@@ -1084,7 +1098,7 @@ export function report(s: Store): NotifyReport {
   });
   const critical = deliveries.filter((d) => d.tier === "critical");
   const totalCritical = qOne<{ n: number }>(s,
-    "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%'",
+    "SELECT count(*) n FROM jobs WHERE project=? AND (dedup LIKE 'critical:%' OR dedup LIKE 'new-project:%')",
     s.project,
   )!.n;
   const ready = qOne<{ n: number }>(s,
@@ -1102,7 +1116,7 @@ export function report(s: Store): NotifyReport {
       )!.n
     : 0;
   const undelivered = qOne<{ n: number }>(s,
-    "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%' AND state IN ('ready','running')",
+    "SELECT count(*) n FROM jobs WHERE project=? AND (dedup LIKE 'critical:%' OR dedup LIKE 'new-project:%') AND state IN ('ready','running')",
     s.project,
   )!.n;
   return {
@@ -1204,7 +1218,12 @@ export function notifyNewProjectManagers(s: Store, event: Fact): void {
       Date.now(),
     );
     if (inserted) {
-      s.record("project.new_notified", agent, key, JSON.stringify({ event: event.id, channel: "job" }));
+      s.record(
+        "project.new_notified",
+        agent,
+        key,
+        JSON.stringify({ event: event.id, channel: "job", tier: "critical" }),
+      );
     }
   }
 }
