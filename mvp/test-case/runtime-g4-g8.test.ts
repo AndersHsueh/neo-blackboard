@@ -2188,18 +2188,19 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
 
       const recordFile = join(dir, "entry-records.jsonl");
       const preload = join(dir, "preload.ts");
-      // Preserve both deployment hooks supplied by the CLI; replace only the worker.
+      // Preserve CLI deployment hooks and create the CLI's sandboxed actor; control only test turns.
       writeFileSync(preload, [
         'import { mock } from "bun:test";',
         'import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";',
         'import { join } from "node:path";',
         'const hostPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/exec-host.ts")) + ';',
         'const mod = await import(hostPath);',
+        'const actorModule = await import(' + JSON.stringify(resolve(import.meta.dir, "../src/neo/actor.ts")) + ');',
         'const record = (value: unknown) => appendFileSync(' + JSON.stringify(recordFile) + ', JSON.stringify(value) + String.fromCharCode(10));',
         'const Original = mod.ExecHost;',
         'class TestHost extends Original {',
         '  constructor(options: any) {',
-        '    record({ event: "constructed", provider: typeof options.getDeliverableReviews, cliOnDeliverable: typeof options.onDeliverable });',
+        '    record({ event: "constructed", provider: typeof options.getDeliverableReviews, cliOnDeliverable: typeof options.onDeliverable, cliActorFactory: typeof options.actorFactory });',
         '    const provider = options.getDeliverableReviews;',
         '    super({',
         '      ...options,',
@@ -2209,7 +2210,11 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
         '        record({ event: "reviews", reviews: reviews ?? null });',
         '        return reviews;',
         '      } : undefined,',
-        '      actorFactory: (ctx: any) => ({',
+        '      actorFactory: (ctx: any) => {',
+        '        if (typeof options.actorFactory !== "function") throw Error("CLI did not inject a sandboxed actorFactory");',
+        '        const actual = options.actorFactory(ctx);',
+        '        record({ event: "actor", sandboxed: actual instanceof actorModule.NeoActor });',
+        '        return {',
         '        async send() {',
         '          writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>");',
         '          const permit = ' + JSON.stringify(join(dir, "permit")) + ';',
@@ -2217,8 +2222,9 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
         '          rmSync(permit);',
         '          return "done";',
         '        },',
-        '        close() {},',
-        '      }),',
+        '        close() { return actual.close(); },',
+        '        };',
+        '      },',
         '    });',
         '  }',
         '}',
@@ -2285,6 +2291,8 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
       expect(records()[0]?.event).toBe("constructed");
       expect(records()[0]?.provider).toBe("function");
       expect(records()[0]?.cliOnDeliverable).toBe("function");
+      expect(records()[0]?.cliActorFactory).toBe("function");
+      expect(records().some((r) => r.event === "actor" && r.sandboxed)).toBe(true);
       expect(records().some((r) => r.event === "reviews" && r.reviews === null)).toBe(true);
       expect(reports("blocked").some((f) => f.summary.includes("REVIEW_PENDING"))).toBe(true);
       expect(existsSync(siteDir)).toBe(false);
@@ -2453,7 +2461,12 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
       deliverableHash: computeDeliverableHash(ctx.workspaceDir, ctx.deploy?.allowedFiles),
     }];
 
-    const startCli = (missing?: "review" | "deploy" | "both", noDeploy = false) => {
+    const sandboxRecordFile = join(dir, "sandbox-records.jsonl");
+    const startCli = (
+      missing?: "review" | "deploy" | "both",
+      noDeploy = false,
+      sandboxTest?: { bwrap: string },
+    ) => {
       if (noDeploy) {
         const { deploy: _deploy, ...rest } = rawConfig;
         writeFileSync(configFile, JSON.stringify(rest), { mode: 0o600 });
@@ -2470,14 +2483,44 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
         'const Original = hostModule.ExecHost;',
         'class TestHost extends Original {',
         ' constructor(options: any) {',
-        '  super({ ...options, scanMs: 30, actorFactory: (ctx: any) => ({',
-        '   async send() { writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>"); return "done"; },',
-        '   close() {},',
-        '  }) });',
+        ...(sandboxTest
+          ? ['  super({ ...options, scanMs: 30 });']
+          : [
+              '  if (typeof options.actorFactory !== "function") throw Error("CLI did not inject a sandboxed actorFactory");',
+              '  super({ ...options, scanMs: 30, actorFactory: (ctx: any) => {',
+              '   const actual = options.actorFactory(ctx);',
+              '   return {',
+              '   async send() { writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>"); return "done"; },',
+              '   close() { return actual.close(); },',
+              '   };',
+              '  } });',
+            ]),
         ' }',
         '}',
         'mock.module(hostPath, () => ({ ...hostModule, ExecHost: TestHost }));',
       ];
+      if (sandboxTest) {
+        lines.push(
+          'const actorPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/neo/actor.ts")) + ';',
+          'const actorModule = { ...(await import(actorPath)) };',
+          'const { appendFileSync: appendSandbox } = await import("node:fs");',
+          'const sandboxRecord = (v: any) => appendSandbox(' + JSON.stringify(sandboxRecordFile) + ', JSON.stringify(v) + String.fromCharCode(10));',
+          'const OriginalActor = actorModule.NeoActor;',
+          'class ObservedActor extends OriginalActor {',
+          ' constructor(opts: any) {',
+          '  sandboxRecord({ event: "actor", sandbox: opts.sandbox ?? null, workspaceDir: opts.workspaceDir ?? null, toolTier: opts.toolTier ?? null });',
+          '  super(opts);',
+          ' }',
+          '}',
+          'mock.module(actorPath, () => ({ ...actorModule, NeoActor: ObservedActor,',
+          ' createSandboxedActorFactory: (sandbox: any) => {',
+          '  sandboxRecord({ event: "factory", sandbox });',
+          '  const factory = actorModule.createSandboxedActorFactory(sandbox);',
+          '  return (ctx: any) => { sandboxRecord({ event: "factory-call", agent: ctx.agent }); return factory(ctx); };',
+          ' },',
+          '}));',
+        );
+      }
       if (missing) {
         lines.push(
           'mock.module(deliveryPath, () => ({ ...deliveryModule,' +
@@ -2493,6 +2536,7 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
         "--db", dbPath, "--project", project, "--host", "host",
         "--mode", "resident", "--actor-root", join(dir, "actors"),
         "--runtime-config", configFile,
+        ...(sandboxTest ? ["--bwrap", sandboxTest.bwrap] : []),
       ], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       child = p;
       const collect = async (stream: ReadableStream<Uint8Array>) => {
@@ -2524,6 +2568,9 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
       dir, board, dbPath, project, siteDir, configFile, rawConfig, config, logs, results,
       workspace, currentHash, reports, alerts, waitFor, startHost, task, approve,
       approvalFor, startCli, cleanup,
+      sandboxRecords: (): any[] => existsSync(sandboxRecordFile)
+        ? readFileSync(sandboxRecordFile, "utf8").trim().split(String.fromCharCode(10)).filter(Boolean).map((line) => JSON.parse(line))
+        : [],
       output: () => output,
       stopHost: async () => { if (host) await host.stop(); host = undefined; },
     };
@@ -2792,6 +2839,120 @@ describe("G4: TL0 decision on review errors, CLI deployment, and allowedFiles", 
     expect(await missing.exited).toBe(1);
     expect(await new Response(missing.stderr).text()).toContain("--host");
   });
+
+
+  test("40. CLI refuses to start when bwrap is missing and neither creates NeoActor nor starts the host", async () => {
+    for (const canAlert of [true, false]) {
+      await using(["maker"], async (f) => {
+        if (!canAlert) {
+          const store = f.board.storeHandle();
+          store.write(() => {
+            const row = store.one<{ config: string }>(
+              "SELECT config FROM agents WHERE project=? AND agent=?",
+              f.project,
+              "host",
+            )!;
+            const grant = JSON.parse(row.config);
+            grant.publish = grant.publish.filter((topic: string) => topic !== "alerts");
+            store.run(
+              "UPDATE agents SET config=? WHERE project=? AND agent=?",
+              JSON.stringify(grant),
+              f.project,
+              "host",
+            );
+          });
+        }
+        const p = f.startCli(undefined, false, { bwrap: join(f.dir, "missing-bwrap") });
+        expect(await Promise.race([p.exited, Bun.sleep(8000).then(() => "timeout")])).toBe(1);
+        await f.waitFor(() => f.output().includes("SANDBOX_BWRAP_NOT_FOUND"));
+        expect(f.output()).toContain("拒绝启动");
+        expect(f.output()).not.toContain('"event":"started"');
+        expect(f.sandboxRecords()).toEqual([]);
+        expect(
+          f.board.audit().some(
+            (e) => e.action === "runtime.sandbox_unavailable" && String(e.detail).includes("SANDBOX_BWRAP_NOT_FOUND"),
+          ),
+        ).toBe(true);
+        const alerts = f.board.history().filter((e) => e.topic === "alerts" && e.type === "urgent.sandbox");
+        expect(alerts).toHaveLength(canAlert ? 1 : 0);
+        if (canAlert) expect(defaultTier(alerts[0]!)).toBe("critical");
+      });
+    }
+  }, 30_000);
+
+  test("41. CLI refuses to start when bwrap cannot create user namespaces", async () => {
+    await using(["maker"], async (f) => {
+      const fake = join(f.dir, "broken-bwrap");
+      writeFileSync(
+        fake,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then echo "bubblewrap 0.12.0"; exit 0; fi',
+          'echo "bwrap: setting up uid map: Permission denied" >&2',
+          "exit 1",
+          "",
+        ].join(String.fromCharCode(10)),
+        { mode: 0o755 },
+      );
+      const p = f.startCli(undefined, false, { bwrap: fake });
+      expect(await Promise.race([p.exited, Bun.sleep(8000).then(() => "timeout")])).toBe(1);
+      await f.waitFor(() => f.output().includes("SANDBOX_UNAVAILABLE"));
+      expect(f.output()).toContain("Permission denied");
+      expect(f.output()).not.toContain('"event":"started"');
+      expect(f.sandboxRecords()).toEqual([]);
+      const alerts = f.board.history().filter((e) => e.topic === "alerts" && e.type === "urgent.sandbox");
+      expect(alerts).toHaveLength(1);
+      expect(defaultTier(alerts[0]!)).toBe("critical");
+      expect(
+        f.board.audit().some(
+          (e) => e.action === "runtime.sandbox_unavailable" && String(e.detail).includes("SANDBOX_UNAVAILABLE"),
+        ),
+      ).toBe(true);
+    });
+  }, 30_000);
+
+  test("42. CLI starts with available bwrap and launches employees through the sandboxed actor factory", async () => {
+    await using(["maker"], async (f) => {
+      const real = probeBwrapSandbox();
+      expect(real.available).toBe(true);
+      if (!real.available) throw Error(real.reason);
+      const wrapper = join(f.dir, "observed-bwrap");
+      const calls = join(f.dir, "bwrap-calls");
+      const quote = (value: string) => "'" + value + "'";
+      // Paths are generated test paths under the repository and contain no shell quotes.
+      writeFileSync(
+        wrapper,
+        [
+          "#!/bin/sh",
+          'printf "%s\\n" "$*" >> ' + quote(calls),
+          "exec " + quote(real.bwrapPath) + ' "$@"',
+          "",
+        ].join(String.fromCharCode(10)),
+        { mode: 0o755 },
+      );
+      f.startCli(undefined, false, { bwrap: wrapper });
+      await f.waitFor(() => f.output().includes('"event":"started"'));
+      await f.waitFor(() => f.sandboxRecords().some((r) => r.event === "actor"));
+
+      const records = f.sandboxRecords();
+      expect(records.some((r) => r.event === "factory" && r.sandbox?.bwrapPath === wrapper)).toBe(true);
+      expect(records.some((r) => r.event === "factory-call" && r.agent === "maker")).toBe(true);
+      const actors = records.filter((r) => r.event === "actor");
+      expect(actors.length).toBeGreaterThan(0);
+      for (const actor of actors) {
+        expect(actor.sandbox).toEqual({ bwrapPath: wrapper });
+        expect(actor.workspaceDir).toBe(f.workspace());
+        expect(actor.toolTier).toBe("workspace");
+      }
+
+      f.task();
+      await f.waitFor(() => existsSync(calls) && readFileSync(calls, "utf8").includes("worker.ts"));
+      const invocations = readFileSync(calls, "utf8");
+      expect(invocations).toContain("--unshare-all");
+      expect(invocations).toContain("--setenv BOARD_WORKSPACE_DIR " + f.workspace());
+      expect(invocations).toContain("--bind " + f.workspace() + " " + f.workspace());
+    });
+  }, 30_000);
 
   test("39. exported queue submits deliveries, resolves reviews, and retries through the public entry", async () => {
     await using(["maker", "maker2"], async (f) => {
