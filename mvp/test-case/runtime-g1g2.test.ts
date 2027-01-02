@@ -27,6 +27,7 @@ import { defaultTier } from "../src/notify";
 import { Runtime } from "../src/runtime";
 import {
   loadRuntimeConfig,
+  DEFAULT_REVIEW_TIMEOUT_MS,
   normalizeRuntimeConfig,
   validateRuntimeSettingsDir,
   type DeliverableContext,
@@ -1397,3 +1398,342 @@ test("#33 DeliverableContext forwards host-injected reviews and leaves absent re
   const empty = await collectExtensionDeliverable(() => []);
   expect(empty.reviews).toEqual([]);
 }, 30_000);
+
+async function withReviewFixture(
+  behavior: (
+    ctx: Readonly<Omit<DeliverableContext, "reviews">>,
+    attempt: number,
+  ) =>
+    DeliverableReview[] | undefined | Promise<DeliverableReview[] | undefined>,
+  run: (f: {
+    host: ExecHost;
+    board: Board;
+    dir: string;
+    calls: Record<string, number>;
+    deployed: DeliverableContext[];
+    workerCalls: Record<string, number>;
+    logs: Record<string, unknown>[];
+    publish: (name: string) => void;
+    audits: () => {
+      action: string;
+      agent: string;
+      ref: string;
+      detail: string;
+    }[];
+    alerts: () => ReturnType<Board["history"]>;
+  }) => Promise<void>,
+  options: { timeoutMs?: number; agentScanMs?: number } = { timeoutMs: 300 },
+): Promise<void> {
+  const { dir, cfg } = securityConfigFixture();
+  const dbPath = makeMigratedBoard(dir, "demo");
+  const board = new Board(dbPath, "demo");
+  setupOrg(board, { maker: "Maker", maker2: "Maker2" });
+  board.register({
+    agent: "boss",
+    read: ["room", "reports", "alerts"],
+    publish: ["room", "reports", "alerts"],
+  });
+  for (const agent of ["maker1", "maker2"]) {
+    board.register({
+      agent,
+      read: ["room", "reports"],
+      publish: ["room", "reports"],
+    });
+    appointRole(board, agent === "maker1" ? "maker" : "maker2", agent);
+  }
+  const deployDir = join(dir, "deployed");
+  mkdirSync(deployDir, { mode: 0o700 });
+  const runtimeConfig = normalizeRuntimeConfig({
+    ...cfg,
+    deploy: { dir: deployDir, allowedFiles: ["index.txt"], maxBytes: 100 },
+    ...(options.timeoutMs === undefined
+      ? {}
+      : { review: { timeoutMs: options.timeoutMs } }),
+  });
+  runtimeConfig.roles.maker2 = { ...runtimeConfig.roles.maker! };
+  runtimeConfig.limits = {
+    ...runtimeConfig.limits,
+    scanIntervalMs: options.agentScanMs ?? 60_000,
+  };
+  const calls: Record<string, number> = {};
+  const workerCalls: Record<string, number> = {};
+  const deployed: DeliverableContext[] = [];
+  const logs: Record<string, unknown>[] = [];
+  const host = new ExecHost({
+    dbPath,
+    project: "demo",
+    host: "boss",
+    actorRoot: join(dir, "actors"),
+    mode: "resident",
+    scanMs: 30,
+    runtimeConfig,
+    log: (entry) => logs.push(entry),
+    actorFactory: (info): RuntimeActorLike => ({
+      async send() {
+        workerCalls[info.agent] = (workerCalls[info.agent] ?? 0) + 1;
+        return info.agent + "-" + workerCalls[info.agent];
+      },
+      close() {},
+    }),
+    getDeliverableReviews: (ctx) => {
+      calls[ctx.answer] = (calls[ctx.answer] ?? 0) + 1;
+      return behavior(ctx, calls[ctx.answer]!);
+    },
+    onDeliverable: (ctx) => {
+      writeFileSync(join(ctx.deploy!.dir, ctx.answer), ctx.answer);
+      deployed.push(ctx);
+    },
+  });
+  let n = 0;
+  try {
+    host.start();
+    await waitFor(
+      () =>
+        host.registeredDynamicAgents().includes("maker1") &&
+        host.registeredDynamicAgents().includes("maker2"),
+    );
+    await run({
+      host,
+      board,
+      dir,
+      calls,
+      deployed,
+      workerCalls,
+      logs,
+      publish: (name) => {
+        board.publish(
+          "boss",
+          { topic: "room", type: "task", summary: name },
+          "review-task-" + ++n,
+        );
+      },
+      audits: () =>
+        board
+          .storeHandle()
+          .all(
+            "SELECT action, agent, ref, detail FROM audit_log WHERE project='demo' AND action IN ('review_error','runtime.deliverable_review_retried','runtime.deliverable_error')",
+          ),
+      alerts: () =>
+        board
+          .history()
+          .filter(
+            (e) => e.topic === "alerts" && e.type === "urgent.review_error",
+          ),
+    });
+  } finally {
+    await host.stop();
+    board.close();
+  }
+}
+
+const reviewSecret = "callback-private-content-do-not-record";
+
+for (const mode of ["throw", "reject", "timeout"] as const) {
+  test(
+    "#33 review callback " +
+      mode +
+      " blocks only its delivery, audits and alerts without interrupting other work",
+    async () => {
+      let releaseLate: ((reviews: DeliverableReview[]) => void) | undefined;
+      await withReviewFixture(
+        (ctx, attempt) => {
+          if (ctx.answer !== "maker1-1" || attempt > 1) {
+            return [{ verdict: "pass", reviewer: "boss", at: Date.now() }];
+          }
+          const err = new Error(reviewSecret);
+          err.name = reviewSecret;
+          if (mode === "throw") throw err;
+          if (mode === "reject") return Promise.reject(err);
+          return new Promise<DeliverableReview[]>((resolveLate) => {
+            releaseLate = resolveLate;
+          });
+        },
+        async (f) => {
+          f.publish("first");
+          await waitFor(
+            () => f.audits().length === 1 && f.deployed.length === 1,
+          );
+          expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(false);
+          expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
+          const first = f.audits()[0]!;
+          expect(first.action).toBe("review_error");
+          expect(first.agent).toBe("maker1");
+          expect(JSON.parse(first.detail)).toMatchObject({
+            attempt: 1,
+            status: "retry_pending",
+            error: mode === "timeout" ? "timeout" : "error",
+          });
+          expect(f.alerts()).toHaveLength(1);
+          expect(defaultTier(f.alerts()[0]!)).toBe("critical");
+
+          releaseLate?.([
+            { verdict: "pass", reviewer: "late", at: Date.now() },
+          ]);
+          await Bun.sleep(80);
+          expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
+          expect(f.calls["maker1-1"]).toBe(1);
+
+          // Both employees continue to process later tasks before the retry scan.
+          f.publish("second");
+          await waitFor(() => f.deployed.length === 3);
+          expect(f.deployed.map((d) => d.answer).sort()).toEqual([
+            "maker1-2",
+            "maker2-1",
+            "maker2-2",
+          ]);
+
+          f.host.scanAgentsNow();
+          f.host.scanAgentsNow();
+          await waitFor(() => f.deployed.length === 4);
+          const retried = f.deployed.find((d) => d.answer === "maker1-1")!;
+          expect(retried.reviews?.[0]?.reviewer).toBe("boss");
+          expect(existsSync(join(f.dir, "deployed", "maker1-1"))).toBe(true);
+          expect(f.calls["maker1-1"]).toBe(2);
+          expect(f.workerCalls).toEqual({ maker1: 2, maker2: 2 });
+
+          f.host.scanAgentsNow();
+          await Bun.sleep(80);
+          expect(f.deployed).toHaveLength(4);
+          expect(f.calls["maker1-1"]).toBe(2);
+          expect(f.alerts()).toHaveLength(1);
+          const recorded = JSON.stringify({
+            audits: f.board.storeHandle().all("SELECT * FROM audit_log"),
+            history: f.board.history(),
+            logs: f.logs,
+          });
+          expect(recorded).not.toContain(reviewSecret);
+        },
+      );
+    },
+  );
+}
+
+test("#33 a second review failure keeps only that delivery closed and does not retry again", async () => {
+  await withReviewFixture(
+    (ctx, attempt) => {
+      if (!ctx.answer.endsWith("-1")) return [];
+      const err = new Error(reviewSecret + attempt);
+      if (attempt === 1) throw err;
+      return Promise.reject(err);
+    },
+    async (f) => {
+      f.publish("first");
+      await waitFor(() => f.audits().length === 2);
+      expect(f.deployed).toHaveLength(0);
+      expect(f.alerts()).toHaveLength(2);
+
+      f.host.scanAgentsNow();
+      await waitFor(() => f.audits().length === 4);
+      const final = f.audits().slice(2);
+      for (const a of final) {
+        expect(a.action).toBe("review_error");
+        expect(JSON.parse(a.detail)).toMatchObject({
+          attempt: 2,
+          status: "closed",
+          error: "error",
+        });
+      }
+      for (let i = 0; i < 3; i++) {
+        f.host.scanAgentsNow();
+        await Bun.sleep(40);
+      }
+      expect(f.calls).toEqual({ "maker1-1": 2, "maker2-1": 2 });
+      expect(f.deployed).toHaveLength(0);
+      expect(f.audits()).toHaveLength(4);
+      // One alert per delivery, deduplicated across both failed attempts.
+      expect(f.alerts()).toHaveLength(2);
+      expect(new Set(f.alerts().map((a) => a.summary)).size).toBe(2);
+      expect(JSON.stringify([f.audits(), f.alerts(), f.logs])).not.toContain(
+        reviewSecret,
+      );
+
+      f.publish("later");
+      await waitFor(() => f.deployed.length === 2);
+      expect(f.deployed.map((d) => d.answer).sort()).toEqual([
+        "maker1-2",
+        "maker2-2",
+      ]);
+    },
+  );
+});
+
+test("#33 a hung retry does not block other retries and periodic scanning retries only once", async () => {
+  await withReviewFixture(
+    (ctx, attempt) => {
+      if (ctx.agent === "maker1") {
+        if (attempt === 1) throw new Error(reviewSecret);
+        return new Promise<DeliverableReview[]>(() => {});
+      }
+      if (attempt === 1) return Promise.reject(reviewSecret);
+      return [{ verdict: "pass", reviewer: "boss", at: Date.now() }];
+    },
+    async (f) => {
+      f.publish("first");
+      await waitFor(
+        () =>
+          f.deployed.some((d) => d.answer === "maker2-1") &&
+          f
+            .audits()
+            .some(
+              (a) =>
+                a.agent === "maker1" &&
+                JSON.parse(a.detail).status === "closed",
+            ),
+      );
+      await Bun.sleep(450);
+      expect(f.calls).toEqual({ "maker1-1": 2, "maker2-1": 2 });
+      expect(f.deployed.map((d) => d.answer)).toEqual(["maker2-1"]);
+      expect(f.alerts()).toHaveLength(2);
+      expect(JSON.stringify([f.audits(), f.alerts(), f.logs])).not.toContain(
+        reviewSecret,
+      );
+    },
+    { timeoutMs: 150, agentScanMs: 100 },
+  );
+});
+
+test("#33 runtime config review.timeoutMs defaults to 5000 and rejects invalid values", () => {
+  const { dir, cfg } = securityConfigFixture();
+  const load = (review?: unknown) =>
+    loadRuntimeConfig(
+      writeConfigFile(
+        dir,
+        "runtime.json",
+        review === undefined ? cfg : { ...cfg, review },
+      ),
+    );
+  expect(load().review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS).toBe(5000);
+  expect(load({}).review).toEqual({ timeoutMs: 5000 });
+  expect(load({ timeoutMs: 120 }).review).toEqual({ timeoutMs: 120 });
+  for (const review of [
+    null,
+    [],
+    5,
+    { timeoutMs: 0 },
+    { timeoutMs: -1 },
+    { timeoutMs: 1.5 },
+    { timeoutMs: "5000" },
+    { timeoutMs: null },
+    { timeoutMs: 2_147_483_648 },
+    { unknown: 1 },
+  ]) {
+    expect(() => normalizeRuntimeConfig({ ...cfg, review })).toThrow();
+  }
+});
+
+test("#33 stopping the host discards pending review retries without deploying", async () => {
+  await withReviewFixture(
+    () => {
+      throw new Error(reviewSecret);
+    },
+    async (f) => {
+      f.publish("first");
+      await waitFor(() => f.audits().length === 2);
+      await f.host.stop();
+      f.host.scanAgentsNow();
+      await Bun.sleep(80);
+      expect(f.calls).toEqual({ "maker1-1": 1, "maker2-1": 1 });
+      expect(f.deployed).toHaveLength(0);
+    },
+  );
+});

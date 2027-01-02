@@ -42,6 +42,7 @@ import {
 } from "./runtime-config";
 import {
   createRuntimeAgentHandler,
+  DeliverableRetryQueue,
   ensureEmployeeWorkspace,
   ensureRoleSubscriptions,
 } from "./runtime-handler";
@@ -329,6 +330,8 @@ export class ExecHost {
   private readonly actorFactory?: RuntimeActorFactory;
   private readonly onDeliverable?: DeliverableHandler;
   private readonly getDeliverableReviews?: DeliverableReviewsProvider;
+  private deliverableRetries = new DeliverableRetryQueue();
+  private readonly reviewAlerts = new Set<string>();
   private readonly agentScanMs: number;
   private readonly staticAgents = new Set<string>();
   private readonly dynamicAgents = new Map<
@@ -1261,6 +1264,40 @@ export class ExecHost {
           onDeliverable: this.onDeliverable,
           getDeliverableReviews: this.getDeliverableReviews,
           onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
+          deliverableRetries: this.deliverableRetries,
+          canRetryDeliverable: () => {
+            const dyn = this.dynamicAgents.get(agent);
+            return (
+              this.running &&
+              dyn !== undefined &&
+              dyn.closeWorker === closeWorker
+            );
+          },
+          onDeliverableReviewAlert: (alert) => {
+            if (this.reviewAlerts.has(alert.key) || this.board !== board)
+              return;
+            const existing = board
+              .history()
+              .some(
+                (f) =>
+                  f.topic === "alerts" &&
+                  f.type === "urgent.review_error" &&
+                  f.summary === alert.summary,
+              );
+            if (!existing) {
+              this.ensureHostAlertsGrant(board);
+              board.publish(
+                this.host,
+                {
+                  topic: "alerts",
+                  type: "urgent.review_error",
+                  summary: alert.summary,
+                },
+                alert.key,
+              );
+            }
+            this.reviewAlerts.add(alert.key);
+          },
         });
         const cfg: ExecAgentConfig = {
           agent,
@@ -1282,6 +1319,7 @@ export class ExecHost {
         this.reportWorkerStartFailure(board, agent, role, err);
       }
     }
+    this.deliverableRetries.retryPending();
   }
 
   /** Start exec-host: validate DB, acquire exec.lock, run startup recovery, and start Runtime. */
@@ -1334,6 +1372,8 @@ export class ExecHost {
       writeHeartbeat();
       this.heartbeatTimer = setInterval(writeHeartbeat, Math.max(100, Math.min(this.scanMs * 2, 2_000)));
       this.heartbeatTimer.unref?.();
+      this.deliverableRetries = new DeliverableRetryQueue();
+      this.reviewAlerts.clear();
       this.running = true;
       this.runtime.start();
       if (this.runtimeConfig) {
@@ -1390,7 +1430,10 @@ export class ExecHost {
     for (const t of this.idleTimers.values()) clearTimeout(t);
     this.idleTimers.clear();
     try {
-      await this.runtime?.stop();
+      await Promise.allSettled([
+        this.runtime?.stop(),
+        this.deliverableRetries.stop(),
+      ]);
     } finally {
       this.runtime = null;
       const closePromises = [...this.agentConfigs.keys()].map((a) => this.closeAgentWorker(a));

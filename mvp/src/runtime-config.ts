@@ -44,6 +44,13 @@ export interface RuntimeDeployConfig {
   expectedText?: string;
 }
 
+export const DEFAULT_REVIEW_TIMEOUT_MS = 5_000;
+
+export interface RuntimeReviewConfig {
+  /** Timeout for each review callback attempt. Defaults to 5000 ms. */
+  timeoutMs?: number;
+}
+
 export interface RuntimeLimitsConfig {
   maxConcurrency?: number;
   workerIdleMs?: number;
@@ -62,6 +69,7 @@ export interface RuntimeConfig {
   deploy?: RuntimeDeployConfig;
   manager?: string;
   limits?: RuntimeLimitsConfig;
+  review?: RuntimeReviewConfig;
 }
 
 /** Minimal actor interface satisfied by NeoActor and injectable by OB4 (G4 sandbox) or tests. */
@@ -135,6 +143,7 @@ const ALLOWED_TOP_KEYS = new Set([
   "deploy",
   "manager",
   "limits",
+  "review",
 ]);
 
 const ALLOWED_ROLE_KEYS = new Set([
@@ -480,6 +489,40 @@ function normalizeDeploy(raw: unknown, baseDir: string): RuntimeDeployConfig {
   return deploy;
 }
 
+export function reviewTimeoutMs(value: unknown): number {
+  if (value === undefined) return DEFAULT_REVIEW_TIMEOUT_MS;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > 2_147_483_647
+  ) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "invalid runtime config review.timeoutMs",
+    );
+  }
+  return value;
+}
+
+function normalizeReview(raw: unknown): RuntimeReviewConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "invalid runtime config review",
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (k !== "timeoutMs")
+      throw new ContractError(
+        "INVALID_CONTRACT",
+        "unknown field in runtime config review",
+      );
+  }
+  return { timeoutMs: reviewTimeoutMs(obj.timeoutMs) };
+}
+
 function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ContractError("INVALID_CONTRACT", "invalid runtime config limits");
@@ -580,6 +623,7 @@ export function normalizeRuntimeConfig(input: unknown, baseDir = process.cwd()):
   if (raw.deploy !== undefined) config.deploy = normalizeDeploy(raw.deploy, baseDir);
   if (raw.manager !== undefined) config.manager = name(nonEmptyString(raw.manager, "manager"));
   if (raw.limits !== undefined) config.limits = normalizeLimits(raw.limits);
+  if (raw.review !== undefined) config.review = normalizeReview(raw.review);
   return config;
 }
 
