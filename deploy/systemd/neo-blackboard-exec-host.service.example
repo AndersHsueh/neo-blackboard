@@ -1,0 +1,38 @@
+# Example systemd unit for neo-blackboard exec-host (G4 hardened template)
+# Copy to /etc/systemd/system/neo-blackboard-exec-host.service and adjust paths/user.
+# UAT site directory example: /home/pi/neo-uat/sites/hello-world/
+[Unit]
+Description=neo-blackboard exec-host (sandboxed worker runtime)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/opt/neo-blackboard/mvp
+ExecStart=/usr/local/bin/bun /opt/neo-blackboard/mvp/exec-host.ts serve \
+  --db /var/lib/neo-blackboard/project/board.sqlite \
+  --project project \
+  --host host \
+  --runtime-config /etc/neo-blackboard/runtime.json
+Restart=on-failure
+RestartSec=3
+
+# Process hardening (G4)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# Only allow writes to project data directory and configured static site parent directory
+# (parent directory is needed for same-filesystem atomic temp-dir rename).
+ReadWritePaths=/var/lib/neo-blackboard/project /home/pi/neo-uat/sites
+
+[Install]
+WantedBy=multi-user.target

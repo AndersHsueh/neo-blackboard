@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import type { RuntimeActorContext, RuntimeActorFactory } from "../runtime-config";
+import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { resolve, join, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
@@ -6,8 +7,10 @@ import type { Board } from "../board";
 import type { Filter, Input, TurnContext } from "../types";
 import type { Reply, Request } from "./wire";
 import { requestRecord, type ModelPolicy } from "../policy";
+import { normalizeToolTier, type ToolTier } from "./workspace-tools";
+import { SandboxError, spawnSandboxedWorker } from "./sandbox";
 
-interface Options {
+export interface NeoActorOptions {
   board: Board;
   agent: string;
   root: string;
@@ -17,6 +20,12 @@ interface Options {
   provider?: string;
   /** Fixed host model policy. Serialized to the worker to constrain its config. */
   policy?: ModelPolicy;
+  /** G4 tool tier ("text" | "workspace"). Defaults to "text". */
+  toolTier?: ToolTier;
+  /** Per-employee workspace directory (required when toolTier === "workspace"). */
+  workspaceDir?: string;
+  /** G4 bwrap sandbox configuration (always enforced; fail-closed if unavailable). */
+  sandbox?: { bwrapPath?: string };
   /** Optional sink for redacted actual worker request parameters. */
   onRequest?: (record: Record<string, unknown>) => void;
   trace?: (event: Reply) => void;
@@ -33,6 +42,7 @@ interface Active {
   model?: string;
 }
 const contextCost = (context: TurnContext) => typeof context.reserveAdvisor === "function";
+const SANDBOX_SAFE_PATH = "/usr/local/bin:/usr/bin:/bin";
 
 // A single resident Neo process. A different committed pointer invalidates in-memory state.
 export class NeoActor {
@@ -40,14 +50,65 @@ export class NeoActor {
   private active?: Active;
   private ready = false;
   private dir: string;
-  constructor(private opts: Options) {
+  private workspaceDir?: string;
+  private toolTier: ToolTier;
+
+  constructor(private opts: NeoActorOptions) {
+    this.toolTier = normalizeToolTier(opts.toolTier);
     const hash = createHash("sha256")
       .update(JSON.stringify([opts.board.project, opts.agent]))
       .digest("hex");
     this.dir = resolve(opts.root, hash);
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.dir = realpathSync(this.dir);
+    if (this.toolTier === "workspace") {
+      if (!opts.workspaceDir) {
+        throw Error("workspaceDir is required when toolTier is workspace");
+      }
+      const wsAbs = resolve(opts.workspaceDir);
+      mkdirSync(wsAbs, { recursive: true, mode: 0o700 });
+      const wst = lstatSync(wsAbs);
+      if (wst.isSymbolicLink() || !wst.isDirectory()) {
+        throw Error("workspaceDir must be a real directory");
+      }
+      this.workspaceDir = realpathSync(wsAbs);
+    }
   }
+
+  private emitSandboxAlert(err: SandboxError) {
+    try {
+      const store = this.opts.board.storeHandle();
+      store.write(() => {
+        store.record(
+          "runtime.sandbox_unavailable",
+          this.opts.agent,
+          err.code,
+          JSON.stringify({ agent: this.opts.agent, code: err.code, reason: err.message }),
+        );
+      });
+      const alertKey = "sandbox-unavailable:" + this.opts.agent + ":" + err.code;
+      if (this.opts.board.noticeOnce(alertKey)) {
+        this.opts.board.publish(
+          "host",
+          {
+            topic: "alerts",
+            type: "urgent.sandbox",
+            summary:
+              "沙箱不可用，拒绝启动 worker (" +
+              this.opts.agent +
+              "): [" +
+              err.code +
+              "] " +
+              err.message,
+          },
+          alertKey,
+        );
+      }
+    } catch {
+      // Best-effort audit & alert; never mask the SandboxError itself.
+    }
+  }
+
   private spawn() {
     const settings = resolve(this.opts.settings ?? join(homedir(), ".neo"));
     const source = resolve(
@@ -57,34 +118,62 @@ export class NeoActor {
     if (!existsSync(join(source, "src", "agent", "loop.ts")))
       throw Error("Set NEO_SOURCE_DIR to the Neo checkout");
     const env: Record<string, string> = {
-      PATH: process.env.PATH ?? "",
+      PATH: SANDBOX_SAFE_PATH,
       HOME: this.dir,
       NEO_ENV_HOME: this.dir,
       NEO_MEMORY_DISABLE: "1",
       NEO_SOURCE_DIR: source,
       BOARD_SETTINGS_DIR: settings,
+      BOARD_TOOL_TIER: this.toolTier,
     };
+    if (this.workspaceDir) {
+      env.BOARD_WORKSPACE_DIR = this.workspaceDir;
+    }
     if (this.opts.policy) {
       env.BOARD_MODEL_POLICY = JSON.stringify(this.opts.policy);
       env.BOARD_PROVIDER = this.opts.policy.provider;
     } else if (this.opts.provider) {
       env.BOARD_PROVIDER = this.opts.provider;
     }
-    const child = Bun.spawn([process.execPath, join(import.meta.dir, "worker.ts")], {
-      cwd: this.dir,
-      stdout: "ignore",
-      stderr: "ignore",
-      stdin: "ignore",
-      env,
-      ipc: (message: Reply) => {
-        if (this.child !== child) return;
-        try {
-          this.receive(message);
-        } catch (error) {
-          this.active?.reject(error as Error);
-        }
-      },
-    });
+
+    const workerAdapterDir = resolve(import.meta.dir, "../..");
+    const workerScript = join(import.meta.dir, "worker.ts");
+
+    let child: Bun.Subprocess;
+    try {
+      child = spawnSandboxedWorker(
+        {
+          actorDir: this.dir,
+          workspaceDir: this.workspaceDir,
+          settingsDir: settings,
+          neoSourceDir: source,
+          workerAdapterDir,
+          execPath: process.execPath,
+          env,
+          ipc: true,
+          bwrapPath: this.opts.sandbox?.bwrapPath,
+        },
+        [process.execPath, workerScript],
+        {
+          stdout: "ignore",
+          stderr: "ignore",
+          stdin: "ignore",
+          ipc: (message: Reply) => {
+            if (this.child !== child) return;
+            try {
+              this.receive(message);
+            } catch (error) {
+              this.active?.reject(error as Error);
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof SandboxError) {
+        this.emitSandboxAlert(err);
+      }
+      throw err;
+    }
     this.child = child;
     void child.exited.then((code) => {
       if (this.child === child) {
@@ -96,7 +185,13 @@ export class NeoActor {
   }
   private receive(message: Reply) {
     const turn = this.active;
-    this.opts.trace?.(message);
+    // Inside bwrap's isolated PID namespace, worker process.pid is always 2;
+    // report the real host-side child PID to trace/observability.
+    const traced =
+      message.kind === "start" && this.child?.pid
+        ? { ...message, pid: this.child.pid }
+        : message;
+    this.opts.trace?.(traced);
     if (message.kind === "ready") {
       this.ready = true;
       if (turn) this.child!.send(turn.request);
@@ -179,6 +274,7 @@ export class NeoActor {
       checkpoint,
       prompt,
       listen,
+      toolTier: this.toolTier,
       ...(explicitAdvisor ? { advisor: true } : {}),
     };
     this.active = { request, context, resolve: done, reject };
@@ -199,6 +295,7 @@ export class NeoActor {
       else if (this.ready) this.child.send(request);
       return await promise;
     } catch (error) {
+      this.active = undefined;
       await this.close();
       throw error;
     } finally {
@@ -218,4 +315,27 @@ export class NeoActor {
       await proc.exited;
     }
   }
+}
+
+
+/**
+ * OB4 G4 adapter for OB2's ExecHostOptions.actorFactory (RuntimeActorFactory).
+ * Creates a bwrap-sandboxed NeoActor bound to the employee's workspaceDir and role toolTier.
+ */
+export function createSandboxedActorFactory(
+  sandbox?: { bwrapPath?: string },
+): RuntimeActorFactory {
+  return (ctx: RuntimeActorContext) =>
+    new NeoActor({
+      board: ctx.board,
+      agent: ctx.agent,
+      root: ctx.actorRoot,
+      system: ctx.roleConfig.systemPrompt,
+      source: ctx.runtimeConfig.neoSource,
+      settings: ctx.runtimeConfig.settingsDir,
+      policy: ctx.runtimeConfig.policy,
+      toolTier: ctx.roleConfig.toolTier,
+      workspaceDir: ctx.workspaceDir,
+      ...(sandbox ? { sandbox } : {}),
+    });
 }

@@ -977,6 +977,7 @@ export class CostLedger {
       feeLimitMicroUSD: account.fee_limit_micro,
       callLimit: account.call_limit,
       paused: !!account.paused,
+      pauseReason: account.pause_reason,
       callsUsed: totals.calls,
       callsRemaining: Math.max(0, account.call_limit - totals.calls),
       spentMicroUSD: totals.settled,

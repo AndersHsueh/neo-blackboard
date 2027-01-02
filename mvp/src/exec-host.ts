@@ -26,11 +26,28 @@ import {
   DEFAULT_RECONCILE_TICK_MAX_ACTIONS,
 } from "./action-journal";
 import { Board } from "./board";
-import { name } from "./contracts";
+import { name, normalizeGrant } from "./contracts";
+import { checkCostAlerts } from "./cost-alert";
+import { checkRuntimeDeployLimits, isStandardDeliverableHandler } from "./deliverable";
+import { createDeliverableQueue, type DeliverableQueue } from "./deliverable-queue";
 import { ContractError } from "./contracts-v2";
 import { EXEC_HEARTBEAT_FILENAME, removeHostHeartbeat, writeHostHeartbeat } from "./host-liveness";
 import * as inbox from "./inbox";
-import type { NeoActor } from "./neo/actor";
+import { NeoActor } from "./neo/actor";
+import {
+  DEFAULT_AGENT_SCAN_MS,
+  loadRuntimeConfig,
+  validateRuntimeSettingsDir,
+  type DeliverableHandler,
+  type DeliverableReviewsProvider,
+  type RuntimeActorFactory,
+  type RuntimeConfig,
+} from "./runtime-config";
+import {
+  createRuntimeAgentHandler,
+  ensureEmployeeWorkspace,
+  ensureRoleSubscriptions,
+} from "./runtime-handler";
 import { Membership } from "./neo/membership";
 import { Runtime } from "./runtime";
 import { openReadOnlyDatabase } from "./sqlite-readonly";
@@ -261,6 +278,16 @@ export interface ExecHostOptions {
   actionsDbPath?: string;
   /** Optional host-registered ActionAdapterRegistry for startup read-only reconciliation. */
   actionRegistry?: ActionAdapterRegistry;
+  /** Optional G1/G2 runtime config for dynamic employee registration. Omitted = legacy behavior. */
+  runtimeConfig?: RuntimeConfig;
+  /** Optional path to --runtime-config FILE (loaded and validated via loadRuntimeConfig). */
+  runtimeConfigPath?: string;
+  /** Optional worker actor factory hook (extension point for OB4 G4 sandbox/tools and tests). */
+  actorFactory?: RuntimeActorFactory;
+  /** Optional deliverable handler hook invoked after each dynamic worker turn (OB4 G4). */
+  onDeliverable?: DeliverableHandler;
+  /** Optional host-injected reviews forwarded to the deliverable handler. */
+  getDeliverableReviews?: DeliverableReviewsProvider;
 }
 
 /** @internal Test-only knobs; never exposed on the public CLI. */
@@ -269,6 +296,8 @@ export interface ExecHostInternalOptions extends ExecHostOptions {
   workerIdleMs?: number;
   /** @internal Test-only override for on-demand host idle exit delay (default matches workerIdleMs). */
   hostIdleMs?: number;
+  /** @internal Test-only override for G1/G2 dynamic employee scan interval (default 2_000 ms). */
+  agentScanMs?: number;
 }
 
 export interface RecoveryReport {
@@ -299,13 +328,27 @@ export class ExecHost {
   private readonly log?: (entry: Record<string, unknown>) => void;
   private readonly actionsDbPath?: string;
   private readonly actionRegistry?: ActionAdapterRegistry;
+  private readonly runtimeConfig?: RuntimeConfig;
+  private readonly actorFactory?: RuntimeActorFactory;
+  private readonly onDeliverable?: DeliverableHandler;
+  private readonly getDeliverableReviews?: DeliverableReviewsProvider;
+  private readonly agentScanMs: number;
+  private readonly staticAgents = new Set<string>();
+  private readonly dynamicAgents = new Map<
+    string,
+    { role: string; workspaceDir: string; closeWorker: () => Promise<void> | void }
+  >();
+  private readonly pendingDeregisterCloses = new Map<string, () => Promise<void> | void>();
+  private readonly reportedStartFailures = new Set<string>();
   private readonly agentConfigs = new Map<string, ExecAgentConfig>();
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly activeAgents = new Set<string>();
   private readonly workerCloses = new Set<Promise<void>>();
+  private agentScanTimer: ReturnType<typeof setInterval> | null = null;
   private hostIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lockFd: number | null = null;
+  private deliveryQueue: DeliverableQueue | null = null;
   private board: Board | null = null;
   private runtime: Runtime | null = null;
   private running = false;
@@ -321,12 +364,29 @@ export class ExecHost {
     this.host = name(options.host);
     this.actorRoot = resolve(options.actorRoot);
     this.mode = options.mode ?? "on-demand";
-    const conc = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+    this.runtimeConfig =
+      options.runtimeConfig ??
+      (options.runtimeConfigPath ? loadRuntimeConfig(options.runtimeConfigPath) : undefined);
+    // Also validate programmatic configs that did not pass through loadRuntimeConfig.
+    if (this.runtimeConfig?.deploy) {
+      const limitError = checkRuntimeDeployLimits(this.runtimeConfig.deploy);
+      if (limitError) throw new ContractError("INVALID_CONTRACT", limitError.reason);
+    }
+    this.actorFactory = options.actorFactory;
+    this.onDeliverable = options.onDeliverable;
+    this.getDeliverableReviews = options.getDeliverableReviews;
+    const conc =
+      options.maxConcurrency ??
+      this.runtimeConfig?.limits?.maxConcurrency ??
+      DEFAULT_MAX_CONCURRENCY;
     if (!Number.isSafeInteger(conc) || conc < 1) {
       throw new RangeError("ExecHost maxConcurrency must be a positive integer");
     }
     this.maxConcurrency = conc;
-    const workerIdle = internal.workerIdleMs ?? DEFAULT_WORKER_IDLE_MS;
+    const workerIdle =
+      internal.workerIdleMs ??
+      this.runtimeConfig?.limits?.workerIdleMs ??
+      DEFAULT_WORKER_IDLE_MS;
     if (!Number.isSafeInteger(workerIdle) || workerIdle < 1) {
       throw new RangeError("ExecHost workerIdleMs must be a positive integer");
     }
@@ -336,6 +396,14 @@ export class ExecHost {
       throw new RangeError("ExecHost hostIdleMs must be a positive integer");
     }
     this.hostIdleMs = hostIdle;
+    const agentScan =
+      internal.agentScanMs ??
+      this.runtimeConfig?.limits?.scanIntervalMs ??
+      DEFAULT_AGENT_SCAN_MS;
+    if (!Number.isSafeInteger(agentScan) || agentScan < 1) {
+      throw new RangeError("ExecHost agentScanMs must be a positive integer");
+    }
+    this.agentScanMs = agentScan;
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.scanMs = options.scanMs ?? 1_000;
     this.hostEventTopic = options.hostEventTopic;
@@ -344,6 +412,7 @@ export class ExecHost {
     this.actionRegistry = options.actionRegistry;
     for (const cfg of options.agents ?? []) {
       const a = name(cfg.agent);
+      this.staticAgents.add(a);
       this.agentConfigs.set(a, { ...cfg, agent: a, mode: cfg.mode ?? "managed" });
     }
   }
@@ -579,6 +648,16 @@ export class ExecHost {
           );
         });
       }
+    }
+    try {
+      if (board.hasCostLedger()) {
+        checkCostAlerts(board, {
+          host: this.host,
+          beforePublish: () => this.ensureHostAlertsGrant(board),
+        });
+      }
+    } catch {
+      // Best-effort cost alert check; never interrupt exec-host loop.
     }
     return emitted;
   }
@@ -937,6 +1016,294 @@ export class ExecHost {
     }, this.hostIdleMs);
   }
 
+  /** List dynamically registered agents currently managed via runtimeConfig. */
+  registeredDynamicAgents(): string[] {
+    return [...this.dynamicAgents.keys()].sort();
+  }
+
+  private wrapAgentHandler(agent: string, cfg: ExecAgentConfig): Handler {
+    return async (input, signal, context) => {
+      this.cancelWorkerIdle(agent);
+      if (this.hostIdleTimer) {
+        clearTimeout(this.hostIdleTimer);
+        this.hostIdleTimer = null;
+      }
+      this.activeAgents.add(agent);
+      try {
+        return await cfg.handler(input, signal, context);
+      } finally {
+        this.activeAgents.delete(agent);
+        const pendingClose = this.pendingDeregisterCloses.get(agent);
+        if (pendingClose) {
+          this.pendingDeregisterCloses.delete(agent);
+          const p = Promise.resolve()
+            .then(() => pendingClose())
+            .catch(() => undefined);
+          this.workerCloses.add(p);
+          void p.finally(() => this.workerCloses.delete(p));
+        }
+        if (this.board) this.emitDeadAlerts(this.board);
+        if (this.running) {
+          if (this.agentConfigs.has(agent)) this.scheduleWorkerIdle(agent);
+          this.refreshHostIdleTimer();
+        }
+      }
+    };
+  }
+
+  private ensureHostAlertsGrant(board: Board): void {
+    const store = board.storeHandle();
+    store.write(() => {
+      const row = store.one<{ config: string }>(
+        "SELECT config FROM agents WHERE project=? AND agent=?",
+        this.project,
+        this.host,
+      );
+      if (!row) {
+        const g = normalizeGrant({
+          agent: this.host,
+          read: ["alerts"],
+          publish: ["alerts"],
+        });
+        store.run(
+          "INSERT INTO agents(project,agent,mode,config) VALUES (?,?,'active',?)",
+          this.project,
+          g.agent,
+          JSON.stringify(g),
+        );
+        store.record("register", g.agent, null);
+        return;
+      }
+      const parsed = JSON.parse(row.config) as {
+        agent: string;
+        read: string[];
+        publish: string[];
+        runLimit?: number;
+      };
+      if (!parsed.publish.includes("alerts")) {
+        const updated = normalizeGrant({
+          ...parsed,
+          publish: [...parsed.publish, "alerts"],
+        });
+        store.run(
+          "UPDATE agents SET config=? WHERE project=? AND agent=?",
+          JSON.stringify(updated),
+          this.project,
+          this.host,
+        );
+      }
+    });
+  }
+
+  private reportWorkerStartFailure(board: Board, agent: string, role: string, err: unknown): void {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const reason = rawMsg.replace(/[\r\n]+/g, " ").slice(0, 300) || "worker_start_failed";
+    const dedupKey = "worker-start-failed:" + agent + ":" + role + ":" + reason;
+    if (this.reportedStartFailures.has(dedupKey)) return;
+    this.reportedStartFailures.add(dedupKey);
+    const store = board.storeHandle();
+    const detail = JSON.stringify({ agent, role, reason });
+    store.write(() => {
+      store.record("runtime.worker_start_failed", agent, role, detail);
+    });
+    try {
+      this.ensureHostAlertsGrant(board);
+      const mgr = this.runtimeConfig?.manager;
+      board.publish(
+        this.host,
+        {
+          topic: "alerts",
+          type: "urgent.worker_start_failed",
+          summary:
+            "project=" +
+            this.project +
+            " agent=" +
+            agent +
+            " role=" +
+            role +
+            (mgr ? " manager=" + mgr : "") +
+            " reason=" +
+            reason,
+        },
+        dedupKey,
+      );
+    } catch {
+      // Audit record is already persisted even if alert publication fails.
+    }
+    this.log?.({ event: "worker_start_failed", agent, role, reason });
+  }
+
+  private unregisterDynamicAgent(agent: string): void {
+    const dyn = this.dynamicAgents.get(agent);
+    if (!dyn) return;
+    this.dynamicAgents.delete(agent);
+    this.agentConfigs.delete(agent);
+    this.runtime?.removeHandler(agent);
+    this.cancelWorkerIdle(agent);
+    const runningNow = this.activeAgents.has(agent) || (this.runtime?.isRunning(agent) ?? false);
+    if (runningNow) {
+      this.pendingDeregisterCloses.set(agent, dyn.closeWorker);
+    } else {
+      const p = Promise.resolve()
+        .then(() => dyn.closeWorker())
+        .catch(() => undefined);
+      this.workerCloses.add(p);
+      void p.finally(() => this.workerCloses.delete(p));
+    }
+    this.log?.({ event: "agent_unregistered", agent, role: dyn.role });
+  }
+
+  /**
+   * G1/G2 periodic scan: discover eligible internal employees from contract_appointments,
+   * agents, recruitment_role_states, client_members, seals, and quarantines.
+   * Registers newly eligible employees and unregisters revoked/paused/inactive ones.
+   */
+  scanAgentsNow(): void {
+    const rc = this.runtimeConfig;
+    const board = this.board;
+    const runtime = this.runtime;
+    if (!rc || !board || !runtime || !this.running) return;
+
+    const store = board.storeHandle();
+    const { appointments, activeAgents, pausedKeys, externalEmployees } = store.read(() => {
+      const appts = store.all<{ role: string; agent: string }>(
+        "SELECT role, agent FROM contract_appointments WHERE project=? AND org=? AND revoked_at IS NULL ORDER BY appointed_at ASC, role ASC",
+        this.project,
+        rc.org,
+      );
+      const agentRows = store.all<{ agent: string; mode: string }>(
+        "SELECT agent, mode FROM agents WHERE project=?",
+        this.project,
+      );
+      const active = new Set(agentRows.filter((r) => r.mode === "active").map((r) => r.agent));
+      const hasRoleStates = !!store.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='recruitment_role_states'",
+      );
+      const paused = new Set<string>();
+      if (hasRoleStates) {
+        const rsRows = store.all<{ agent: string; role: string }>(
+          "SELECT agent, role FROM recruitment_role_states WHERE project=? AND org=? AND paused_at IS NOT NULL",
+          this.project,
+          rc.org,
+        );
+        for (const r of rsRows) paused.add(r.agent + "\0" + r.role);
+      }
+      const hasClientMembers = !!store.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='client_members'",
+      );
+      const external = new Set<string>();
+      if (hasClientMembers) {
+        const cmRows = store.all<{ employee: string }>(
+          "SELECT employee FROM client_members WHERE project=? AND org=? AND origin='external'",
+          this.project,
+          rc.org,
+        );
+        for (const r of cmRows) external.add(r.employee);
+      }
+      return {
+        appointments: appts,
+        activeAgents: active,
+        pausedKeys: paused,
+        externalEmployees: external,
+      };
+    });
+
+    const eligible = new Map<string, string>();
+    for (const appt of appointments) {
+      if (this.staticAgents.has(appt.agent)) continue;
+      if (eligible.has(appt.agent)) continue;
+      if (!Object.prototype.hasOwnProperty.call(rc.roles, appt.role)) continue;
+      if (externalEmployees.has(appt.agent)) continue;
+      if (!activeAgents.has(appt.agent)) continue;
+      if (pausedKeys.has(appt.agent + "\0" + appt.role)) continue;
+      if (this.isSealed(board, appt.agent).sealed) continue;
+      if (this.getQuarantine(appt.agent)) continue;
+      eligible.set(appt.agent, appt.role);
+    }
+
+    // 1. Unregister dynamic agents that are no longer eligible or changed role.
+    for (const [agent, dyn] of [...this.dynamicAgents.entries()]) {
+      const nextRole = eligible.get(agent);
+      if (!nextRole || nextRole !== dyn.role) {
+        this.unregisterDynamicAgent(agent);
+      }
+    }
+
+    // 2. Register newly eligible internal employees, isolating failures per employee.
+    for (const [agent, role] of eligible.entries()) {
+      if (this.dynamicAgents.has(agent)) continue;
+      const roleConfig = rc.roles[role]!;
+      try {
+        const workspaceDir = ensureEmployeeWorkspace(rc.workspaceRoot, agent);
+        ensureRoleSubscriptions(board, agent, role, roleConfig);
+        const actorDir = actorPrivateDir(this.actorRoot, this.project, agent);
+        let actor;
+        if (this.actorFactory) {
+          actor = this.actorFactory({
+            board,
+            project: this.project,
+            org: rc.org,
+            agent,
+            role,
+            roleConfig,
+            actorRoot: this.actorRoot,
+            actorDir,
+            workspaceDir,
+            runtimeConfig: rc,
+          });
+        } else {
+          validateRuntimeSettingsDir(rc.settingsDir);
+          if (!existsSync(join(rc.neoSource, "src", "agent", "loop.ts"))) {
+            throw new ContractError("INVALID_CONTRACT", "neoSource missing src/agent/loop.ts");
+          }
+          actor = new NeoActor({
+            board,
+            agent,
+            root: this.actorRoot,
+            system: roleConfig.systemPrompt,
+            source: rc.neoSource,
+            settings: rc.settingsDir,
+            policy: rc.policy,
+          });
+        }
+        const closeWorker = () => actor.close();
+        const handler = createRuntimeAgentHandler({
+          board,
+          project: this.project,
+          org: rc.org,
+          agent,
+          role,
+          roleConfig,
+          workspaceDir,
+          runtimeConfig: rc,
+          actor,
+          onDeliverable: this.deliveryQueue?.initialHandler ?? this.onDeliverable,
+          getDeliverableReviews: this.getDeliverableReviews,
+          host: this.host,
+          onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
+        });
+        const cfg: ExecAgentConfig = {
+          agent,
+          mode: roleConfig.mode ?? "managed",
+          handler,
+          closeWorker,
+          actorDir,
+        };
+        this.agentConfigs.set(agent, cfg);
+        this.dynamicAgents.set(agent, { role, workspaceDir, closeWorker });
+        for (const k of [...this.reportedStartFailures]) {
+          if (k.startsWith("worker-start-failed:" + agent + ":")) {
+            this.reportedStartFailures.delete(k);
+          }
+        }
+        runtime.addHandler(agent, this.wrapAgentHandler(agent, cfg));
+        this.log?.({ event: "agent_registered", agent, role, toolTier: roleConfig.toolTier });
+      } catch (err) {
+        this.reportWorkerStartFailure(board, agent, role, err);
+      }
+    }
+  }
+
   /** Start exec-host: validate DB, acquire exec.lock, run startup recovery, and start Runtime. */
   start(): RecoveryReport {
     if (this.running) {
@@ -948,6 +1315,29 @@ export class ExecHost {
     this.acquireLock();
     try {
       this.board = new Board(this.dbPath, this.project);
+      if (
+        this.runtimeConfig?.deploy &&
+        isStandardDeliverableHandler(this.onDeliverable)
+      ) {
+        const board = this.board;
+        this.deliveryQueue = createDeliverableQueue({
+          board,
+          project: this.project,
+          host: this.host,
+          statePath: join(this.execDir, "pending-deliverables-" + this.project + ".json"),
+          config: this.runtimeConfig,
+          handler: this.onDeliverable,
+          provider: this.getDeliverableReviews,
+          isAvailable: (agent) =>
+            this.running &&
+            this.board === board &&
+            this.dynamicAgents.has(agent) &&
+            !this.activeAgents.has(agent) &&
+            !this.isSealed(board, agent).sealed &&
+            !this.getQuarantine(agent),
+          log: this.log,
+        });
+      }
       // 3. Startup recovery before launching Runtime.
       const report = this.recover();
       if (this.actionsDbPath && existsSync(this.actionsDbPath)) {
@@ -958,24 +1348,7 @@ export class ExecHost {
       // 4. Build wrapped handlers that manage per-agent idle timers and dead alerts.
       const handlers: Record<string, Handler> = {};
       for (const [agent, cfg] of this.agentConfigs.entries()) {
-        handlers[agent] = async (input, signal, context) => {
-          this.cancelWorkerIdle(agent);
-          if (this.hostIdleTimer) {
-            clearTimeout(this.hostIdleTimer);
-            this.hostIdleTimer = null;
-          }
-          this.activeAgents.add(agent);
-          try {
-            return await cfg.handler(input, signal, context);
-          } finally {
-            this.activeAgents.delete(agent);
-            if (this.board) this.emitDeadAlerts(this.board);
-            if (this.running) {
-              this.scheduleWorkerIdle(agent);
-              this.refreshHostIdleTimer();
-            }
-          }
-        };
+        handlers[agent] = this.wrapAgentHandler(agent, cfg);
       }
       this.runtime = new Runtime(this.board, handlers, {
         timeoutMs: this.timeoutMs,
@@ -992,6 +1365,19 @@ export class ExecHost {
         onError: (err) => this.log?.({ event: "runtime_error", error: String(err) }),
       });
       const writeHeartbeat = () => {
+        if (this.board) {
+          try {
+            const board = this.board;
+            if (board.hasCostLedger()) {
+              checkCostAlerts(board, {
+                host: this.host,
+                beforePublish: () => this.ensureHostAlertsGrant(board),
+              });
+            }
+          } catch {
+            // Best-effort periodic G8 cost alert check.
+          }
+        }
         writeHostHeartbeat(this.execDir, EXEC_HEARTBEAT_FILENAME, {
           service: "exec-host",
           pid: process.pid,
@@ -1006,6 +1392,20 @@ export class ExecHost {
       this.heartbeatTimer.unref?.();
       this.running = true;
       this.runtime.start();
+      if (this.runtimeConfig) {
+        this.scanAgentsNow();
+        this.agentScanTimer = setInterval(() => {
+          try {
+            this.scanAgentsNow();
+          } catch (err) {
+            this.log?.({ event: "agent_scan_error", error: String(err) });
+          }
+          void this.deliveryQueue?.scan().catch((err) =>
+            this.log?.({ event: "deliverable_scan_error", error: String(err) }),
+          );
+        }, this.agentScanMs);
+        this.agentScanTimer.unref?.();
+      }
       this.refreshHostIdleTimer();
       this.log?.({
         event: "started",
@@ -1015,11 +1415,17 @@ export class ExecHost {
       });
       return report;
     } catch (err) {
+      this.deliveryQueue = null;
       this.board?.close();
       this.board = null;
       this.releaseLock();
       throw err;
     }
+  }
+
+  /** Process pending deliverables now; also runs automatically on each agent scan cycle. */
+  async scanDeliverablesNow(): Promise<void> {
+    await this.deliveryQueue?.scan();
   }
 
   /** Wait until this exec-host stops (either via on-demand idle exit or explicit stop()). */
@@ -1034,6 +1440,10 @@ export class ExecHost {
   async stop(): Promise<void> {
     if (!this.running && this.lockFd === null && !this.board) return;
     this.running = false;
+    if (this.agentScanTimer) {
+      clearInterval(this.agentScanTimer);
+      this.agentScanTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -1047,9 +1457,20 @@ export class ExecHost {
     try {
       await this.runtime?.stop();
     } finally {
+      await this.deliveryQueue?.stop();
+      this.deliveryQueue = null;
       this.runtime = null;
       const closePromises = [...this.agentConfigs.keys()].map((a) => this.closeAgentWorker(a));
+      for (const closer of this.pendingDeregisterCloses.values()) {
+        closePromises.push(Promise.resolve().then(() => closer()).catch(() => undefined));
+      }
+      this.pendingDeregisterCloses.clear();
       await Promise.all([...closePromises, ...this.workerCloses]);
+      for (const agent of [...this.dynamicAgents.keys()]) {
+        this.agentConfigs.delete(agent);
+      }
+      this.dynamicAgents.clear();
+      this.reportedStartFailures.clear();
       if (this.board) {
         try {
           this.emitDeadAlerts(this.board);
