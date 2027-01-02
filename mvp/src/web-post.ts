@@ -333,12 +333,20 @@ export function serializeWebPost(meta: WebPostAudit): WebPostMeta {
   };
 }
 
+/** Snapshot contract: the database event sequence, alongside each fact's id. */
+export const SNAPSHOT_SEQ_FIELD = "seq";
+
 export function webSnapshotFacts(
   q: Queryable,
   project: string,
 ): { facts: any[]; isWeb: Set<string> } {
-  const rows = q.all<{ fact: string; routed: number; request: string }>(
-    "select fact,routed,request from events where project=? order by seq",
+  const rows = q.all<{
+    seq: number;
+    fact: string;
+    routed: number;
+    request: string;
+  }>(
+    "select seq,fact,routed,request from events where project=? order by seq",
     project,
   );
   const audits = new Map<string, { agent: string | null; detail: string }>();
@@ -357,9 +365,15 @@ export function webSnapshotFacts(
     }
   }
   const isWeb = new Set<string>();
-  const facts = rows.map(({ fact, routed, request }) => {
+  // Each fact, including each revision, is stored in its own events row.
+  const facts = rows.map(({ seq, fact, routed, request }) => {
     const f: Fact = JSON.parse(fact);
-    const out: any = { version: 1, ...f, routed };
+    const out: any = {
+      version: 1,
+      ...f,
+      routed,
+      [SNAPSHOT_SEQ_FIELD]: seq,
+    };
     const a = audits.get(f.id);
     if (a) {
       const detail = safeJson(a.detail);
