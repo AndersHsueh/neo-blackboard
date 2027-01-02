@@ -1306,25 +1306,7 @@ img.avatar-img {
   object-fit: cover;
   background: var(--paper);
 }
-/* v1.0.28: header new-project button and header user area (always visible, all widths) */
-.header-new-project-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  padding: 7px 14px;
-  border: 1px solid var(--accent);
-  border-radius: 9px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.header-new-project-btn:hover {
-  filter: brightness(1.08);
-}
+/* v1.0.28: header user area (always visible, all widths) */
 .header-user {
   display: inline-flex;
   align-items: center;
@@ -1372,9 +1354,6 @@ img.avatar-img {
   }
   .header-user-name {
     display: none;
-  }
-  .header-new-project-btn {
-    padding: 6px 10px;
   }
 }
 
@@ -1424,7 +1403,7 @@ img.avatar-img {
   display: none;
 }
 @media (max-width: 730px) {
-  .wrap > header:has(.header-new-project-btn) {
+  .wrap > header:has(.header-user) {
     flex-wrap: wrap;
     gap: 10px 6px;
   }
@@ -1438,7 +1417,7 @@ img.avatar-img {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .wrap > header:has(.header-new-project-btn) > .tools {
+  .wrap > header:has(.header-user) > .tools {
     flex: 1 0 100%;
     flex-wrap: wrap;
     justify-content: flex-end;
