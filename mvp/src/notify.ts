@@ -516,7 +516,9 @@ const workType =
   /^(task|result|deliverable|handoff|review|submit|submission|blocked|stall)([._-]|$)/i;
 
 /** Responsibility-based tiers: approvals and final acceptance wake; chatter is archived/merged. */
-export function defaultTier(fact: Pick<Fact, "topic" | "type" | "summary">): Tier {
+type TierFact = Pick<Fact, "topic" | "type" | "summary"> & Partial<Pick<Fact, "parents">>;
+
+export function defaultTier(fact: TierFact): Tier {
   if (criticalType.test(fact.type)) return "critical";
   if (/^goal\./i.test(fact.type)) {
     if (terminalText.test(fact.summary)) return "critical";
@@ -524,10 +526,18 @@ export function defaultTier(fact: Pick<Fact, "topic" | "type" | "summary">): Tie
   }
   if (workType.test(fact.type)) return "work";
   if (fact.topic === "room") return "discussion";
+  // Non-room replies and agent outputs are discussion only for discussion-class types.
+  // Custom and unknown types stay work, including agent outputs that carry parents.
+  if (
+    Array.isArray(fact.parents) &&
+    fact.parents.length > 0 &&
+    /^(discussion|note)([._-]|$)/i.test(fact.type)
+  )
+    return "discussion";
   return "work";
 }
 
-export function tierOf(policy: Policy, fact: Pick<Fact, "topic" | "type" | "summary">): Tier {
+export function tierOf(policy: Policy, fact: TierFact): Tier {
   return policy.classify ? policy.classify(fact) : defaultTier(fact);
 }
 
@@ -801,6 +811,20 @@ export function routeEvent(s: Store, event: Fact, agents: string[]) {
       );
   }
   for (const agent of agents) {
+    // G5 already created the internal manager's critical new-project job for this event.
+    // Do not also fold that same event into a discussion digest.
+    if (
+      event.topic === "room" &&
+      event.type === "project.new" &&
+      qOne(
+        s,
+        "SELECT 1 FROM jobs WHERE project=? AND agent=? AND dedup=? LIMIT 1",
+        s.project,
+        agent,
+        "new-project:" + event.id + ":" + agent,
+      )
+    )
+      continue;
     if (duplicate) {
       s.record("suppress", agent, event.id, "duplicate");
       continue;
@@ -977,7 +1001,7 @@ export function endDiscussion(s: Store, goal: string, host: string) {
   if (!attachedStores.has(s)) return 0;
   const rows = qAll<{ agent: string; event: string }>(s,
     "SELECT p.agent agent,p.event event FROM notify_db.notify_pending p JOIN main.events e ON e.id=p.event " +
-      "WHERE p.project=? AND p.tier='discussion' AND json_extract(e.fact,'$.topic')='room' " +
+      "WHERE p.project=? AND p.tier='discussion' " +
       "AND json_extract(e.fact,'$.goal')=? AND e.author<>?",
     s.project,
     goal,
@@ -1029,7 +1053,7 @@ export interface NotifyReport {
 }
 
 const priorityExpr =
-  "CASE WHEN j.dedup LIKE 'critical:%' THEN 2 WHEN j.dedup LIKE 'digest:%' THEN 0 ELSE 1 END";
+  "CASE WHEN j.dedup LIKE 'critical:%' OR j.dedup LIKE 'new-project:%' THEN 2 WHEN j.dedup LIKE 'digest:%' THEN 0 ELSE 1 END";
 
 /** Measured backlog, suppression reasons, delivery latency and claim (model) calls. */
 export function report(s: Store): NotifyReport {
@@ -1080,7 +1104,7 @@ export function report(s: Store): NotifyReport {
   });
   const critical = deliveries.filter((d) => d.tier === "critical");
   const totalCritical = qOne<{ n: number }>(s,
-    "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%'",
+    "SELECT count(*) n FROM jobs WHERE project=? AND (dedup LIKE 'critical:%' OR dedup LIKE 'new-project:%')",
     s.project,
   )!.n;
   const ready = qOne<{ n: number }>(s,
@@ -1098,7 +1122,7 @@ export function report(s: Store): NotifyReport {
       )!.n
     : 0;
   const undelivered = qOne<{ n: number }>(s,
-    "SELECT count(*) n FROM jobs WHERE project=? AND dedup LIKE 'critical:%' AND state IN ('ready','running')",
+    "SELECT count(*) n FROM jobs WHERE project=? AND (dedup LIKE 'critical:%' OR dedup LIKE 'new-project:%') AND state IN ('ready','running')",
     s.project,
   )!.n;
   return {
@@ -1126,4 +1150,86 @@ export function report(s: Store): NotifyReport {
         : null,
     },
   };
+}
+
+/**
+ * G5: notify managers subscribed to room/project.new, inside the transaction that writes the fact.
+ * Dedup key per design: new-project:<factId>:<member>. Internal managers get a ready job with that
+ * dedup; external managers read the event by polling (or webhook), so only the audit is written.
+ * Each member is notified once: an existing job with the dedup key, or an existing
+ * project.new_notified audit row for that key, means already notified.
+ */
+export function notifyNewProjectManagers(s: Store, event: Fact): void {
+  if (event.topic !== "room" || event.type !== "project.new") return;
+  const hasTable = (name: string) =>
+    !!s.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name);
+  const hasAppointments = hasTable("contract_appointments");
+  if (!hasAppointments) return;
+  const hasClientMembers = hasTable("client_members");
+  const rules = s.all<{ agent: string; spec: string }>(
+    "SELECT agent,spec FROM rules WHERE project=? AND through_seq IS NULL ORDER BY id",
+    s.project,
+  );
+  const subscribers = new Set<string>();
+  for (const rule of rules) {
+    let spec: Subscription;
+    try {
+      spec = JSON.parse(rule.spec) as Subscription;
+    } catch {
+      continue;
+    }
+    const filters = Array.isArray(spec.all) ? spec.all : [];
+    const matches = filters.some(
+      (f) =>
+        f.topic === "room" &&
+        f.type === "project.new" &&
+        (f.from === undefined || f.from === event.author),
+    );
+    if (matches) subscribers.add(rule.agent);
+  }
+  for (const agent of [...subscribers].sort()) {
+    const manager = s.one(
+      "SELECT 1 FROM contract_appointments WHERE project=? AND agent=? AND role='manager' AND revoked_at IS NULL LIMIT 1",
+      s.project,
+      agent,
+    );
+    if (!manager) continue;
+    const key = "new-project:" + event.id + ":" + agent;
+    const external =
+      hasClientMembers &&
+      !!s.one(
+        "SELECT 1 FROM client_members WHERE project=? AND employee=? AND origin='external' LIMIT 1",
+        s.project,
+        agent,
+      );
+    if (external) {
+      const seen = s.one(
+        "SELECT 1 FROM audit_log WHERE project=? AND action='project.new_notified' AND agent=? AND ref=? LIMIT 1",
+        s.project,
+        agent,
+        key,
+      );
+      if (seen) continue;
+      s.record("project.new_notified", agent, key, JSON.stringify({ event: event.id, channel: "poll" }));
+      continue;
+    }
+    const inserted = s.run(
+      "INSERT INTO jobs(id,project,agent,workflow,dedup,inputs,state,due) VALUES (?,?,?,?,?,?,'ready',?) ON CONFLICT(project,agent,dedup) DO NOTHING",
+      crypto.randomUUID(),
+      s.project,
+      agent,
+      event.workflow,
+      key,
+      JSON.stringify([event.id]),
+      Date.now(),
+    );
+    if (inserted) {
+      s.record(
+        "project.new_notified",
+        agent,
+        key,
+        JSON.stringify({ event: event.id, channel: "job", tier: "critical" }),
+      );
+    }
+  }
 }

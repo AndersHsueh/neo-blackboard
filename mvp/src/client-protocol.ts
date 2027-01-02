@@ -5,6 +5,7 @@ import type { Goals } from "./goals";
 import type { Membership } from "./neo/membership";
 import * as router from "./router";
 import { isNewProjectPayload } from "./identity";
+import { Recruitment, type PostDemandInput, type RequestSpawnInput } from "./recruitment";
 import type { Filter, Result } from "./types";
 import {
   CLIENT_PROTOCOL_VERSION,
@@ -198,6 +199,193 @@ export class ClientProtocol {
       ttlMs: options.ttlMs,
     });
     return { data: res, employee: res.member.employee };
+  }
+
+
+  private recruitmentFor(auth: AuthenticatedClient): Recruitment {
+    if (this.membership.org !== auth.org || this.membership.project !== auth.project) {
+      throw new ContractError("FORBIDDEN", "credential organization does not match this host");
+    }
+    return new Recruitment(this.board, this.membership);
+  }
+
+  private demandInput(req: WireRequest): PostDemandInput {
+    const caps = req.capabilitiesRequired;
+    if (!Array.isArray(caps) || caps.some((c) => typeof c !== "string")) {
+      throw new ContractError("INVALID_CONTRACT", "capabilitiesRequired must be a string array");
+    }
+    if (typeof req.workload !== "number" || typeof req.budgetMicroUSD !== "number") {
+      throw new ContractError("INVALID_CONTRACT", "workload and budgetMicroUSD must be numbers");
+    }
+    const input: PostDemandInput = {
+      demandKey: requireKey(req.demandKey, "demandKey"),
+      role: name(requireString(req.demandRole, "demandRole", 120)),
+      responsibilities: requireString(req.responsibilities, "responsibilities", 4096),
+      capabilities: caps as string[],
+      workload: req.workload,
+      budgetMicroUSD: req.budgetMicroUSD,
+      acceptanceCriteria: requireString(req.acceptanceCriteria, "acceptanceCriteria", 4096),
+    };
+    if (req.estimatedCalls !== undefined) {
+      if (typeof req.estimatedCalls !== "number") {
+        throw new ContractError("INVALID_CONTRACT", "estimatedCalls must be a number");
+      }
+      input.estimatedCalls = req.estimatedCalls;
+    }
+    return input;
+  }
+
+  /** G3: recruitment ops. Authorization is entirely #4 Recruitment; identity comes from the credential. */
+  private dispatchRecruit(auth: AuthenticatedClient, op: string, req: WireRequest): unknown {
+    const actor = auth.employee;
+    const demandKeys = [
+      "demandKey",
+      "demandRole",
+      "responsibilities",
+      "capabilitiesRequired",
+      "workload",
+      "budgetMicroUSD",
+      "estimatedCalls",
+      "acceptanceCriteria",
+    ];
+    if (op === "recruit.post") {
+      assertAllowedKeys(req, ["v", "id", "op", "token", ...demandKeys]);
+      const rec = this.recruitmentFor(auth);
+      return rec.postDemand(actor, this.demandInput(req));
+    }
+    if (op === "recruit.staff") {
+      assertAllowedKeys(req, ["v", "id", "op", "token", ...demandKeys, "spawn", "offerTtlMs"]);
+      const rec = this.recruitmentFor(auth);
+      const input = this.demandInput(req);
+      let spawn: RequestSpawnInput | undefined;
+      if (req.spawn !== undefined) {
+        if (!req.spawn || typeof req.spawn !== "object" || Array.isArray(req.spawn)) {
+          throw new ContractError("INVALID_CONTRACT", "invalid spawn");
+        }
+        const sp = req.spawn as Record<string, unknown>;
+        for (const k of Object.keys(sp)) {
+          if (!["employee", "name", "read", "publish"].includes(k)) {
+            throw new ContractError("INVALID_CONTRACT", "unexpected spawn field: " + k);
+          }
+        }
+        spawn = { employee: name(requireString(sp.employee, "spawn.employee", 120)) };
+        if (sp.name !== undefined) spawn.name = requireString(sp.name, "spawn.name", 120);
+        for (const f of ["read", "publish"] as const) {
+          if (sp[f] !== undefined) {
+            if (!Array.isArray(sp[f]) || (sp[f] as unknown[]).some((x) => typeof x !== "string")) {
+              throw new ContractError("INVALID_CONTRACT", "spawn." + f + " must be a string array");
+            }
+            spawn[f] = sp[f] as string[];
+          }
+        }
+      }
+      const options = this.offerOptions(req);
+      const { posting, created } = rec.postDemand(actor, input);
+      const terminal = (st: string) => st === "filled" || st === "spawning" || st === "pending_approval";
+      if (terminal(posting.status)) {
+        return {
+          outcome: posting.status,
+          created,
+          spawned: false,
+          reason: posting.approvalReason ?? undefined,
+          posting,
+        };
+      }
+      const matched = rec.matchAndOffer(actor, posting.id, options);
+      if (terminal(matched.posting.status)) {
+        return {
+          outcome: matched.posting.status,
+          created,
+          spawned: false,
+          reason: matched.posting.approvalReason ?? undefined,
+          posting: matched.posting,
+        };
+      }
+      if (matched.matched) {
+        return { outcome: "offered", created, spawned: false, offer: matched.offer, posting: matched.posting };
+      }
+      if (!spawn) {
+        return { outcome: "open", created, spawned: false, posting: matched.posting };
+      }
+      // No host spawner is configured on the gateway, so requestSpawn finishes before its promise settles.
+      const spawned = this.settleSync(rec.requestSpawn(actor, posting.id, spawn));
+      if (spawned.status === "idle_available") {
+        const retry = rec.matchAndOffer(actor, posting.id, options);
+        if (terminal(retry.posting.status)) {
+          return {
+            outcome: retry.posting.status,
+            created,
+            spawned: false,
+            reason: retry.posting.approvalReason ?? undefined,
+            posting: retry.posting,
+          };
+        }
+        return {
+          outcome: retry.matched ? "offered" : "open",
+          created,
+          spawned: false,
+          offer: retry.matched ? retry.offer : undefined,
+          posting: retry.posting,
+        };
+      }
+      return {
+        outcome: spawned.status,
+        created,
+        spawned: spawned.spawned,
+        reason: spawned.reason,
+        member: spawned.member,
+        posting: spawned.posting,
+      };
+    }
+    if (op === "recruit.offer") {
+      assertAllowedKeys(req, ["v", "id", "op", "token", "postingId", "offerTtlMs"]);
+      const rec = this.recruitmentFor(auth);
+      const postingId = requireString(req.postingId, "postingId", 128);
+      return rec.matchAndOffer(actor, postingId, this.offerOptions(req));
+    }
+    // recruit.list
+    assertAllowedKeys(req, ["v", "id", "op", "token", "status", "postingId"]);
+    const rec = this.recruitmentFor(auth);
+    rec.assertAuthorizedPoster(actor);
+    const status = req.status !== undefined ? requireString(req.status, "status", 40) : undefined;
+    const postings = rec.listPostings(status as Parameters<Recruitment["listPostings"]>[0]);
+    const postingId = req.postingId !== undefined ? requireString(req.postingId, "postingId", 128) : undefined;
+    const selected = postingId ? postings.filter((x) => x.id === postingId) : postings;
+    return {
+      postings: selected.map((posting) => ({ posting, applications: rec.listApplications(posting.id) })),
+    };
+  }
+
+  private offerOptions(req: WireRequest): { offerTtlMs?: number } {
+    if (req.offerTtlMs === undefined) return {};
+    if (typeof req.offerTtlMs !== "number") {
+      throw new ContractError("INVALID_CONTRACT", "offerTtlMs must be a number");
+    }
+    return { offerTtlMs: req.offerTtlMs };
+  }
+
+  /**
+   * Read a promise whose work finished synchronously (requestSpawn without a host spawner
+   * never awaits). Bun.peek returns the value of a fulfilled promise without waiting.
+   */
+  private settleSync<T>(promise: Promise<T>): T {
+    const peek = (Bun as unknown as { peek?: { (p: Promise<T>): unknown; status?: (p: Promise<unknown>) => string } }).peek;
+    if (!peek) throw new ContractError("STATE_CONFLICT", "recruitment spawn result unavailable");
+    const status = peek.status ? peek.status(promise) : undefined;
+    let value: unknown;
+    try {
+      value = peek(promise);
+    } catch (error) {
+      if (status === "rejected" || status === undefined) throw error;
+      throw error;
+    }
+    if (status !== undefined && status !== "fulfilled") {
+      throw new ContractError("STATE_CONFLICT", "recruitment spawn did not complete synchronously");
+    }
+    if (value instanceof Promise) {
+      throw new ContractError("STATE_CONFLICT", "recruitment spawn did not complete synchronously");
+    }
+    return value as T;
   }
 
   dispatchAuthenticated(
@@ -558,6 +746,19 @@ export class ClientProtocol {
           data: { proposal: { id: proposal.id, page: proposal.page, status: "pending" } },
         };
       }
+      case "recruit.post":
+      case "recruit.staff":
+      case "recruit.offer":
+      case "recruit.list":
+        return { kind: "data", employee: auth.employee, data: this.dispatchRecruit(auth, op, req) };
+      case "recruit.approve":
+      case "recruit.decide":
+      case "recruit.reject":
+      case "recruit.approval":
+        throw new ContractError(
+          "FORBIDDEN",
+          "recruitment approval is only available to the local host operator",
+        );
       default:
         throw new ContractError("INVALID_CONTRACT", "unknown op: " + op);
     }

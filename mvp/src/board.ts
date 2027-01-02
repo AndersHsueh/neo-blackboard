@@ -271,7 +271,9 @@ export class Board {
         );
         this.s.record("register", g.agent, null);
       }
-      return append(this.s, humanMemberId, result, "external:" + key, [], undefined, undefined);
+      const fact = append(this.s, humanMemberId, result, "external:" + key, [], undefined, undefined);
+      notify.notifyNewProjectManagers(this.s, fact);
+      return fact;
     });
     this.wake();
     return event;
@@ -383,17 +385,34 @@ export class Board {
     const s = this.s;
     notify.attachIfPresent(s);
     return s.write(() => {
-      const count = s.run(
-        `UPDATE jobs SET state='cancelled',reason='goal ended'
-         WHERE project=? AND state='ready' AND EXISTS (
+      // Room and other topics differ on purpose: a goal's room exists only for that goal, so every
+      // queued non-host job in it loses meaning and is cancelled. On other topics work jobs come
+      // from real results or deliverables and may outlive the discussion, so only unclaimed
+      // discussion digests are cancelled; work and critical jobs remain available.
+      const jobs = s.all<{ id: string; agent: string; dedup: string }>(
+        `SELECT jobs.id,jobs.agent,jobs.dedup FROM jobs
+         WHERE jobs.project=? AND jobs.state='ready' AND EXISTS (
            SELECT 1 FROM events e WHERE e.id=json_extract(jobs.inputs,'$[0]')
-           AND e.author<>? AND json_extract(e.fact,'$.topic')='room'
-           AND json_extract(e.fact,'$.goal')=?
-         )`,
+           AND e.author<>? AND json_extract(e.fact,'$.goal')=?
+           AND (json_extract(e.fact,'$.topic')='room' OR substr(jobs.dedup,1,7)='digest:')
+         )
+         ORDER BY jobs.rowid`,
         s.project,
         host,
         goal,
       );
+      let count = 0;
+      for (const job of jobs) {
+        const changed = s.run(
+          "UPDATE jobs SET state='cancelled',reason='goal ended' WHERE project=? AND id=? AND state='ready'",
+          s.project,
+          job.id,
+        );
+        if (changed) {
+          count += changed;
+          if (job.dedup.startsWith("digest:")) s.record("suppress", job.agent, job.id, "goal_ended");
+        }
+      }
       notify.endDiscussion(s, goal, host);
       if (count) s.record("close_discussion", host, goal, String(count));
       return count;

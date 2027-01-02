@@ -371,6 +371,7 @@ function App() {
       {newProjectOpen && me && (
         <NewProjectDialog
           csrfToken={me.csrfToken}
+          boards={me.projects}
           onClose={() => setNewProjectOpen(false)}
           onCreated={(project) => {
             // created:true -> the dialog closes itself; show a ~3s toast and refresh projects/sources now.

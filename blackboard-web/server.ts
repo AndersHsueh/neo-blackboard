@@ -1080,13 +1080,43 @@ export function createAppServer(options: CreateServerOptions = {}) {
         }
         let ownedBoard: Board | undefined;
         try {
-          let targetBoard = options.auth.projectBoard;
-          if (!targetBoard) {
-            const all = refreshEntries();
-            if (all.length > 0) {
-              ownedBoard = new Board(all[0].file, all[0].project);
-              targetBoard = ownedBoard;
+          const all = refreshEntries();
+          const visible = authorizedEntriesFor(member, all);
+          const requested = body?.board;
+          let targetBoard: Board | undefined;
+          if (requested !== undefined && requested !== null) {
+            if (typeof requested !== "string" || !requested.trim()) {
+              return jsonError(400, "INVALID_PROJECT", "board 须为目标白板的项目名或 id");
             }
+            const key = requested.trim();
+            const byId = all.filter((e) => e.id === key);
+            const matches = byId.length ? byId : all.filter((e) => e.project === key);
+            if (matches.length === 0) {
+              return jsonError(400, "BOARD_NOT_FOUND", "目标白板不存在");
+            }
+            if (matches.length > 1) {
+              return jsonError(400, "BOARD_AMBIGUOUS", "目标白板不唯一，请使用白板 id", {
+                boards: matches
+                  .filter((e) => visible.some((v) => v.id === e.id))
+                  .map(({ id, project, label }) => ({ id, project, label })),
+              });
+            }
+            const entry = matches[0]!;
+            if (!visible.some((e) => e.id === entry.id)) {
+              return jsonError(403, "FORBIDDEN", "无权在该白板发布新项目");
+            }
+            ownedBoard = new Board(entry.file, entry.project);
+            targetBoard = ownedBoard;
+          } else if (visible.length === 1) {
+            const entry = visible[0]!;
+            ownedBoard = new Board(entry.file, entry.project);
+            targetBoard = ownedBoard;
+          } else if (visible.length > 1) {
+            return jsonError(400, "TARGET_BOARD_REQUIRED", "存在多个白板，请选择目标白板", {
+              boards: visible.map(({ id, project, label }) => ({ id, project, label })),
+            });
+          } else if (all.length > 0) {
+            return jsonError(403, "FORBIDDEN", "无权在该白板发布新项目");
           }
           const { project, created } = identityStore.createOrGetNewProject(
             member,

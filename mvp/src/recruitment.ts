@@ -398,6 +398,14 @@ export class Recruitment {
       .filter((a) => a.revokedAt === null);
   }
 
+  /**
+   * Same authorization as posting a demand (#4 requireAuthorizedPoster): host, org creator,
+   * live appointment whose role has dispatch, or policy authorized poster. Used by the client gateway.
+   */
+  assertAuthorizedPoster(actor: string): void {
+    this.requireAuthorizedPoster(name(actor));
+  }
+
   private requireAuthorizedPoster(actor: string) {
     const who = name(actor);
     if (who === this.host) return;
@@ -793,6 +801,33 @@ export class Recruitment {
         postingId,
       );
       this.store.record("recruitment.offer", candidate.employee, postingId, appId);
+      // Employees created on demand by the host are already appointed. The host accepts
+      // their later offers; phase 1 has no recruit.respond for them to answer.
+      const spawned = this.store.one(
+        "SELECT 1 FROM audit_log WHERE project=? AND action='recruitment.hired' AND agent=? LIMIT 1",
+        this.project,
+        candidate.employee,
+      );
+      if (spawned) {
+        this.store.run(
+          "UPDATE recruitment_applications SET status='accepted',responded_at=? WHERE id=?",
+          now,
+          appId,
+        );
+        this.store.run(
+          "UPDATE recruitment_applications SET status='withdrawn',responded_at=? WHERE posting_id=? AND id<>? AND status='pending'",
+          now,
+          postingId,
+          appId,
+        );
+        this.store.run(
+          "UPDATE recruitment_postings SET status='filled',assigned_agent=?,updated_at=? WHERE id=?",
+          candidate.employee,
+          now,
+          postingId,
+        );
+        this.store.record("recruitment.auto_accept", this.host, postingId, appId);
+      }
       const updated = this.store.one<PostingRow>(
         "SELECT * FROM recruitment_postings WHERE id=?",
         postingId,
