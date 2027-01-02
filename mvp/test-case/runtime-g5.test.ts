@@ -184,3 +184,32 @@ test("G5: failed publish leaves no notification, and concurrent publishers notif
     throw e;
   }
 });
+
+test("G5: internal manager new-project job is claimed ahead of an earlier work job", async () => {
+  const { dbPath, board } = setup();
+  try {
+    board.subscribe({ agent: "mgr-int", name: "np", all: [{ topic: "room", type: "project.new" }] });
+    board.subscribe({ agent: "mgr-int", name: "tasks", all: [{ topic: "room", type: "task" }] });
+    board.publish("maker1", { topic: "room", type: "task", summary: "先到的工作" }, "work-first");
+    board.dispatch();
+    const store = IdentityStore.open(identityStorePath(dbPath), { boardPath: dbPath, adminSubs: ["sub-a"] });
+    try {
+      const human = store.upsertFromOidc({ sub: "sub-a", email: "a@example.com", name: "A" });
+      const created = store.createOrGetNewProject(human, { topic: "hello", projectNumber: "P0100" }, board);
+      expect(created.created).toBe(true);
+      const factId = created.project.factId!;
+      const jobs = jobsFor(board, "mgr-int");
+      expect(jobs.map((j) => j.dedup)).toEqual(["new-project:" + factId + ":mgr-int"]);
+      expect(jobs[0]!.state).toBe("ready");
+      const claimed = board.claim("mgr-int");
+      expect(claimed).not.toBeNull();
+      expect(claimed!.inputs[0]!.id).toBe(factId);
+      const notified = audits(board).filter((a) => a.agent === "mgr-int");
+      expect(notified.map((a) => a.ref)).toEqual(["new-project:" + factId + ":mgr-int"]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    board.close();
+  }
+});

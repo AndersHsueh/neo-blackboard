@@ -1033,7 +1033,7 @@ export interface NotifyReport {
 }
 
 const priorityExpr =
-  "CASE WHEN j.dedup LIKE 'critical:%' THEN 2 WHEN j.dedup LIKE 'digest:%' THEN 0 ELSE 1 END";
+  "CASE WHEN j.dedup LIKE 'critical:%' OR j.dedup LIKE 'new-project:%' THEN 2 WHEN j.dedup LIKE 'digest:%' THEN 0 ELSE 1 END";
 
 /** Measured backlog, suppression reasons, delivery latency and claim (model) calls. */
 export function report(s: Store): NotifyReport {

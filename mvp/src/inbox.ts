@@ -81,7 +81,7 @@ export function claim(
   while (true) {
     const row = s.one<Row>(
       `SELECT * FROM jobs WHERE project=? AND agent=? AND state='ready'
-      AND due<=? ${filter} ORDER BY CASE WHEN dedup LIKE 'critical:%' THEN 2 WHEN dedup LIKE 'digest:%' THEN 0 ELSE 1 END DESC,${order} due,rowid LIMIT 1`,
+      AND due<=? ${filter} ORDER BY CASE WHEN dedup LIKE 'critical:%' OR dedup LIKE 'new-project:%' THEN 2 WHEN dedup LIKE 'digest:%' THEN 0 ELSE 1 END DESC,${order} due,rowid LIMIT 1`,
       s.project,
       agent,
       Date.now(),

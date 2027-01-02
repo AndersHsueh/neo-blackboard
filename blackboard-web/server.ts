@@ -1107,9 +1107,6 @@ export function createAppServer(options: CreateServerOptions = {}) {
             }
             ownedBoard = new Board(entry.file, entry.project);
             targetBoard = ownedBoard;
-          } else if (options.auth.projectBoard) {
-            // Test/server pin: keep the configured board when the request does not name one.
-            targetBoard = options.auth.projectBoard;
           } else if (visible.length === 1) {
             const entry = visible[0]!;
             ownedBoard = new Board(entry.file, entry.project);
