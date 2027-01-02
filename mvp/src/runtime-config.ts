@@ -38,23 +38,29 @@ export interface RuntimeDeployConfig {
   dir: string;
   allowedFiles: string[];
   maxBytes: number;
-  /** Maximum total deployment size in bytes. Defaults to 1 MiB; at most 16 MiB. */
+  /**
+   * Maximum total deployment size in bytes. Must be a positive integer, at most 16 MiB.
+   * Defaults to 1 MiB. The per-file limit (maxBytes) must not exceed this total limit;
+   * configuration validation and deployment both reject configurations that violate this.
+   */
   maxTotalBytes?: number;
   checkUrl?: string;
   expectedText?: string;
 }
 
-export const DEFAULT_REVIEW_TIMEOUT_MS = 5_000;
-
-export interface RuntimeReviewConfig {
-  /** Timeout for each review callback attempt. Defaults to 5000 ms. */
-  timeoutMs?: number;
-}
+/** Default timeout for the host's getDeliverableReviews callback: 5 seconds. */
+export const DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS = 5_000;
+export const DEFAULT_REVIEW_TIMEOUT_MS = DEFAULT_DELIVERABLE_REVIEWS_TIMEOUT_MS;
 
 export interface RuntimeLimitsConfig {
   maxConcurrency?: number;
   workerIdleMs?: number;
   scanIntervalMs?: number;
+}
+
+export interface RuntimeReviewConfig {
+  /** Timeout in milliseconds for getDeliverableReviews. Default: 5000 ms (5 seconds). */
+  timeoutMs?: number;
 }
 
 export interface RuntimeConfig {
@@ -67,9 +73,9 @@ export interface RuntimeConfig {
   workspaceRoot: string;
   roles: Record<string, RuntimeRoleConfig>;
   deploy?: RuntimeDeployConfig;
+  review?: RuntimeReviewConfig;
   manager?: string;
   limits?: RuntimeLimitsConfig;
-  review?: RuntimeReviewConfig;
 }
 
 /** Minimal actor interface satisfied by NeoActor and injectable by OB4 (G4 sandbox) or tests. */
@@ -108,6 +114,11 @@ export interface DeliverableReview {
   reviewer: string;
   /** Review time in milliseconds since the Unix epoch. */
   at: number;
+  /**
+   * SHA-256 of the reviewed deliverable bundle (see hashDeliverableFiles).
+   * The deployment handler requires this to match the current bundle.
+   */
+  deliverableHash?: string;
 }
 
 /** Context passed to DeliverableHandler after a worker produces a turn answer. */
@@ -141,9 +152,9 @@ const ALLOWED_TOP_KEYS = new Set([
   "workspaceRoot",
   "roles",
   "deploy",
+  "review",
   "manager",
   "limits",
-  "review",
 ]);
 
 const ALLOWED_ROLE_KEYS = new Set([
@@ -469,6 +480,10 @@ function normalizeDeploy(raw: unknown, baseDir: string): RuntimeDeployConfig {
       "deploy.maxTotalBytes must be a positive integer no greater than 16777216",
     );
   }
+  // A per-file limit larger than the whole bundle limit is an inconsistent configuration.
+  if (maxBytes > maxTotalBytes) {
+    throw new ContractError("INVALID_CONTRACT", "deploy.maxBytes must not exceed deploy.maxTotalBytes");
+  }
   const deploy: RuntimeDeployConfig = { dir, allowedFiles, maxBytes, maxTotalBytes };
   if (obj.checkUrl !== undefined) {
     const u = nonEmptyString(obj.checkUrl, "deploy.checkUrl");
@@ -487,40 +502,6 @@ function normalizeDeploy(raw: unknown, baseDir: string): RuntimeDeployConfig {
     deploy.expectedText = nonEmptyString(obj.expectedText, "deploy.expectedText");
   }
   return deploy;
-}
-
-export function reviewTimeoutMs(value: unknown): number {
-  if (value === undefined) return DEFAULT_REVIEW_TIMEOUT_MS;
-  if (
-    typeof value !== "number" ||
-    !Number.isSafeInteger(value) ||
-    value < 1 ||
-    value > 2_147_483_647
-  ) {
-    throw new ContractError(
-      "INVALID_CONTRACT",
-      "invalid runtime config review.timeoutMs",
-    );
-  }
-  return value;
-}
-
-function normalizeReview(raw: unknown): RuntimeReviewConfig {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ContractError(
-      "INVALID_CONTRACT",
-      "invalid runtime config review",
-    );
-  }
-  const obj = raw as Record<string, unknown>;
-  for (const k of Object.keys(obj)) {
-    if (k !== "timeoutMs")
-      throw new ContractError(
-        "INVALID_CONTRACT",
-        "unknown field in runtime config review",
-      );
-  }
-  return { timeoutMs: reviewTimeoutMs(obj.timeoutMs) };
 }
 
 function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
@@ -544,6 +525,38 @@ function normalizeLimits(raw: unknown): RuntimeLimitsConfig {
     limits.scanIntervalMs = positiveInt(obj.scanIntervalMs, "limits.scanIntervalMs");
   }
   return limits;
+}
+
+export function reviewTimeoutMs(value: unknown): number {
+  if (value === undefined) return DEFAULT_REVIEW_TIMEOUT_MS;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > 2_147_483_647
+  ) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "invalid runtime config review.timeoutMs",
+    );
+  }
+  return value;
+}
+
+function normalizeReview(raw: unknown): RuntimeReviewConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ContractError("INVALID_CONTRACT", "invalid runtime config review");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (k !== "timeoutMs") throw new ContractError("INVALID_CONTRACT", "unknown field review." + k);
+  }
+  if (obj.timeoutMs === undefined) return {};
+  const timeoutMs = positiveInt(obj.timeoutMs, "review.timeoutMs");
+  if (timeoutMs > 2_147_483_647) {
+    throw new ContractError("INVALID_CONTRACT", "invalid runtime config review.timeoutMs");
+  }
+  return { timeoutMs };
 }
 
 /** Validate that settingsDir/settings.json exists, is a regular file, and has mode 0600 on POSIX. */

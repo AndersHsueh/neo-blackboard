@@ -1,13 +1,10 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
-import {
-  DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
-  reviewTimeoutMs,
-} from "./runtime-config";
+import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
+import { getDeliverableReviewFailure, resolveDeliverableReviews } from "./deliverable";
 import type {
   DeliverableContext,
   DeliverableHandler,
@@ -129,117 +126,9 @@ export interface RuntimeHandlerOptions {
   actor: RuntimeActorLike;
   onDeliverable?: DeliverableHandler;
   getDeliverableReviews?: DeliverableReviewsProvider;
+  /** Host identity used to publish blocked review reports (default: "host"). */
+  host?: string;
   onWorkerStartError?: (error: unknown) => void;
-  deliverableQueue?: DeliverableQueuePort;
-  onDeliverableReviewAlert?: (alert: { key: string; summary: string }) => void;
-}
-
-/** Structural interface matching the public methods of the host's shared deliverable queue. */
-export interface DeliverableQueuePort {
-  /** Resolve reviews and deploy, or retain the delivery for retry. */
-  submit(ctx: DeliverableContext): Promise<void>;
-  /** Process pending deliveries for one scan cycle. */
-  scan(): Promise<void>;
-}
-
-type ReviewErrorCategory =
-  "error" | "timeout" | "invalid_timeout" | "cancelled";
-
-class ReviewInterrupted extends Error {
-  constructor(readonly category: ReviewErrorCategory) {
-    super(category);
-  }
-}
-
-function deliveryKey(ctx: DeliverableContext): string {
-  return createHash("sha256")
-    .update(JSON.stringify([ctx.project, ctx.agent, ctx.input.id]))
-    .digest("hex");
-}
-
-async function readReviews(
-  provider: DeliverableReviewsProvider,
-  deliverable: DeliverableContext,
-  configuredTimeout: unknown,
-  signal: AbortSignal,
-): Promise<{ ok: true; context: DeliverableContext } | { ok: false; error: ReviewErrorCategory }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  try {
-    let timeout: number;
-    try {
-      timeout = reviewTimeoutMs(configuredTimeout);
-    } catch {
-      return { ok: false, error: "invalid_timeout" };
-    }
-    if (signal.aborted) return { ok: false, error: "cancelled" };
-    // Isolate the attempt so a late callback cannot alter another context.
-    const context: DeliverableContext = { ...deliverable };
-    delete context.reviews;
-    const interrupted = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new ReviewInterrupted("timeout")), timeout);
-      onAbort = () => reject(new ReviewInterrupted("cancelled"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    const reviews = await Promise.race([
-      Promise.resolve().then(() => provider(context)),
-      interrupted,
-    ]);
-    const completed: DeliverableContext = { ...context };
-    if (reviews !== undefined) completed.reviews = reviews;
-    return { ok: true, context: completed };
-  } catch (err) {
-    // Never copy the callback's error message or arbitrary error name into audit or alerts.
-    return { ok: false, error: err instanceof ReviewInterrupted ? err.category : "error" };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-
-function writeDeliveryAudit(
-  ctx: DeliverableContext,
-  action: string,
-  detail: Record<string, unknown>,
-): void {
-  try {
-    ctx.board
-      .storeHandle()
-      .record(
-        action,
-        ctx.agent,
-        ctx.input.id,
-        JSON.stringify({ agent: ctx.agent, role: ctx.role, ...detail }),
-      );
-  } catch {
-    // Reporting failures must not interrupt other deliveries.
-  }
-}
-
-function reportReviewFailure(
-  opts: RuntimeHandlerOptions,
-  ctx: DeliverableContext,
-  key: string,
-  error: ReviewErrorCategory,
-  attempt: number,
-  status: "closed",
-): void {
-  writeDeliveryAudit(ctx, "review_error", { attempt, status, error });
-  try {
-    opts.onDeliverableReviewAlert?.({
-      key: "review-error:" + key,
-      summary:
-        "project=" +
-        ctx.project +
-        " agent=" +
-        ctx.agent +
-        " task=" +
-        ctx.input.id +
-        " review_error: deliverable not deployed",
-    });
-  } catch {
-    // The audit record remains if publishing the alert fails.
-  }
 }
 
 /**
@@ -287,7 +176,7 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
         ? trimmed.slice(0, MAX_RESULT_SUMMARY - 3) + "..."
         : trimmed || "(empty response)";
 
-    if (opts.onDeliverable || opts.deliverableQueue) {
+    if (opts.onDeliverable) {
       const configuredDeploy = opts.runtimeConfig.deploy;
       const deliverable: DeliverableContext = {
         board: opts.board,
@@ -304,40 +193,31 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
             ? undefined
             : {
                 ...configuredDeploy,
-                maxTotalBytes: configuredDeploy.maxTotalBytes ?? DEFAULT_DEPLOY_MAX_TOTAL_BYTES,
+                maxTotalBytes:
+                  configuredDeploy.maxTotalBytes === undefined
+                    ? DEFAULT_DEPLOY_MAX_TOTAL_BYTES
+                    : configuredDeploy.maxTotalBytes,
               },
       };
-      if (opts.deliverableQueue) {
-        // The shared queue owns review resolution, reporting, and retries.
-        try {
-          await opts.deliverableQueue.submit(deliverable);
-        } catch {
-          // Do not fall back to deployment or resubmit a delivery that may already be retained.
-          reportReviewFailure(opts, deliverable, deliveryKey(deliverable), "error", 1, "closed");
-        }
-      } else if (opts.getDeliverableReviews) {
-        const first = await readReviews(
-          opts.getDeliverableReviews,
+      // Resolve reviews with review.timeoutMs (default 5000 ms).
+      // Failures are recorded and the deliverable handler is still invoked.
+      try {
+        await resolveDeliverableReviews(
           deliverable,
+          opts.onDeliverable,
+          opts.getDeliverableReviews,
           opts.runtimeConfig.review?.timeoutMs,
-          signal,
+          opts.host ?? "host",
         );
-        if (first.ok && !signal.aborted) {
-          await opts.onDeliverable!(first.context);
-        } else {
-          // No shared queue was injected: close only this delivery and do not retry.
-          reportReviewFailure(
-            opts,
-            deliverable,
-            deliveryKey(deliverable),
-            first.ok ? "cancelled" : first.error,
-            1,
-            "closed",
-          );
+      } catch (err) {
+        // Even if reporting fails, invoke the handler with the blocked decision recorded.
+        await opts.onDeliverable(deliverable);
+        const failure = getDeliverableReviewFailure(deliverable);
+        if (failure?.code !== "REVIEW_CALLBACK_ERROR" && failure?.code !== "REVIEW_TIMEOUT") {
+          throw err;
         }
-      } else {
-        await opts.onDeliverable!(deliverable);
       }
+      await opts.onDeliverable(deliverable);
     }
 
     return {
