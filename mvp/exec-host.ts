@@ -13,7 +13,7 @@ import {
   inspectExecDatabase,
   type HostMode,
 } from "./src/exec-host";
-import { loadRuntimeConfig } from "./src/runtime-config";
+import { loadRuntimeConfig, normalizeReviewers } from "./src/runtime-config";
 import {
   assertCliDeploymentInjection,
   createBoardDeliverableReviewsProvider,
@@ -86,12 +86,16 @@ async function main(argv: string[]) {
     values["max-concurrency"] !== undefined
       ? maxConcurrency
       : (runtimeConfig?.limits?.maxConcurrency ?? maxConcurrency);
+  const configuredReviewers = runtimeConfig?.review?.reviewers;
+  const getDeliverableReviews = configuredReviewers !== undefined
+    ? createBoardDeliverableReviewsProvider({ reviewers: normalizeReviewers(configuredReviewers) })
+    : createBoardDeliverableReviewsProvider();
   const deployment = runtimeConfig?.deploy !== undefined
     ? {
-        getDeliverableReviews: createBoardDeliverableReviewsProvider(),
+        getDeliverableReviews,
         onDeliverable: createDeliverableHandler({ host: values.host }),
       }
-    : { getDeliverableReviews: createBoardDeliverableReviewsProvider() };
+    : { getDeliverableReviews };
   if (command === "serve") {
     assertCliDeploymentInjection(runtimeConfig?.deploy, deployment);
   }

@@ -61,6 +61,17 @@ export interface RuntimeLimitsConfig {
 export interface RuntimeReviewConfig {
   /** Timeout in milliseconds for getDeliverableReviews. Default: 5000 ms (5 seconds). */
   timeoutMs?: number;
+  /**
+   * Optional non-empty list of trusted reviewer agent identities, supplied by the deployment.
+   * The exec-host CLI passes this list to createBoardDeliverableReviewsProvider().
+   * When omitted, only the active reviewer appointment in the same project and organization is trusted.
+   * When configured, only listed identities are trusted, replacing (not adding to) reviewer appointments.
+   * Each entry must be a non-empty, trimmed identifier accepted by contracts.name(); duplicates are
+   * removed while preserving the first occurrence. Empty arrays and other invalid values refuse startup.
+   * A maker still cannot review its own deliverable, and reviews must match the current deliverable hash.
+   * Listing a reviewer grants no board permissions to publish or read topics.
+   */
+  reviewers?: string[];
 }
 
 export interface RuntimeConfig {
@@ -543,20 +554,63 @@ export function reviewTimeoutMs(value: unknown): number {
   return value;
 }
 
+/** Validate and deduplicate an explicitly configured reviewer list. */
+export function normalizeReviewers(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "invalid runtime config review.reviewers: expected a non-empty array of agent identities",
+    );
+  }
+  if (value.length === 0) {
+    throw new ContractError(
+      "INVALID_CONTRACT",
+      "invalid runtime config review.reviewers: must not be empty; provide at least one agent identity or omit review.reviewers to use reviewer appointments",
+    );
+  }
+  assertNoSecretValues(value, "runtimeConfig.review.reviewers");
+  assertNoSecretKeys(value, "runtimeConfig.review.reviewers");
+  const reviewers: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const reviewer: unknown = value[i];
+    const invalid = () =>
+      new ContractError(
+        "INVALID_CONTRACT",
+        "invalid runtime config review.reviewers[" + i +
+          "]: expected a non-empty, trimmed agent identity (1-160 letters, numbers, or _ . : @ / -)",
+      );
+    if (typeof reviewer !== "string" || reviewer.length === 0 || reviewer !== reviewer.trim()) {
+      throw invalid();
+    }
+    try {
+      reviewers.push(name(reviewer));
+    } catch {
+      throw invalid();
+    }
+  }
+  return [...new Set(reviewers)];
+}
+
 function normalizeReview(raw: unknown): RuntimeReviewConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ContractError("INVALID_CONTRACT", "invalid runtime config review");
   }
   const obj = raw as Record<string, unknown>;
   for (const k of Object.keys(obj)) {
-    if (k !== "timeoutMs") throw new ContractError("INVALID_CONTRACT", "unknown field review." + k);
+    if (k !== "timeoutMs" && k !== "reviewers") {
+      throw new ContractError("INVALID_CONTRACT", "unknown field review." + k);
+    }
   }
-  if (obj.timeoutMs === undefined) return {};
-  const timeoutMs = positiveInt(obj.timeoutMs, "review.timeoutMs");
-  if (timeoutMs > 2_147_483_647) {
-    throw new ContractError("INVALID_CONTRACT", "invalid runtime config review.timeoutMs");
+  const result: RuntimeReviewConfig = {};
+  if (obj.timeoutMs !== undefined) {
+    const timeoutMs = positiveInt(obj.timeoutMs, "review.timeoutMs");
+    if (timeoutMs > 2_147_483_647) {
+      throw new ContractError("INVALID_CONTRACT", "invalid runtime config review.timeoutMs");
+    }
+    result.timeoutMs = timeoutMs;
   }
-  return { timeoutMs };
+  if (obj.reviewers !== undefined) result.reviewers = normalizeReviewers(obj.reviewers);
+  return result;
 }
 
 /** Validate that settingsDir/settings.json exists, is a regular file, and has mode 0600 on POSIX. */

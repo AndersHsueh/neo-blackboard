@@ -2113,6 +2113,154 @@ describe("G4+OB2 integration: DeliverableContext.reviews and deploy.maxTotalByte
   });
 
 
+  const loadReviewFixture = (
+    f: { dir: string; loadDeploy: () => RuntimeDeployConfig },
+    review?: Record<string, unknown>,
+  ): RuntimeConfig => {
+    f.loadDeploy();
+    const file = join(f.dir, "runtime.json");
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    delete raw.review;
+    if (review !== undefined) raw.review = review;
+    writeFileSync(file, JSON.stringify(raw), { mode: 0o600 });
+    return loadRuntimeConfig(file);
+  };
+  const fixtureProvider = (config: RuntimeConfig): DeliverableReviewsProvider =>
+    config.review?.reviewers !== undefined
+      ? createBoardDeliverableReviewsProvider({ reviewers: config.review.reviewers })
+      : createBoardDeliverableReviewsProvider();
+
+  test("43. configured review.reviewers replaces appointments and deploys only for listed reviewers", async () => {
+    await withAdapter(async (f) => {
+      const config = loadReviewFixture(f, { timeoutMs: 1000, reviewers: ["outsider", "outsider", "maker"] });
+      expect(config.review).toEqual({ timeoutMs: 1000, reviewers: ["outsider", "maker"] });
+      const provider = fixtureProvider(config);
+      const run = () => f.run({ provider, raw: true });
+
+      // The appointed reviewer is outside the configured list.
+      f.post("pass", {}, "reviewer");
+      f.post("pass", { reviewer: "outsider" }, "reviewer");
+      const ignored = await run();
+      expect(ignored.ctx.reviews).toBeUndefined();
+      expect(ignored.result.ok).toBe(false);
+      expect(ignored.result.code).toBe("REVIEW_PENDING");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      // A listed reviewer works even when the organization has no reviewer appointment.
+      f.board.contracts.revoke({ v: 2, project: "proj-adapter", org: "org1", role: "reviewer", by: "host" });
+      f.post("pass", {}, "outsider");
+      const approved = await run();
+      expect(approved.ctx.reviews?.map((r) => r.reviewer)).toEqual(["outsider"]);
+      expect(approved.result.ok).toBe(true);
+      expect(readFileSync(join(f.siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+    });
+  });
+
+  test("44. omitted review.reviewers keeps trusting only the current reviewer appointment", async () => {
+    for (const review of [undefined, {}, { timeoutMs: 1000 }]) {
+      await withAdapter(async (f) => {
+        const config = loadReviewFixture(f, review);
+        expect(config.review).toEqual(review);
+        const provider = fixtureProvider(config);
+        f.post("pass", {}, "outsider");
+        const ignored = await f.run({ provider, raw: true });
+        expect(ignored.result.code).toBe("REVIEW_PENDING");
+        expect(existsSync(f.siteDir)).toBe(false);
+
+        f.post("pass", {}, "reviewer");
+        expect((await f.run({ provider, raw: true })).result.ok).toBe(true);
+
+        rmSync(f.siteDir, { recursive: true, force: true });
+        f.board.contracts.revoke({ v: 2, project: "proj-adapter", org: "org1", role: "reviewer", by: "host" });
+        const revoked = await f.run({ provider, raw: true });
+        expect(revoked.ctx.reviews).toBeUndefined();
+        expect(revoked.result.code).toBe("REVIEW_PENDING");
+        expect(existsSync(f.siteDir)).toBe(false);
+      });
+    }
+  });
+
+  test("45. configured reviewers cannot approve a mismatched or missing deliverable hash", async () => {
+    await withAdapter(async (f) => {
+      const provider = fixtureProvider(loadReviewFixture(f, { reviewers: ["outsider"] }));
+      f.post("pass", { deliverableHash: "0".repeat(64) }, "outsider");
+      f.post("pass", { deliverableHash: null }, "outsider");
+      const stale = await f.run({ provider, raw: true });
+      expect(stale.result.ok).toBe(false);
+      expect(stale.result.code).toBe("REVIEW_STALE");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      f.post("pass", {}, "outsider");
+      writeFileSync(join(f.ws, "index.html"), "<h1>Changed after review</h1>");
+      const changed = await f.run({ provider, raw: true });
+      expect(changed.result.ok).toBe(false);
+      expect(changed.result.code).toBe("REVIEW_STALE");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      f.post("pass", {}, "outsider");
+      expect((await f.run({ provider, raw: true })).result.ok).toBe(true);
+    });
+  });
+
+  test("46. empty or invalid review.reviewers fail configuration loading and host startup", async () => {
+    await withAdapter(async (f) => {
+      const config = loadReviewFixture(f);
+      const file = join(f.dir, "runtime.json");
+      const raw = JSON.parse(readFileSync(file, "utf8"));
+      const makeHost = (runtimeConfig: RuntimeConfig) =>
+        new ExecHost({
+          dbPath: join(f.dir, "board.sqlite"),
+          project: "proj-adapter",
+          host: "host",
+          actorRoot: join(f.dir, "actors"),
+          runtimeConfig,
+        });
+
+      const emptyMessage = "review.reviewers: must not be empty";
+      writeFileSync(file, JSON.stringify({ ...raw, review: { reviewers: [] } }), { mode: 0o600 });
+      expect(() => loadRuntimeConfig(file)).toThrow(emptyMessage);
+      expect(() => normalizeRuntimeConfig({ ...raw, review: { reviewers: [] } }, f.dir)).toThrow(emptyMessage);
+      expect(() => makeHost({ ...config, review: { reviewers: [] } })).toThrow(emptyMessage);
+
+      const invalid: unknown[] = [
+        null, "reviewer", {}, 1, [""], [" "], [" reviewer"], ["reviewer "],
+        ["two reviewers"], [1], [null], ["*"], ["a".repeat(161)],
+      ];
+      for (const reviewers of invalid) {
+        writeFileSync(file, JSON.stringify({ ...raw, review: { reviewers } }), { mode: 0o600 });
+        expect(() => loadRuntimeConfig(file)).toThrow("invalid runtime config review.reviewers");
+        expect(() =>
+          makeHost({ ...config, review: { reviewers } } as RuntimeConfig),
+        ).toThrow("invalid runtime config review.reviewers");
+      }
+
+      const secretLike = "ghp_" + "dummy";
+      writeFileSync(file, JSON.stringify({ ...raw, review: { reviewers: [secretLike] } }), { mode: 0o600 });
+      expect(() => loadRuntimeConfig(file)).toThrow("must not contain secret-like value in field: runtimeConfig.review.reviewers[0]");
+      expect(() => makeHost({ ...config, review: { reviewers: [secretLike] } })).toThrow("must not contain secret-like value");
+      writeFileSync(file, JSON.stringify({ ...raw, review: { reviewers: ["outsider"], password: "x" } }), { mode: 0o600 });
+      expect(() => loadRuntimeConfig(file)).toThrow("must not contain secret field");
+    });
+  });
+
+  test("47. a maker listed in review.reviewers still cannot review its own deliverable", async () => {
+    await withAdapter(async (f) => {
+      const provider = fixtureProvider(loadReviewFixture(f, { reviewers: ["maker", "outsider"] }));
+      f.post("pass", {}, "maker");
+      f.post("pass", { reviewer: "outsider" }, "maker");
+      const self = await f.run({ provider, raw: true });
+      expect(self.ctx.reviews).toBeUndefined();
+      expect(self.result.ok).toBe(false);
+      expect(self.result.code).toBe("REVIEW_PENDING");
+      expect(existsSync(f.siteDir)).toBe(false);
+
+      f.post("pass", {}, "outsider");
+      const other = await f.run({ provider, raw: true });
+      expect(other.ctx.reviews?.map((r) => r.reviewer)).toEqual(["outsider"]);
+      expect(other.result.ok).toBe(true);
+    });
+  });
+
 });
 
 describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
@@ -2327,6 +2475,233 @@ describe("G4 entry: mvp/exec-host.ts CLI review provider wiring", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("48. real exec-host CLI forwards runtime review.reviewers and refuses to start with an empty list", async () => {
+    const parent = resolve(import.meta.dir, "../.data");
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(parent, "nb-g4-cli-"));
+    chmodSync(dir, 0o700);
+    const project = "proj-cli";
+    const dbPath = join(dir, "board.sqlite");
+    const siteDir = join(dir, "sites", "hello-world");
+    const standin = startModelStandin();
+    let board: Board | undefined;
+    let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
+    let output = "";
+    let readers: Promise<void>[] = [];
+
+    const collect = async (stream: ReadableStream<Uint8Array>) => {
+      const decoder = new TextDecoder();
+      for await (const chunk of stream) output += decoder.decode(chunk, { stream: true });
+    };
+    const stopCli = async () => {
+      if (!child) return;
+      const p = child;
+      child = undefined;
+      if (p.exitCode === null) p.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        if (p.exitCode === null) p.kill("SIGKILL");
+      }, 3000);
+      await p.exited;
+      clearTimeout(timer);
+      await Promise.all(readers);
+      readers = [];
+    };
+
+    try {
+      new Board(dbPath, project).close();
+      Board.migrate(dbPath, { to: 11 });
+      board = new Board(dbPath, project);
+      const b = board;
+      b.register({ agent: "host", read: ["room", "reports", "alerts"], publish: ["room", "reports", "alerts"] });
+      b.register({ agent: "maker", read: ["room", "reports"], publish: ["room", "reports", "review"] });
+      b.register({ agent: "reviewer", read: ["reports", "review"], publish: ["review"] });
+      b.contracts.createOrganization({
+        v: 2, project, org: "org1", by: "host",
+        roles: { maker: ["submit"], reviewer: ["accept"] },
+      });
+      b.contracts.appoint({ v: 2, project, org: "org1", role: "maker", agent: "maker", by: "host" });
+      b.register({ agent: "outsider", read: ["reports", "review"], publish: ["review"] });
+      b.contracts.appoint({ v: 2, project, org: "org1", role: "reviewer", agent: "reviewer", by: "host" });
+
+      const settingsDir = join(dir, "settings");
+      writeStandinSettings(settingsDir, standin);
+      const policyFile = join(dir, "policy.json");
+      writeStandinPolicy(policyFile, standin);
+      const configFile = join(dir, "runtime.json");
+      writeFileSync(configFile, JSON.stringify({
+        org: "org1",
+        neoSource,
+        settingsDir,
+        policyFile,
+        workspaceRoot: join(dir, "workspaces"),
+        roles: {
+          maker: {
+            systemPrompt: "maker",
+            subscriptions: [{ topic: "room", type: "task" }],
+            toolTier: "workspace",
+            mode: "resident",
+          },
+        },
+        deploy: { dir: siteDir, allowedFiles: ["index.html"], maxBytes: MAX_DELIVERABLE_FILE_BYTES },
+        review: { timeoutMs: 5000, reviewers: [] },
+        limits: { scanIntervalMs: 100 },
+      }), { mode: 0o600 });
+
+      const recordFile = join(dir, "entry-records.jsonl");
+      const preload = join(dir, "preload.ts");
+      // Preserve CLI deployment hooks and create the CLI's sandboxed actor; control only test turns.
+      writeFileSync(preload, [
+        'import { mock } from "bun:test";',
+        'import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const hostPath = ' + JSON.stringify(resolve(import.meta.dir, "../src/exec-host.ts")) + ';',
+        'const mod = await import(hostPath);',
+        'const actorModule = await import(' + JSON.stringify(resolve(import.meta.dir, "../src/neo/actor.ts")) + ');',
+        'const record = (value: unknown) => appendFileSync(' + JSON.stringify(recordFile) + ', JSON.stringify(value) + String.fromCharCode(10));',
+        'const Original = mod.ExecHost;',
+        'class TestHost extends Original {',
+        '  constructor(options: any) {',
+        '    record({ event: "constructed", provider: typeof options.getDeliverableReviews, cliOnDeliverable: typeof options.onDeliverable, cliActorFactory: typeof options.actorFactory });',
+        '    const provider = options.getDeliverableReviews;',
+        '    super({',
+        '      ...options,',
+        '      scanMs: 50,',
+        '      getDeliverableReviews: provider ? async (ctx: any) => {',
+        '        const reviews = await provider(ctx);',
+        '        record({ event: "reviews", reviews: reviews ?? null });',
+        '        return reviews;',
+        '      } : undefined,',
+        '      actorFactory: (ctx: any) => {',
+        '        if (typeof options.actorFactory !== "function") throw Error("CLI did not inject a sandboxed actorFactory");',
+        '        const actual = options.actorFactory(ctx);',
+        '        record({ event: "actor", sandboxed: actual instanceof actorModule.NeoActor });',
+        '        return {',
+        '        async send() {',
+        '          writeFileSync(join(ctx.workspaceDir, "index.html"), "<h1>Hello, world</h1>");',
+        '          const permit = ' + JSON.stringify(join(dir, "permit")) + ';',
+        '          while (!existsSync(permit)) await Bun.sleep(20);',
+        '          rmSync(permit);',
+        '          return "done";',
+        '        },',
+        '        close() { return actual.close(); },',
+        '        };',
+        '      },',
+        '    });',
+        '  }',
+        '}',
+        'mock.module(hostPath, () => ({ ...mod, ExecHost: TestHost }));',
+      ].join(String.fromCharCode(10)));
+
+      const startCli = () => {
+        const p = Bun.spawn([
+          process.execPath,
+          "--preload", preload,
+          resolve(import.meta.dir, "../exec-host.ts"),
+          "serve",
+          "--db", dbPath,
+          "--project", project,
+          "--host", "host",
+          "--mode", "resident",
+          "--actor-root", join(dir, "actors"),
+          "--runtime-config", configFile,
+        ], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+        child = p;
+        readers = [collect(p.stdout), collect(p.stderr)];
+      };
+      const waitFor = async (condition: () => boolean) => {
+        const deadline = Date.now() + 12_000;
+        while (!condition()) {
+          if (!child || child.exitCode !== null || Date.now() > deadline) {
+            throw Error("CLI did not reach expected state. Output:\n" + output + "\nBoard:\n" + JSON.stringify(b.history()));
+          }
+          await Bun.sleep(50);
+        }
+      };
+      const records = (): any[] => existsSync(recordFile)
+        ? readFileSync(recordFile, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        : [];
+      const reports = (type: string) => b.history().filter((f) => f.topic === "reports" && f.type === type);
+      const publishTask = (key: string) =>
+        b.publish("host", { topic: "room", type: "task", summary: "make page " + key }, key);
+      const completed = (n: number) => reports("result").length >= n;
+
+      // An empty list refuses startup before the host is constructed.
+      startCli();
+      const refused: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> = child!;
+      const refusedCode = await Promise.race([
+        refused.exited,
+        Bun.sleep(8000).then(() => "timeout" as const),
+      ]);
+      expect(refusedCode).toBe(1);
+      await stopCli();
+      expect(output).toContain("review.reviewers: must not be empty");
+      expect(output).not.toContain('"event":"started"');
+      expect(records()).toHaveLength(0);
+
+      const config = JSON.parse(readFileSync(configFile, "utf8"));
+      const reviewTask = (key: string, author: string, hashOverride?: string) => {
+        const task = publishTask(key);
+        b.publish(author, {
+          topic: DELIVERABLE_REVIEW_TOPIC,
+          type: DELIVERABLE_REVIEW_TYPE,
+          summary: JSON.stringify({
+            taskId: task.id,
+            agent: "maker",
+            verdict: "pass",
+            deliverableHash: hashOverride ?? computeHashForCli(),
+          }),
+        }, "review-" + key);
+        writeFileSync(join(dir, "permit"), key);
+        return task;
+      };
+      const computeHashForCli = () => {
+        const probe = join(dir, "expected");
+        mkdirSync(probe, { recursive: true, mode: 0o700 });
+        writeFileSync(join(probe, "index.html"), "<h1>Hello, world</h1>");
+        return computeDeliverableHash(probe);
+      };
+      const reviewsForLast = () => records().filter((r) => r.event === "reviews").at(-1)?.reviews;
+
+      config.review.reviewers = ["outsider", "maker", "outsider"];
+      writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+      output = "";
+      startCli();
+      await waitFor(() => output.includes('"event":"started"'));
+
+      // The appointed reviewer is not listed.
+      reviewTask("appointed", "reviewer");
+      await waitFor(() => completed(1));
+      expect(reviewsForLast()).toBeNull();
+      expect(existsSync(siteDir)).toBe(false);
+
+      // The listed maker cannot approve its own work.
+      reviewTask("self", "maker");
+      await waitFor(() => completed(2));
+      expect(reviewsForLast()).toBeNull();
+      expect(existsSync(siteDir)).toBe(false);
+
+      // A listed reviewer must still approve the current content hash.
+      reviewTask("stale", "outsider", "0".repeat(64));
+      await waitFor(() => completed(3));
+      expect(reports("blocked").some((f) => f.summary.includes("REVIEW_STALE"))).toBe(true);
+      expect(existsSync(siteDir)).toBe(false);
+
+      b.contracts.revoke({ v: 2, project, org: "org1", role: "reviewer", by: "host" });
+      reviewTask("listed", "outsider");
+      await waitFor(() => completed(4));
+      expect(reports("deliverable")).toHaveLength(1);
+      expect(readFileSync(join(siteDir, "index.html"), "utf8")).toBe("<h1>Hello, world</h1>");
+      expect(reviewsForLast()?.map((r: DeliverableReview) => r.reviewer)).toEqual(["outsider"]);
+      await stopCli();
+
+    } finally {
+      await stopCli();
+      board?.close();
+      standin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 

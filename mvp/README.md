@@ -57,6 +57,28 @@ bun mvp/cli.ts status --project live --json
 
 `demo` 根据本轮结果返回退出码。`run` 检查整个演示项目的历史，所以曾经失败或被取消的工作流也会影响退出码。0 表示成功，1 表示错误、失败或取消，2 表示尚未完成。CLI 面向演示工作流，真实业务通过下面的宿主 API 接入。
 
+## exec-host 运行时配置中的复核设置
+
+`bun mvp/exec-host.ts serve ... --runtime-config FILE` 读取的配置可包含可选的 `review` 段（定义见 [runtime-config.ts](src/runtime-config.ts)）：
+
+```json
+{
+  "review": {
+    "timeoutMs": 5000,
+    "reviewers": ["<复核人的 agent 身份>"]
+  }
+}
+```
+
+- `review.timeoutMs`：读取复核结论的超时时间，单位毫秒，默认 5000。
+- `review.reviewers`：可选的复核人名单。CLI 将其传给 `createBoardDeliverableReviewsProvider({ reviewers })`。
+  - 不配置时，仍然只认同项目、同一组织中当前的 `reviewer` 任命及其任命之后发布的复核。
+  - 配置后，**只认名单内的身份**，名单替代当前的 `reviewer` 任命，不与任命合并。
+  - 必须是非空数组；每一项必须是非空、首尾无空白的 agent 身份，格式与现有 agent 名称一致（1–160 个文字、数字或 `_ . : @ / -`）。重复项去重并保留首次出现的顺序。空数组或其他无效值会导致加载配置或启动宿主失败。
+  - 交付员工即使在名单内，也不能复核自己的交付物。复核仍须绑定当前交付物的 `deliverableHash`。
+  - 名单不授予白板权限；复核人仍需 `review` 的发布权限和 `reports` 的读权限。名单只写在部署环境的配置文件中，修改后重启宿主生效。
+  - 该段继续受 runtime-config 的通用密钥检查约束，不能填写凭证。
+
 ## 单项与全量测试
 
 直接运行下列任意入口。每个入口都把参数转给 bun test，例如 `mvp/test-case/routing -t "AND join"`。用例使用内存库或独立临时目录。

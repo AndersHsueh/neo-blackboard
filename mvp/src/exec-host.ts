@@ -37,6 +37,7 @@ import { NeoActor } from "./neo/actor";
 import {
   DEFAULT_AGENT_SCAN_MS,
   loadRuntimeConfig,
+  normalizeReviewers,
   validateRuntimeSettingsDir,
   type DeliverableHandler,
   type DeliverableReviewsProvider,
@@ -371,6 +372,9 @@ export class ExecHost {
     if (this.runtimeConfig?.deploy) {
       const limitError = checkRuntimeDeployLimits(this.runtimeConfig.deploy);
       if (limitError) throw new ContractError("INVALID_CONTRACT", limitError.reason);
+    }
+    if (this.runtimeConfig?.review?.reviewers !== undefined) {
+      normalizeReviewers(this.runtimeConfig.review.reviewers);
     }
     this.actorFactory = options.actorFactory;
     this.onDeliverable = options.onDeliverable;

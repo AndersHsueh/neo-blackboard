@@ -860,7 +860,8 @@ export const DELIVERABLE_REVIEW_TYPE = "deliverable.review";
 
 export interface BoardDeliverableReviewsOptions {
   /**
-   * Host-designated reviewer agent identities.
+   * Host-designated reviewer agent identities, configured through runtime config `review.reviewers`.
+   * When provided, replaces reviewer appointments: only listed identities are trusted.
    * When omitted, only the active `reviewer` appointment in the deliverable's project and org is trusted.
    */
   reviewers?: readonly string[];
