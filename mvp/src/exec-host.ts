@@ -45,7 +45,6 @@ import {
 } from "./runtime-config";
 import {
   createRuntimeAgentHandler,
-  type DeliverableQueuePort,
   ensureEmployeeWorkspace,
   ensureRoleSubscriptions,
 } from "./runtime-handler";
@@ -289,11 +288,6 @@ export interface ExecHostOptions {
   onDeliverable?: DeliverableHandler;
   /** Optional host-injected reviews forwarded to the deliverable handler. */
   getDeliverableReviews?: DeliverableReviewsProvider;
-  /**
-   * Optional shared deliverable queue. When injected, it owns reviews, deployment, and retries.
-   * The caller owns the queue's lifecycle and stops it after this host stops.
-   */
-  deliverableQueue?: DeliverableQueuePort;
 }
 
 /** @internal Test-only knobs; never exposed on the public CLI. */
@@ -338,8 +332,6 @@ export class ExecHost {
   private readonly actorFactory?: RuntimeActorFactory;
   private readonly onDeliverable?: DeliverableHandler;
   private readonly getDeliverableReviews?: DeliverableReviewsProvider;
-  private readonly deliverableQueue?: DeliverableQueuePort;
-  private readonly reviewAlerts = new Set<string>();
   private readonly agentScanMs: number;
   private readonly staticAgents = new Set<string>();
   private readonly dynamicAgents = new Map<
@@ -383,7 +375,6 @@ export class ExecHost {
     this.actorFactory = options.actorFactory;
     this.onDeliverable = options.onDeliverable;
     this.getDeliverableReviews = options.getDeliverableReviews;
-    this.deliverableQueue = options.deliverableQueue;
     const conc =
       options.maxConcurrency ??
       this.runtimeConfig?.limits?.maxConcurrency ??
@@ -1290,32 +1281,6 @@ export class ExecHost {
           getDeliverableReviews: this.getDeliverableReviews,
           host: this.host,
           onWorkerStartError: (err) => this.reportWorkerStartFailure(board, agent, role, err),
-          deliverableQueue: this.deliverableQueue,
-          onDeliverableReviewAlert: (alert) => {
-            if (this.reviewAlerts.has(alert.key) || this.board !== board)
-              return;
-            const existing = board
-              .history()
-              .some(
-                (f) =>
-                  f.topic === "alerts" &&
-                  f.type === "urgent.review_error" &&
-                  f.summary === alert.summary,
-              );
-            if (!existing) {
-              this.ensureHostAlertsGrant(board);
-              board.publish(
-                this.host,
-                {
-                  topic: "alerts",
-                  type: "urgent.review_error",
-                  summary: alert.summary,
-                },
-                alert.key,
-              );
-            }
-            this.reviewAlerts.add(alert.key);
-          },
         });
         const cfg: ExecAgentConfig = {
           agent,
@@ -1336,12 +1301,6 @@ export class ExecHost {
       } catch (err) {
         this.reportWorkerStartFailure(board, agent, role, err);
       }
-    }
-    if (this.deliverableQueue) {
-      const queue = this.deliverableQueue;
-      void Promise.resolve()
-        .then(() => (this.running ? queue.scan() : undefined))
-        .catch(() => this.log?.({ event: "deliverable_scan_error", error: "deliverable queue scan failed" }));
     }
   }
 
@@ -1431,7 +1390,6 @@ export class ExecHost {
       writeHeartbeat();
       this.heartbeatTimer = setInterval(writeHeartbeat, Math.max(100, Math.min(this.scanMs * 2, 2_000)));
       this.heartbeatTimer.unref?.();
-      this.reviewAlerts.clear();
       this.running = true;
       this.runtime.start();
       if (this.runtimeConfig) {

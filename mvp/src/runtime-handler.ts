@@ -4,7 +4,7 @@ import type { Board } from "./board";
 import { name } from "./contracts";
 import { ContractError } from "./contracts-v2";
 import { DEFAULT_DEPLOY_MAX_TOTAL_BYTES } from "./runtime-config";
-import { getDeliverableReviewFailure, resolveDeliverableReviews } from "./deliverable";
+import { getDeliverableReviewFailure, isStandardDeliverableHandler, resolveDeliverableReviews } from "./deliverable";
 import type {
   DeliverableContext,
   DeliverableHandler,
@@ -199,6 +199,30 @@ export function createRuntimeAgentHandler(opts: RuntimeHandlerOptions): Handler 
                     : configuredDeploy.maxTotalBytes,
               },
       };
+      if (configuredDeploy === undefined) {
+        // Without deployment configuration, only record this delivery.
+        try {
+          opts.board.storeHandle().record(
+            "runtime.deliverable_recorded",
+            opts.agent,
+            input.id,
+            JSON.stringify({ agent: opts.agent, status: "recorded", deployed: false }),
+          );
+        } catch {
+          // Recording failure must not interrupt other deliveries.
+        }
+        // Custom handlers may still record the delivery; standard handlers can deploy and are skipped.
+        const recordOnlyHandler: DeliverableHandler = opts.onDeliverable;
+        const standard: boolean = isStandardDeliverableHandler(recordOnlyHandler);
+        if (!standard) {
+          await recordOnlyHandler(deliverable);
+        }
+        return {
+          topic: "reports",
+          type: "result",
+          summary,
+        };
+      }
       // Resolve reviews with review.timeoutMs (default 5000 ms).
       // Failures are recorded and the deliverable handler is still invoked.
       try {
