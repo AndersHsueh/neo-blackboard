@@ -1,10 +1,16 @@
 #!/usr/bin/env bun
 import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { Board } from "./src/board";
+import { createSandboxedActorFactory } from "./src/neo/actor";
+import { probeBwrapSandbox, SandboxError, type SandboxErrorCode } from "./src/neo/sandbox";
+import type { RuntimeActorFactory } from "./src/runtime-config";
 import { createBuiltinSimulatedRegistry } from "./src/action-journal";
 import { parseArgs } from "node:util";
 import {
   DEFAULT_MAX_CONCURRENCY,
   ExecHost,
+  inspectExecDatabase,
   type HostMode,
 } from "./src/exec-host";
 import { loadRuntimeConfig } from "./src/runtime-config";
@@ -16,7 +22,7 @@ import {
 
 const usage = `Neo Blackboard · 托管执行服务 CLI (#7)
 
-  bun mvp/exec-host.ts serve --db FILE --project ID --host ID [--actor-root DIR] [--mode on-demand|resident] [--max-concurrency N] [--runtime-config FILE]
+  bun mvp/exec-host.ts serve --db FILE --project ID --host ID [--actor-root DIR] [--mode on-demand|resident] [--max-concurrency N] [--runtime-config FILE] [--bwrap FILE]
   bun mvp/exec-host.ts recover --db FILE --project ID --host ID [--actor-root DIR] [--json]
   bun mvp/exec-host.ts quarantine-list --db FILE --project ID --host ID [--actor-root DIR] [--json]
   bun mvp/exec-host.ts quarantine-clear --db FILE --project ID --host ID --agent ID [--actor-root DIR] [--reason TEXT]
@@ -40,6 +46,7 @@ async function main(argv: string[]) {
       mode: { type: "string" },
       "max-concurrency": { type: "string" },
       "runtime-config": { type: "string" },
+      bwrap: { type: "string" },
       agent: { type: "string" },
       reason: { type: "string" },
       json: { type: "boolean" },
@@ -88,6 +95,58 @@ async function main(argv: string[]) {
   if (command === "serve") {
     assertCliDeploymentInjection(runtimeConfig?.deploy, deployment);
   }
+  let actorFactory: RuntimeActorFactory | undefined;
+  if (command === "serve" || (command === "recover" && runtimeConfig !== undefined)) {
+    const failSandbox = (code: SandboxErrorCode, reason: string): never => {
+      const error = new SandboxError(
+        code,
+        "[" + code + "] exec-host 拒绝启动：bwrap 沙箱不可用，不会降级为非沙箱 worker: " + reason,
+      );
+      try {
+        inspectExecDatabase(dbPath);
+        const board = new Board(dbPath, values.project!);
+        try {
+          try {
+            const store = board.storeHandle();
+            store.write(() =>
+              store.record(
+                "runtime.sandbox_unavailable",
+                values.host!,
+                code,
+                JSON.stringify({ host: values.host, command, code, reason }),
+              ),
+            );
+          } catch {
+            // Preserve the sandbox error even if auditing fails.
+          }
+          try {
+            board.publish(
+              values.host!,
+              { topic: "alerts", type: "urgent.sandbox", summary: error.message },
+              "cli-sandbox-unavailable:" + randomUUID(),
+            );
+          } catch {
+            // Publish only if the host already has permission to publish alerts.
+          }
+        } finally {
+          board.close();
+        }
+      } catch {
+        // The database may be unavailable; still refuse to start.
+      }
+      throw error;
+    };
+
+    let bwrapPath = "bwrap";
+    if (values.bwrap !== undefined) {
+      if (!values.bwrap.trim()) failSandbox("SANDBOX_INVALID_CONFIG", "--bwrap must not be empty");
+      bwrapPath = values.bwrap.includes("/") ? resolve(values.bwrap) : values.bwrap;
+    }
+    const probe = probeBwrapSandbox(bwrapPath);
+    if (!probe.available) failSandbox(probe.code, probe.reason);
+    else actorFactory = createSandboxedActorFactory({ bwrapPath: probe.bwrapPath });
+  }
+
   const execHost = new ExecHost({
     dbPath,
     project: values.project,
@@ -97,6 +156,7 @@ async function main(argv: string[]) {
     mode,
     maxConcurrency: effectiveMaxConcurrency,
     runtimeConfig,
+    ...(actorFactory ? { actorFactory } : {}),
     ...deployment,
     log: (entry) => console.log(JSON.stringify(entry)),
     // §11.2 #3/#4: built-in simulated adapters; the registry opens simulated-external.sqlite lazily,
