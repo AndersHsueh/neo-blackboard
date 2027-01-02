@@ -216,3 +216,56 @@ test("G3: approval over the network interface is rejected and pending approval s
   rec.decideApproval("operator", postingId, "approve");
   expect(rec.listPostings().find((p) => p.id === postingId)!.status).not.toBe("pending_approval");
 });
+
+test("G3: manager staff then offer puts a spawned employee on duty without respond", async () => {
+  const { baseUrl, joinAs, board } = await setup();
+  const mgr = await joinAs("steve", "manager", true);
+
+  const staff = await call(
+    baseUrl,
+    {
+      v: 1,
+      id: "staff-hw",
+      op: "recruit.staff",
+      ...demand("hello-world"),
+      spawn: { employee: "maker1", read: ["room"], publish: ["room"] },
+    },
+    mgr,
+  );
+  expect(staff.status).toBe(200);
+  expect(staff.json.data.outcome).toBe("filled");
+  expect(staff.json.data.spawned).toBe(true);
+  expect(staff.json.data.posting.assignedAgent).toBe("maker1");
+
+  const post = await call(baseUrl, { v: 1, id: "post-2", op: "recruit.post", ...demand("hello-world-2") }, mgr);
+  expect(post.status).toBe(200);
+  const offer = await call(
+    baseUrl,
+    { v: 1, id: "offer-2", op: "recruit.offer", postingId: post.json.data.posting.id },
+    mgr,
+  );
+  expect(offer.status).toBe(200);
+  expect(offer.json.data.matched).toBe(true);
+  expect(offer.json.data.offer.agent).toBe("maker1");
+  expect(offer.json.data.offer.status).toBe("accepted");
+  expect(offer.json.data.posting.status).toBe("filled");
+  expect(offer.json.data.posting.assignedAgent).toBe("maker1");
+
+  const audit = board
+    .storeHandle()
+    .all<{ action: string; agent: string; ref: string }>(
+      "SELECT action,agent,ref FROM audit_log WHERE project=? AND action='recruitment.auto_accept'",
+      "shop",
+    );
+  expect(audit).toEqual([
+    { action: "recruitment.auto_accept", agent: "bridge", ref: post.json.data.posting.id },
+  ]);
+
+  const listed = await call(
+    baseUrl,
+    { v: 1, id: "list-2", op: "recruit.list", postingId: post.json.data.posting.id },
+    mgr,
+  );
+  expect(listed.json.data.postings[0].posting.status).toBe("filled");
+  expect(listed.json.data.postings[0].applications[0].status).toBe("accepted");
+});
